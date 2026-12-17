@@ -6,10 +6,11 @@ WORKDIR /src
 COPY protocol/go ./protocol/go
 COPY postoffice ./postoffice
 WORKDIR /src/postoffice
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/postoffice ./cmd/postoffice
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/postoffice ./cmd/postoffice && mkdir -p /out/data
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/postoffice /postoffice
+COPY --from=build --chown=65532:65532 --chmod=700 /out/data /var/lib/dearpost
 VOLUME /var/lib/dearpost
 EXPOSE 8080
 USER nonroot:nonroot

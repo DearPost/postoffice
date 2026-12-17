@@ -1,0 +1,13 @@
+# Two post offices on a private network, for trying federation locally.
+# From the directory that holds both repositories:
+#   docker compose -f postoffice/deploy/federation-demo.yml up --build
+#   (cd protocol/go && go run ./cmd/dearpost-smoke -a http://127.0.0.1:18091 -a-domain a.test -b http://127.0.0.1:18092 -b-domain b.test)
+services:
+  office-a:
+    build: { context: ../.., dockerfile: postoffice/Dockerfile }
+    command: ["-domains", "a.test", "-api", "http://office-a:8080", "-registration", "open", "-peer", "b.test=http://office-b:8080"]
+    ports: ["127.0.0.1:18091:8080"]
+  office-b:
+    build: { context: ../.., dockerfile: postoffice/Dockerfile }
+    command: ["-domains", "b.test", "-api", "http://office-b:8080", "-registration", "open", "-peer", "a.test=http://office-a:8080"]
+    ports: ["127.0.0.1:18092:8080"]

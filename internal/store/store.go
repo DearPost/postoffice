@@ -10,7 +10,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"os"
 	"time"
 
@@ -36,7 +35,9 @@ type Store struct {
 	db *sql.DB
 }
 
-const schema = `
+func init() { register("0001_initial", schemaInitial) }
+
+const schemaInitial = `
 CREATE TABLE IF NOT EXISTS addresses (
 	address  TEXT PRIMARY KEY,
 	version  INTEGER NOT NULL,
@@ -118,9 +119,9 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema); err != nil {
+	if err := migrate(context.Background(), db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("store: schema: %w", err)
+		return nil, err
 	}
 	for _, f := range []string{path, path + "-wal", path + "-shm"} {
 		os.Chmod(f, 0o600) // best effort; the data directory is 0700 as well

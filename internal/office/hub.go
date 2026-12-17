@@ -19,8 +19,8 @@ type hub struct {
 type streamConn struct {
 	address  string
 	deviceID []byte
-	wake     chan struct{}               // new stored items for this device
-	direct   chan dearpost.InboxItem     // items passed without storing
+	wake     chan struct{}           // new stored items for this device
+	direct   chan dearpost.InboxItem // items passed without storing
 }
 
 func newHub() *hub {

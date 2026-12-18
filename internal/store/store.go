@@ -458,36 +458,21 @@ type Prekey struct {
 	Data     []byte
 }
 
-// AddPrekeys stores prekeys. maxOneTime caps the one-time stock per device;
-// when a new last-resort prekey arrives, older ones beyond the newest two are
-// removed.
+// AddPrekeys stores prekeys, all or none: an id below the device's
+// next_prekey_id or a one-time stock over maxOneTime refuses the whole
+// request (prekeys.go). When a new last-resort prekey arrives, older ones
+// beyond the newest two are removed.
 func (s *Store) AddPrekeys(ctx context.Context, keys []Prekey, maxOneTime int) error {
 	return s.tx(ctx, func(tx *sql.Tx) error { return addPrekeysTx(ctx, tx, keys, maxOneTime) })
 }
 
+// addPrekeysTx admits prekeys against their devices' watermarks and stock
+// limits (admitPrekeysTx) and stores them, all or none.
 func addPrekeysTx(ctx context.Context, tx *sql.Tx, keys []Prekey, maxOneTime int) error {
-	for _, k := range keys {
-		if k.Kind == "one-time" {
-			var n int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM prekeys WHERE device_id = ? AND kind = 'one-time'`, k.DeviceID).Scan(&n); err != nil {
-				return err
-			}
-			if n >= maxOneTime {
-				continue
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO prekeys(device_id, prekey_id, kind, expires, data) VALUES (?, ?, ?, ?, ?)`,
-			k.DeviceID, k.PrekeyID, k.Kind, k.Expires, k.Data); err != nil {
-			return err
-		}
-		if k.Kind == "last-resort" {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM prekeys WHERE device_id = ? AND kind = 'last-resort' AND prekey_id NOT IN
-				(SELECT prekey_id FROM prekeys WHERE device_id = ? AND kind = 'last-resort' ORDER BY prekey_id DESC LIMIT 2)`, k.DeviceID, k.DeviceID); err != nil {
-				return err
-			}
-		}
+	if err := admitPrekeysTx(ctx, tx, keys, maxOneTime); err != nil {
+		return err
 	}
-	return nil
+	return insertPrekeysTx(ctx, tx, keys)
 }
 
 // ClaimPrekey hands out one prekey of a device: a one-time prekey, which is

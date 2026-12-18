@@ -45,6 +45,7 @@ func (o *Office) Handler() http.Handler {
 	mux.HandleFunc("GET /v0/stream", o.handleStream)
 	mux.HandleFunc("PUT /v0/address-record", o.handleUpdateRecord)
 	mux.HandleFunc("POST /v0/prekeys", o.handleUploadPrekeys)
+	mux.HandleFunc("POST /v0/prekeys/replace", o.handleReplacePrekeys)
 	mux.HandleFunc("POST /v0/blocks", o.handleBlock)
 	mux.HandleFunc("POST /v0/blocks/remove", o.handleUnblock)
 	mux.HandleFunc("GET /v0/push/gateways", o.handlePushGateways)

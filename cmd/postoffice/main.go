@@ -100,6 +100,16 @@ func run(opts *options, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if opts.restored {
+		// Before serving: one-time prekeys handed out after the copy was
+		// made would otherwise go out a second time.
+		n, err := o.ForgetOneTimePrekeys(context.Background())
+		if err != nil {
+			o.Close()
+			return fmt.Errorf("forget one-time prekeys: %w", err)
+		}
+		log.Info("restored database: one-time prekeys deleted", "count", n)
+	}
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(office.SoftMemoryLimit(cfg.MemoryBytes))
 	}

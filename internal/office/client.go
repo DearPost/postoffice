@@ -32,6 +32,9 @@ func (o *Office) checkFirstPrekeys(prekeys []dearpost.Prekey, dev dearpost.Devic
 }
 
 func (o *Office) checkPrekeys(prekeys []dearpost.Prekey, dev dearpost.DeviceCertificate) ([]store.Prekey, error) {
+	if err := checkPrekeyBatch(prekeys); err != nil {
+		return nil, err
+	}
 	var out []store.Prekey
 	for _, p := range prekeys {
 		if !bytes.Equal(p.DeviceID, dev.DeviceID) {
@@ -365,16 +368,12 @@ func (o *Office) handleUploadPrekeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	anchor(r) // checking the prekeys took as long as their number
-	if err := o.store.AddPrekeys(r.Context(), keys, maxOneTimePrekeys); err != nil {
-		o.internal(w, err)
-		return
-	}
-	n, err := o.store.OneTimeCount(r.Context(), a.deviceID)
+	st, err := o.store.UploadPrekeys(r.Context(), a.deviceID, keys, maxOneTimePrekeys)
 	if err != nil {
-		o.internal(w, err)
+		o.prekeyError(w, err)
 		return
 	}
-	writeCBOR(w, http.StatusOK, dearpost.PrekeysStatus{OneTimeLeft: n})
+	writeCBOR(w, http.StatusOK, prekeysStatus(st))
 }
 
 func (o *Office) handleBlock(w http.ResponseWriter, r *http.Request)   { o.blockOp(w, r, true) }

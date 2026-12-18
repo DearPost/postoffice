@@ -227,6 +227,7 @@ type Office struct {
 	log      *slog.Logger
 	push     *pushState
 
+	replaceLimit   *limiter // prekey stock replaces per device
 	sendLimit      *limiter
 	lookupLimit    *limiter
 	fedLimit       *limiter
@@ -404,6 +405,9 @@ func New(cfg Config) (*Office, error) {
 		st.Close()
 		return nil, err
 	}
+	// A device replaces its stock weekly, and after a restore or a lost
+	// answer: 12 at once, then one an hour.
+	o.replaceLimit = newLimiter(1, 12)
 	return o, nil
 }
 

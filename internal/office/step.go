@@ -81,6 +81,7 @@ var steppedRoutes = map[string]bool{
 	"POST /v0/inbox/ack":                            true,
 	"PUT /v0/address-record":                        true,
 	"POST /v0/prekeys":                              true,
+	"POST /v0/prekeys/replace":                      true,
 	"POST /v0/blocks":                               true,
 	"POST /v0/blocks/remove":                        true,
 	"POST /v0/push":                                 true,

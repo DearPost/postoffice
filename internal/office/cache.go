@@ -490,7 +490,7 @@ func (o *Office) housekeeping(ctx context.Context) {
 	o.expireReturns(ctx)
 	o.nonces.cleanup(now)
 	o.adjustStep(ctx, now)
-	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.partLimit} {
+	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.partLimit, o.replaceLimit} {
 		l.cleanup(now)
 	}
 	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit} {

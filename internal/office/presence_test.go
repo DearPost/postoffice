@@ -97,8 +97,8 @@ func TestPickupsInvisibleToSenders(t *testing.T) {
 
 	// Bob's device fetches the big letter and reads it slowly; other
 	// pickups take the rest of the pickups' memory.
-	slow := *bob
-	slow.HTTP = &http.Client{Transport: holdTransport{3 * time.Second}}
+	slow := &client.Client{Base: bob.Base, Device: bob.Device, Now: bob.Now, KT: bob.KT,
+		HTTP: &http.Client{Transport: holdTransport{3 * time.Second}}}
 	done := make(chan error, 2)
 	fetch := func() {
 		_, err := slow.FetchEnvelope(ctx, big.EnvelopeID, uint64(len(dearpost.MustMarshal(big))))

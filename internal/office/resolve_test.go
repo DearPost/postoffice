@@ -1,0 +1,128 @@
+package office
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/DearPost/protocol/go/dearpost"
+)
+
+// testResolver returns a resolver whose every domain is served by srv,
+// with a clock the test moves.
+func testResolver(srv *httptest.Server, domains ...string) (*Resolver, *time.Time) {
+	now := time.Unix(1_900_000_000, 0)
+	r := &Resolver{Client: srv.Client(), Overrides: map[string]string{}, CacheFor: time.Hour, Now: func() time.Time { return now }}
+	for _, d := range domains {
+		r.Overrides[d] = srv.URL
+	}
+	return r, &now
+}
+
+// A domain whose descriptor cannot be had is fetched at most once a
+// minute, however often it is asked for.
+func TestResolverFailedDomainOncePerMinute(t *testing.T) {
+	var fetched atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetched.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	r, now := testResolver(srv, "down.test")
+	for i := 0; i < 20; i++ {
+		if _, err := r.Descriptor(context.Background(), "down.test"); !errors.Is(err, ErrOfficeDown) {
+			t.Fatalf("descriptor of a domain whose office is down: %v", err)
+		}
+		*now = now.Add(2 * time.Second)
+	}
+	if n := fetched.Load(); n != 1 {
+		t.Fatalf("fetched %d times in 40 seconds", n)
+	}
+	*now = now.Add(refreshAfter)
+	if _, _, err := r.Refresh(context.Background(), "down.test"); !errors.Is(err, ErrOfficeDown) {
+		t.Fatal(err)
+	}
+	if n := fetched.Load(); n != 2 {
+		t.Fatalf("fetched %d times after a minute", n)
+	}
+}
+
+// Fetches under way are bounded: past maxFlights a domain that needs one
+// is answered as down at once, and nothing is remembered against it.
+func TestResolverBoundsFlights(t *testing.T) {
+	release := make(chan struct{})
+	var started sync.WaitGroup
+	started.Add(maxFlights)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		started.Done()
+		<-release
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	domains := make([]string, maxFlights+1)
+	for i := range domains {
+		domains[i] = fmt.Sprintf("d%d.test", i)
+	}
+	r, _ := testResolver(srv, domains...)
+	var wg sync.WaitGroup
+	for _, d := range domains[:maxFlights] {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.Descriptor(context.Background(), d)
+		}()
+	}
+	started.Wait()
+	last := domains[maxFlights]
+	if _, err := r.Descriptor(context.Background(), last); !errors.Is(err, ErrOfficeDown) {
+		t.Fatalf("a fetch past the bound: %v", err)
+	}
+	close(release)
+	wg.Wait()
+	r.mu.Lock()
+	flights, remembered := len(r.flights), !r.failed[last].IsZero()
+	r.mu.Unlock()
+	if flights != 0 || remembered {
+		t.Fatalf("%d flights left; the domain refused a fetch remembered as failed: %v", flights, remembered)
+	}
+}
+
+// The descriptors held are bounded; making room drops those past CacheFor
+// or their validity first.
+func TestResolverBoundsDescriptors(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	r := &Resolver{CacheFor: time.Hour, Now: func() time.Time { return now }, cache: map[string]cachedDescriptor{}}
+	valid := uint64(now.Add(24 * time.Hour).Unix())
+	for i := 0; i < maxDescriptors; i++ {
+		c := cachedDescriptor{d: dearpost.OfficeDescriptor{ValidUntil: valid}, fetched: now}
+		switch i % 4 {
+		case 1:
+			c.fetched = now.Add(-2 * time.Hour) // past CacheFor
+		case 2:
+			c.d.ValidUntil = uint64(now.Unix()) // past its validity
+		}
+		r.cache[fmt.Sprintf("d%d.test", i)] = c
+	}
+	r.makeRoom(now)
+	if n := len(r.cache); n != maxDescriptors/2 {
+		t.Fatalf("%d descriptors held after making room, want the %d fresh ones", n, maxDescriptors/2)
+	}
+	for k, c := range r.cache {
+		if c.d.ValidUntil <= uint64(now.Unix()) || !within(now, c.fetched, r.CacheFor) {
+			t.Fatalf("%s kept though stale", k)
+		}
+	}
+	for i := len(r.cache); i < maxDescriptors; i++ {
+		r.cache[fmt.Sprintf("e%d.test", i)] = cachedDescriptor{d: dearpost.OfficeDescriptor{ValidUntil: valid}, fetched: now}
+	}
+	r.makeRoom(now)
+	if n := len(r.cache); n != maxDescriptors-1 {
+		t.Fatalf("%d descriptors held when all are fresh, want %d", n, maxDescriptors-1)
+	}
+}

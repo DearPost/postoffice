@@ -79,6 +79,8 @@ type Store struct {
 	res       reservations // uploads in memory (reserve.go)
 	lat       latency      // writer times of the last hour (latency.go)
 	backgroundState
+
+	kt ktState // key transparency, kt.go
 }
 
 // Options configures a store.
@@ -356,6 +358,9 @@ func (s *Store) CreateAddress(ctx context.Context, address string, nameHash, rec
 		if _, err := tx.ExecContext(ctx, `INSERT INTO record_history(address, version, record, stored) VALUES (?, 1, ?, ?)`, address, record, now.Unix()); err != nil {
 			return err
 		}
+		if err := s.ktRecordAdded(ctx, tx, address, 1, record, now); err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO devices(device_id, address) VALUES (?, ?)`, deviceID, address)
 		return err
 	})
@@ -385,6 +390,9 @@ func (s *Store) UpdateRecord(ctx context.Context, address string, prevVersion, n
 			return ErrConflict
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO record_history(address, version, record, stored) VALUES (?, ?, ?, ?)`, address, newVersion, record, now.Unix()); err != nil {
+			return err
+		}
+		if err := s.ktRecordAdded(ctx, tx, address, newVersion, record, now); err != nil {
 			return err
 		}
 		keep := map[string]bool{}
@@ -438,11 +446,12 @@ func (s *Store) DeviceAddress(ctx context.Context, deviceID []byte) (string, err
 	return a, err
 }
 
-// PruneHistory deletes record versions older than the cutoff, keeping the
-// current version.
+// PruneHistory deletes record versions superseded before the cutoff, at
+// most a batch per call; the current version has no successor and stays.
 func (s *Store) PruneHistory(ctx context.Context, cutoff time.Time) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM record_history WHERE stored < ? AND version < (SELECT version FROM addresses a WHERE a.address = record_history.address)`, cutoff.Unix())
+		_, err := tx.ExecContext(ctx, `DELETE FROM record_history WHERE rowid IN
+			(SELECT rowid FROM record_history WHERE superseded < ? LIMIT 5000)`, cutoff.Unix())
 		return err
 	})
 }

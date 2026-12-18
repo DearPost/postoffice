@@ -431,7 +431,14 @@ func (o *Office) handleRegister(w http.ResponseWriter, r *http.Request) {
 		o.writeAPIError(w, e)
 		return
 	}
-	writeCBOR(w, http.StatusCreated, dearpost.LookupResponse{Record: rec})
+	// The new address answers with its pending binding (section 16.6), so
+	// the device checks it like any sender would.
+	stored, p, err := o.kt.proof(r.Context(), rec.Address, 0)
+	if err != nil || stored == nil {
+		o.internal(w, errors.Join(err, errors.New("registered address has no proof")))
+		return
+	}
+	writeCBOR(w, http.StatusCreated, dearpost.LookupResponse{Record: *stored, KTProof: p})
 }
 
 // register creates the address of a register request and returns its
@@ -618,6 +625,9 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 	if o.beforeStore != nil {
 		o.beforeStore(rec.Address)
 	}
+	// The address enters the key transparency log in the transaction that
+	// stores it (section 16.6); its index is computed before.
+	o.kt.indexOf(rec.Address)
 	wctx, cancel := context.WithTimeout(ctx, o.registerWrite)
 	err = o.store.Register(wctx, reg, now)
 	late := errors.Is(wctx.Err(), context.DeadlineExceeded)
@@ -816,6 +826,9 @@ func (o *Office) registrationError(err error) *apiError {
 		return refuse(http.StatusForbidden, dearpost.ErrCodeForbidden, "no valid grant for this address")
 	case errors.Is(err, store.ErrDomainFull):
 		return refuse(http.StatusForbidden, dearpost.ErrCodeForbidden, "the domain has no room for more addresses")
+	}
+	if e := o.kt.refusal(err); e != nil {
+		return e
 	}
 	return internalError(o, err)
 }

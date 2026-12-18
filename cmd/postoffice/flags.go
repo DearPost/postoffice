@@ -57,6 +57,9 @@ type options struct {
 	dnsResolver, dnsBrokenName           string
 	dnsLookupResolver                    string
 	dnsInsecure                          bool
+
+	ktWitnesses, ktWitnessFor      string
+	ktNewGeneration, ktNewPerEpoch uint64
 }
 
 func parseFlags(args []string, getenv func(string) string) (*options, error) {
@@ -104,6 +107,17 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 		return f
 	}
 	envBool := func(name string) bool { v := getenv(name); return v == "1" || v == "true" }
+	envUint := func(name string) uint64 {
+		v := getenv(name)
+		if v == "" {
+			return 0
+		}
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil && envErr == nil {
+			envErr = fmt.Errorf("%s: %q is not a number", name, v)
+		}
+		return n
+	}
 
 	fs.StringVar(&o.domains, "domains", env("DEARPOST_DOMAINS", ""), "comma-separated domains served by this office; the first is primary")
 	fs.StringVar(&o.api, "api", env("DEARPOST_API", ""), "public base URL of the API, e.g. https://post.example.org")
@@ -164,6 +178,11 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.StringVar(&o.dnsLookupResolver, "dns-lookup-resolver", env("DEARPOST_DNS_LOOKUP_RESOLVER", ""),
 		"resolver for the lookups a claimant of a hosted domain can cause, which count for nothing: host[:port] or tls://host[:port]; default the system resolver")
 
+	fs.StringVar(&o.ktWitnesses, "kt-witnesses", env("DEARPOST_KT_WITNESSES", ""), "comma-separated domains of the witnesses that cosign this office's key transparency heads")
+	fs.StringVar(&o.ktWitnessFor, "kt-witness-for", env("DEARPOST_KT_WITNESS_FOR", ""), "comma-separated logs this office audits and cosigns as a witness")
+	fs.Uint64Var(&o.ktNewGeneration, "kt-new-generation", envUint("DEARPOST_KT_NEW_GENERATION"), "start this generation of the key transparency log if it is the next one (README, key transparency); 0 does nothing")
+	fs.Uint64Var(&o.ktNewPerEpoch, "kt-new-per-epoch", envUint("DEARPOST_KT_NEW_PER_EPOCH"), "most new addresses one hourly epoch of the key transparency log admits, at most and by default 8192 (about 196,000 a day)")
+
 	if envErr != nil {
 		return nil, envErr
 	}
@@ -179,6 +198,9 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	}
 	if o.domains == "" || o.api == "" {
 		return nil, errors.New("-domains and -api are required")
+	}
+	if o.ktNewPerEpoch > uint64(office.MaxKTNewPerEpoch) {
+		return nil, fmt.Errorf("-kt-new-per-epoch is at most %d", office.MaxKTNewPerEpoch)
 	}
 	return o, nil
 }
@@ -225,6 +247,10 @@ func (o *options) config() (office.Config, error) {
 		DeviceWindow:           o.deviceWindow,
 		MaxHostedDomains:       o.maxHostedDomains,
 		MaxHostedAddresses:     o.maxHostedAddresses,
+		KTWitnesses:            splitList(o.ktWitnesses),
+		KTWitnessFor:           splitList(o.ktWitnessFor),
+		KTNewGeneration:        o.ktNewGeneration,
+		KTNewPerEpoch:          int(o.ktNewPerEpoch),
 	}
 	if o.maxPerAccount < 1 || o.maxHostedDomains < 1 || o.maxHostedAddresses < 1 || o.deviceWindow <= 0 {
 		return cfg, errors.New("-max-addresses-per-account, -max-hosted-domains, -max-hosted-addresses and -device-window must be positive")

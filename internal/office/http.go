@@ -57,6 +57,7 @@ func (o *Office) Handler() http.Handler {
 	mux.HandleFunc("POST /v0/federation/address/{address}/prekeys", o.handleFedClaim)
 	mux.HandleFunc("POST /v0/federation/envelopes", o.handleFedDeliver)
 	mux.HandleFunc("POST /v0/federation/returns", o.handleFedReturn)
+	o.ktRoutes(mux)
 
 	mux.HandleFunc("GET /healthz", o.handleHealth)
 	mux.HandleFunc("GET /readyz", o.handleReady)
@@ -77,6 +78,7 @@ func (o *Office) Handler() http.Handler {
 // out by it (PROTOCOL.md, section 9.2).
 func (o *Office) guardConn(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(context.WithValue(r.Context(), arrivedKey{}, time.Now()))
 		if r.URL.Path != "/v0/stream" { // streams: at most two per device (hub.go)
 			caps, ha, msg := o.requestCaps(r)
 			// The step counts from here: checking the headers may fetch
@@ -159,6 +161,17 @@ type headAuth struct {
 }
 
 type headAuthKey struct{}
+
+type arrivedKey struct{}
+
+// arrivedAt returns when guardConn got the headers of a request, before it
+// checked them; now if it did not see the request.
+func arrivedAt(r *http.Request) time.Time {
+	if t, ok := r.Context().Value(arrivedKey{}).(time.Time); ok {
+		return t
+	}
+	return time.Now()
+}
 
 // headAuthOf returns what guardConn authenticated, or nil.
 func headAuthOf(r *http.Request) *headAuth {
@@ -293,8 +306,11 @@ func (g *guardWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 
 func (o *Office) securityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The office's clock: apps on an office with open registration take
-		// the time for a new device from it (PROTOCOL.md, section 9.1).
+		// The office's clock, the one it checks signed requests and signs
+		// heads with: apps on an office with open registration take the
+		// time for a new device from it (PROTOCOL.md, section 9.1), and
+		// clients compare it with theirs to tell a wrong device clock
+		// (section 16.8).
 		w.Header().Set("Date", o.cfg.Now().UTC().Format(http.TimeFormat))
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -522,9 +538,10 @@ func (o *Office) verifyOffice(ctx context.Context, p *dearpost.ParsedRequestAuth
 		return "", errUnauthorized
 	}
 	if err := p.Verify(d.DomainKey); err != nil {
-		// The key may have changed since we cached the descriptor.
-		o.resolver.Forget(domain)
-		if d, err = o.resolver.Descriptor(ctx, domain); err != nil || p.Verify(d.DomainKey) != nil {
+		// The key may have changed since we cached the descriptor; it is
+		// fetched again at most once a minute per domain.
+		var fresh bool
+		if d, fresh, err = o.resolver.Refresh(ctx, domain); err != nil || !fresh || p.Verify(d.DomainKey) != nil {
 			return "", errUnauthorized
 		}
 	}

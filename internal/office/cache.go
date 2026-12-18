@@ -521,13 +521,18 @@ const expireTickBudget = 200 * time.Millisecond
 // that slow calls to other post offices never hold up expiry: expiry and
 // cache maintenance in small bounded steps, returns as soon as they are
 // queued (and every SweepEvery for retries), housekeeping every
-// SweepEvery, checks of hosted domains, and push signals.
+// SweepEvery, checks of hosted domains, push signals, and the epochs of
+// the key transparency log.
 func (o *Office) Run(ctx context.Context) {
 	var wg sync.WaitGroup
-	wg.Add(4)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
 		o.pushLoop(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		o.kt.run(ctx)
 	}()
 	go func() {
 		// Domain checks wait on DNS, so they run apart from the rest.

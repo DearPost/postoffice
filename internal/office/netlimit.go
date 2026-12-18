@@ -9,19 +9,24 @@ import (
 	"time"
 )
 
-// Unauthenticated requests that cost the office work (registration,
-// rebind, challenges) are limited per network, in memory only. Nothing
-// about the network is stored or logged. IPv4 clients are counted per
-// address, IPv6 clients per /64, because one person easily holds a whole
-// /64. Registration and rebinds also count each /24 and /48, and a /48
-// from which many /64s are counted at once becomes one network, so one
-// site cannot fill the table with its /64s or spread its requests over
-// them. Nothing is grouped wider than a /24 or a /48: an attacker cannot
-// lock out a whole provider. Rebinds have their own budget, so a flood of
-// registrations cannot keep someone who lost everything from their
-// address; challenges count only the narrow network. The tables are
-// bounded: when one is full, a new network takes the place of an idle one
-// and never waits for room.
+// Requests that cost the office work before anyone is authenticated
+// (registration, rebind, challenges, witness reports, and history and
+// cosign requests that fail authentication) are limited per network, in
+// memory only. Nothing about the network is stored or logged. IPv4
+// clients are counted per address, IPv6 clients per /64, because one
+// person easily holds a whole /64. Registration and rebinds also count
+// each /24 and /48, and a /48 from which many /64s are counted at once
+// becomes one network, so one site cannot fill the table with its /64s or
+// spread its requests over them. Nothing is grouped wider than a /24 or a
+// /48: an attacker cannot lock out a whole provider. Rebinds have their
+// own budget, so a flood of registrations cannot keep someone who lost
+// everything from their address. Challenges, witness reports and failed
+// history and cosign requests count only the narrow network, so that a
+// host outside the device's address (IPv4) or /64 (IPv6) cannot use up the
+// device's budget; nothing limits witness reports from all networks
+// together, so that no network can make the witness refuse another. The
+// tables are bounded: when one is full, a new network takes the place of
+// an idle one and never waits for room.
 
 // clientAddr returns the address of the client. Behind trusted reverse
 // proxies it takes the right-most address in X-Forwarded-For that is not
@@ -143,6 +148,21 @@ func (n *netLimiter) allow(a netip.Addr, now time.Time) (bool, time.Duration) {
 		n.sites[wide]++
 	}
 	return ok, wait
+}
+
+// refund gives back the token a request from a's network took with allow,
+// once the request turned out not to be one the budget counts: a request
+// that might fail takes its token before the work, so that requests at
+// once cannot all pass a budget that has one token left. Narrow-only
+// limiters refund; others take what they take.
+func (n *netLimiter) refund(a netip.Addr) {
+	if n.wide != nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	narrow, _ := networkKeys(a, false)
+	n.narrow.refund(narrow)
 }
 
 // forgetNarrow keeps the /64 count of a /48 in step when the narrow table

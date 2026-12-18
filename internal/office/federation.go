@@ -31,20 +31,11 @@ func (o *Office) handleFedLookup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rec, err := o.localRecord(r.Context(), address)
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoSuchAddress, "")
+	since, ok := uintParam(w, r, "kt_since")
+	if !ok {
 		return
 	}
-	if errors.Is(err, errAddressClosed) {
-		o.writeClosed(w, r.Context(), address)
-		return
-	}
-	if err != nil {
-		o.internal(w, err)
-		return
-	}
-	writeCBOR(w, http.StatusOK, dearpost.LookupResponse{Record: rec})
+	o.writeLocalLookup(w, r, address, since)
 }
 
 func (o *Office) handleFedClaim(w http.ResponseWriter, r *http.Request) {
@@ -55,9 +46,11 @@ func (o *Office) handleFedClaim(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	anchor(r)
-	b, err := o.claimLocalPrekeys(r.Context(), address)
-	o.writeBundle(w, r, address, b, err)
+	since, ok := uintParam(w, r, "kt_since")
+	if !ok {
+		return
+	}
+	o.writeLocalClaim(w, r, address, since)
 }
 
 func (o *Office) handleFedReturn(w http.ResponseWriter, r *http.Request) {

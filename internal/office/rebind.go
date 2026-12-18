@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/DearPost/postoffice/internal/store"
@@ -145,11 +146,28 @@ func (o *Office) handleRebindCommit(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, body, &c) {
 		return
 	}
+	since, ok := uintParam(w, r, "kt_since")
+	if !ok {
+		return
+	}
 	if e := o.commitRebind(r.Context(), &c); e != nil {
 		o.writeAPIError(w, e)
 		return
 	}
-	writeCBOR(w, http.StatusOK, dearpost.LookupResponse{Record: c.Record})
+	// The answer carries the pending binding of the new version (16.6).
+	o.writeOwnProof(w, r.Context(), c.Record.Address, since)
+}
+
+// writeOwnProof answers a record change with the stored record and the
+// proof that carries its pending binding (section 16.6), with the steps
+// from the version the device knows.
+func (o *Office) writeOwnProof(w http.ResponseWriter, ctx context.Context, address string, since uint64) {
+	stored, p, err := o.kt.proof(ctx, address, since)
+	if err != nil || stored == nil {
+		o.internal(w, errors.Join(err, errors.New("changed address has no proof")))
+		return
+	}
+	writeCBOR(w, http.StatusOK, dearpost.LookupResponse{Record: *stored, KTProof: p})
 }
 
 func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *apiError {
@@ -216,6 +234,9 @@ func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *ap
 			old = append(old, d.DeviceID)
 		}
 	}
+	// The version enters the key transparency log in the transaction that
+	// stores it (section 16.6); its index is computed before.
+	o.kt.indexOf(rec.Address)
 	err = o.store.StartRebind(ctx, store.RebindStart{
 		Address:     rec.Address,
 		PrevVersion: prev.Version,
@@ -240,6 +261,9 @@ func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *ap
 		// are not capped, so this is only a store that cannot write:
 		// retry soon, well within the ticket's lifetime.
 		return &apiError{status: http.StatusServiceUnavailable, code: dearpost.ErrCodeCacheFull, msg: "", retry: rebindRetry}
+	}
+	if e := o.kt.refusal(err); e != nil {
+		return e
 	}
 	if err != nil {
 		return internalError(o, err)
@@ -268,8 +292,14 @@ func (o *Office) handleRebindCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	encoded := dearpost.MustMarshal(rec)
 	cur := a.record
+	// The device knows the record it cancels, or an older one.
+	since := cur.Version
+	if s, err := strconv.ParseUint(r.URL.Query().Get("kt_since"), 10, 64); err == nil && s < since {
+		since = s
+	}
 	if bytes.Equal(dearpost.MustMarshal(cur), encoded) {
-		writeCBOR(w, http.StatusOK, dearpost.LookupResponse{Record: rec}) // cancelled before
+		// Cancelled before: the device knew the version it cancelled.
+		o.writeOwnProof(w, r.Context(), rec.Address, min(since, cur.Version-1))
 		return
 	}
 	if !cur.RebindPending(now) {
@@ -290,9 +320,13 @@ func (o *Office) handleRebindCancel(w http.ResponseWriter, r *http.Request) {
 	for _, d := range cur.Devices {
 		remove = append(remove, d.DeviceID)
 	}
+	o.kt.indexOf(rec.Address) // outside the transaction that stores the record
 	err := o.store.CancelRebind(r.Context(), rec.Address, cur.Version, rec.Version, encoded, remove, now)
 	if errors.Is(err, store.ErrConflict) {
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "")
+		return
+	}
+	if o.kt.writeRefused(w, err) {
 		return
 	}
 	if err != nil {
@@ -301,7 +335,7 @@ func (o *Office) handleRebindCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	o.hub.dropDevices(rec.Address, remove)
 	o.hub.wakeAddress(rec.Address)
-	writeCBOR(w, http.StatusOK, dearpost.LookupResponse{Record: rec})
+	o.writeOwnProof(w, r.Context(), rec.Address, since)
 }
 
 // sameDevices reports whether two records list the same devices and

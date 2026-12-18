@@ -21,8 +21,12 @@ import (
 // The people in these tests are made up.
 
 // TestRegisterSkewedClock: the app takes the time for the new device from
-// the office, so a device whose clock is far off registers all the same,
-// on an office with attested and with open registration.
+// the office, so the office takes the request of a device whose clock is
+// far off, on an office with attested and with open registration. The
+// device checks the key transparency proof of the answer with its own
+// clock: one far behind cannot, and is told to set its clock
+// (client.ErrClockSkew); the request stays pending, and sent again once
+// the clock is right it gets the stored record and its proof verifies.
 func TestRegisterSkewedClock(t *testing.T) {
 	ctx := context.Background()
 	w, p := newAttestedWorld(t, 0, "a.test")
@@ -32,7 +36,8 @@ func TestRegisterSkewedClock(t *testing.T) {
 			o.cfg.Registration = RegistrationOpen
 		}
 		for i, skew := range []time.Duration{-16 * time.Minute, -2 * time.Hour, 6 * time.Minute, 2 * time.Hour} {
-			now := func() time.Time { return w.clk.Now().Add(skew) }
+			off := skew // the device's clock is set right below
+			now := func() time.Time { return w.clk.Now().Add(off) }
 			addr := "skew" + string(rune('a'+i))
 			if open {
 				addr += ".open"
@@ -48,7 +53,16 @@ func TestRegisterSkewedClock(t *testing.T) {
 			if !open {
 				opt.Attester = p.ios(w.clk, "skew-apple-"+addr)
 			}
-			if _, err := c.RegisterWith(ctx, opt); err != nil {
+			_, err = c.RegisterWith(ctx, opt)
+			if skew < -dearpost.MaxClockSkew {
+				if !errors.Is(err, client.ErrClockSkew) || c.PendingRegistration == nil {
+					t.Errorf("open %v, device clock %+v: %v", open, skew, err)
+					continue
+				}
+				off = 0
+				_, err = c.RegisterWith(ctx, opt)
+			}
+			if err != nil {
 				t.Errorf("open %v, device clock %+v: %v", open, skew, err)
 			}
 		}

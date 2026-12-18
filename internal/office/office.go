@@ -31,6 +31,10 @@ const (
 	RegistrationAttested = "attested" // the office's app on a real device, signed in with Apple or Google
 )
 
+// MaxKTNewPerEpoch is the most new addresses one epoch of the log admits:
+// half of an epoch, so that changes of existing addresses always find room.
+const MaxKTNewPerEpoch = dearpost.MaxKTChanges / 2
+
 // Config configures a post office.
 type Config struct {
 	Domains      []string // served domains; the first is the primary one
@@ -86,6 +90,16 @@ type Config struct {
 	// IPv4 address or IPv6 /64; four times that for a /24 or /48), streams
 	// apart. Default 256: generous for carrier-grade NAT.
 	NetworkRequests int
+
+	// Key transparency (PROTOCOL.md, section 16).
+	KTWitnesses  []string // witness domains asked to cosign this office's heads
+	KTWitnessFor []string // logs this office audits and cosigns as a witness
+	// KTNewGeneration, if not 0, starts that generation of the log when it
+	// is the next one; it does nothing once the log is in it.
+	KTNewGeneration uint64
+	// KTNewPerEpoch is the most new addresses one epoch of the log admits,
+	// at most MaxKTNewPerEpoch; 0 means that.
+	KTNewPerEpoch int
 
 	// Reverse proxies whose X-Forwarded-For is believed when limiting
 	// requests per network.
@@ -221,6 +235,7 @@ type Office struct {
 	resolver *Resolver
 	fed      *fedClient // calls for senders: lookups, claims, deliveries
 	retFed   *fedClient // calls of the return workers, apart from senders'
+	ktFed    *fedClient // calls of key transparency, apart from both
 	twins    twins      // identical envelopes in flight wait for each other
 	hub      *hub
 	nonces   *nonceCache
@@ -283,6 +298,8 @@ type Office struct {
 	acks *ackWriter
 
 	draining atomic.Bool
+
+	kt *ktEngine
 }
 
 // New opens the office state in cfg.DataDir, creating the domain key on
@@ -304,6 +321,21 @@ func New(cfg Config) (*Office, error) {
 	push, err := newPushState(cfg.PushGateways)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.KTWitnesses, err = ktDomainList(cfg.KTWitnesses, cfg.Domains); err != nil {
+		return nil, fmt.Errorf("office: witnesses: %w", err)
+	}
+	switch {
+	case cfg.KTNewPerEpoch == 0:
+		cfg.KTNewPerEpoch = ktNewPerEpoch
+	case cfg.KTNewPerEpoch < 0 || cfg.KTNewPerEpoch > ktNewPerEpoch:
+		return nil, fmt.Errorf("office: new addresses per epoch must be between 1 and %d", ktNewPerEpoch)
+	}
+	if len(cfg.KTWitnesses) > ktMaxWitnesses {
+		return nil, fmt.Errorf("office: at most %d witnesses", ktMaxWitnesses)
+	}
+	if cfg.KTWitnessFor, err = ktDomainList(cfg.KTWitnessFor, cfg.Domains); err != nil {
+		return nil, fmt.Errorf("office: witnessed logs: %w", err)
 	}
 	if err := prepareDataDir(cfg.DataDir, cfg.Logger); err != nil {
 		return nil, err
@@ -391,6 +423,7 @@ func New(cfg Config) (*Office, error) {
 	o.sendMem, o.pickMem, o.retMem, o.unauthMem = newMemory(cfg.MemoryBytes)
 	o.fed.mem = o.sendMem
 	o.retFed = &fedClient{resolver: res, client: o.fed.client, key: key, now: cfg.Now, gate: newOutGate(returnWorkers, 2), mem: o.retMem}
+	o.ktFed = &fedClient{resolver: res, client: o.fed.client, key: key, now: cfg.Now, gate: newOutGate(ktOutGlobal, ktOutPerDomain), mem: newBudget(ktOutMemory)}
 	ctx, stop := context.WithCancel(context.Background())
 	o.stop = stop
 	if err := o.loadHosted(ctx); err != nil {
@@ -401,6 +434,13 @@ func New(cfg Config) (*Office, error) {
 	}
 	if err := o.startSkeletonBackfill(ctx); err != nil {
 		stop()
+		o.acks.close()
+		st.Close()
+		return nil, err
+	}
+	if o.kt, err = newKTEngine(o); err != nil {
+		stop()
+		o.background.Wait()
 		o.acks.close()
 		st.Close()
 		return nil, err
@@ -542,6 +582,7 @@ func noTimeout(c *http.Client) *http.Client {
 func (o *Office) Close() error {
 	o.stop()
 	o.background.Wait()
+	o.kt.witness.wait()
 	o.acks.close()
 	return o.store.Close()
 }
@@ -583,11 +624,15 @@ func (o *Office) Descriptor(domain string) (dearpost.OfficeDescriptor, error) {
 		return dearpost.OfficeDescriptor{}, fmt.Errorf("office: %s is not served here", domain)
 	}
 	d := dearpost.OfficeDescriptor{
-		V:          dearpost.Version,
-		Domain:     domain,
-		API:        o.cfg.APIBase,
-		KT:         false,
-		ValidUntil: uint64(o.cfg.Now().Add(30 * 24 * time.Hour).Unix()),
+		V:            dearpost.Version,
+		Domain:       domain,
+		API:          o.cfg.APIBase,
+		KT:           true,
+		KTLog:        o.kt.log,
+		KTGeneration: o.kt.gen,
+		KTStart:      uint64(o.kt.genStart),
+		VRFKey:       o.kt.vrf.Public(),
+		ValidUntil:   uint64(o.cfg.Now().Add(30 * 24 * time.Hour).Unix()),
 	}
 	if len(o.push.gateways) > 0 {
 		d.PushGateway = o.push.gateways[0] // informative; devices ask GET /v0/push/gateways

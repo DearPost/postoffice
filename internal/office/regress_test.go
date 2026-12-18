@@ -278,7 +278,7 @@ type fillsShare struct {
 // stored (section 8.2): the sender does not wait days for a letter that
 // arrived.
 func TestSenderShareShowsNoPickup(t *testing.T) {
-	base := time.Now().Truncate(time.Hour).Add(20 * time.Minute)
+	base := time.Now().Truncate(time.Hour).Add(time.Hour + 20*time.Minute)
 	run := func(fate string) fillsShare {
 		w := newWorld(t, 64<<20, "a.test")
 		w.exact()
@@ -358,7 +358,7 @@ func TestSenderShareShowsNoPickup(t *testing.T) {
 // which remembers it passed it on, and by the recipient's, when the
 // sender's post office lost the answer and delivers it again.
 func TestDomainShareShowsNoPickup(t *testing.T) {
-	base := time.Now().Truncate(time.Hour).Add(20 * time.Minute)
+	base := time.Now().Truncate(time.Hour).Add(time.Hour + 20*time.Minute)
 	run := func(fate string) fillsShare {
 		w := newWorld(t, 64<<20, "a.test", "b.test")
 		w.exact()
@@ -560,7 +560,7 @@ func TestForwardedRetryAnsweredAtOnce(t *testing.T) {
 func TestTotalCreditedHourly(t *testing.T) {
 	w := newWorld(t, 64<<20, "a.test")
 	w.exact()
-	w.clk.Set(time.Now().Truncate(time.Hour).Add(20 * time.Minute))
+	w.clk.Set(time.Now().Truncate(time.Hour).Add(time.Hour + 20*time.Minute))
 	ctx := context.Background()
 	o := w.offices["a.test"]
 	bob := w.user("bob@a.test")

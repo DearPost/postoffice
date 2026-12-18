@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/DearPost/postoffice/internal/store"
@@ -63,6 +64,10 @@ func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	since, ok := uintParam(w, r, "kt_since")
+	if !ok {
+		return
+	}
 	if ok, wait := o.lookupLimit.allow(string(a.deviceID), o.cfg.Now()); !ok {
 		retryAfter(w, wait)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
@@ -70,33 +75,21 @@ func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
 	}
 	_, domain := dearpost.SplitAddress(address)
 	if o.isLocal(domain) {
-		rec, err := o.localRecord(r.Context(), address)
-		if errors.Is(err, store.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoSuchAddress, "")
-			return
-		}
-		if errors.Is(err, errAddressClosed) {
-			o.writeClosed(w, r.Context(), address)
-			return
-		}
-		if err != nil {
-			o.internal(w, err)
-			return
-		}
-		writeCBOR(w, http.StatusOK, dearpost.LookupResponse{Record: rec})
+		o.writeLocalLookup(w, r, address, since)
 		return
 	}
 	var lr dearpost.LookupResponse
 	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
 	defer cancel()
-	if !o.remote(w, r, ctx, domain, outbound{method: http.MethodGet, path: "/v0/federation/address/" + url.PathEscape(address), signer: o.cfg.Domains[0], limit: maxLookupAnswer}, &lr) {
+	raw, ok := o.remoteRaw(w, r, ctx, domain, outbound{method: http.MethodGet, path: "/v0/federation/address/" + url.PathEscape(address) + ktSinceQuery(since), signer: o.cfg.Domains[0], limit: maxLookupAnswer}, &lr)
+	if !ok {
 		return
 	}
 	if err := lr.Record.Verify(); err != nil || lr.Record.Address != address {
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "remote record does not verify")
 		return
 	}
-	writeCBOR(w, http.StatusOK, lr)
+	writeRaw(w, http.StatusOK, raw)
 }
 
 func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
@@ -108,6 +101,10 @@ func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	since, ok := uintParam(w, r, "kt_since")
+	if !ok {
+		return
+	}
 	if ok, wait := o.lookupLimit.allow(string(a.deviceID), o.cfg.Now()); !ok {
 		retryAfter(w, wait)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
@@ -115,15 +112,14 @@ func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	_, domain := dearpost.SplitAddress(address)
 	if o.isLocal(domain) {
-		anchor(r)
-		b, err := o.claimLocalPrekeys(r.Context(), address)
-		o.writeBundle(w, r, address, b, err)
+		o.writeLocalClaim(w, r, address, since)
 		return
 	}
 	var b dearpost.PrekeyBundle
 	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
 	defer cancel()
-	if !o.remote(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + "/prekeys", signer: o.cfg.Domains[0], limit: maxLookupAnswer}, &b) {
+	raw, ok := o.remoteRaw(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + "/prekeys" + ktSinceQuery(since), signer: o.cfg.Domains[0], limit: maxLookupAnswer}, &b)
+	if !ok {
 		return
 	}
 	err := b.Record.Verify() // as long as the other post office makes it
@@ -132,7 +128,7 @@ func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "remote record does not verify")
 		return
 	}
-	writeCBOR(w, http.StatusOK, b)
+	writeRaw(w, http.StatusOK, raw)
 }
 
 func (o *Office) writeBundle(w http.ResponseWriter, r *http.Request, address string, b dearpost.PrekeyBundle, err error) {
@@ -154,6 +150,15 @@ func (o *Office) writeBundle(w http.ResponseWriter, r *http.Request, address str
 // remote calls another post office for a client and translates failures
 // into the answers of PROTOCOL.md section 5.2.
 func (o *Office) remote(w http.ResponseWriter, r *http.Request, ctx context.Context, domain string, out outbound, v any) bool {
+	_, ok := o.remoteRaw(w, r, ctx, domain, out, v)
+	return ok
+}
+
+// remoteRaw is remote that also returns the exact bytes of a successful
+// answer. Records and key transparency proofs are passed on in these bytes:
+// hashes and signatures cover them exactly (PROTOCOL.md 16.3), so the
+// office never re-encodes what it relays.
+func (o *Office) remoteRaw(w http.ResponseWriter, r *http.Request, ctx context.Context, domain string, out outbound, v any) ([]byte, bool) {
 	ans, err := o.fed.call(ctx, domain, out)
 	// The other post office answers when it likes, and the sender may run
 	// it: the step counts from its answer (step.go).
@@ -161,19 +166,19 @@ func (o *Office) remote(w http.ResponseWriter, r *http.Request, ctx context.Cont
 	switch {
 	case errors.Is(err, ErrNoOffice):
 		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoPostOffice, "")
-		return false
+		return nil, false
 	case errors.Is(err, errOutBusy):
 		o.metrics.refusedOutbound.Add(1)
 		retryAfter(w, outWait)
 		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeOfficeDown, "")
-		return false
+		return nil, false
 	case errors.Is(err, errAnswerLarge):
 		o.metrics.refusedOutbound.Add(1)
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "answer too large")
-		return false
+		return nil, false
 	case err != nil:
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "")
-		return false
+		return nil, false
 	}
 	defer ans.release()
 	if ans.status/100 != 2 {
@@ -187,19 +192,31 @@ func (o *Office) remote(w http.ResponseWriter, r *http.Request, ctx context.Cont
 		}
 		var e dearpost.ErrorResponse
 		if dearpost.Unmarshal(ans.data, &e) != nil || e.Error == "" {
-			e = dearpost.ErrorResponse{Error: dearpost.ErrCodeOfficeDown}
+			writeErr(w, status, dearpost.ErrCodeOfficeDown, "")
+			return nil, false
 		}
-		writeCBOR(w, status, e)
-		return false
+		// An error with a proof of an empty index, or with a move pointer,
+		// is relayed as it came.
+		writeRaw(w, status, ans.data)
+		return nil, false
 	}
+	// The bytes outlive the answer's buffer.
+	data := bytes.Clone(ans.data)
 	if v == nil {
-		return true
+		return data, true
 	}
-	if err := dearpost.Unmarshal(ans.data, v); err != nil {
+	if err := dearpost.Unmarshal(data, v); err != nil {
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "bad answer from the remote post office")
-		return false
+		return nil, false
 	}
-	return true
+	return data, true
+}
+
+// writeRaw writes a CBOR answer exactly as it was received.
+func writeRaw(w http.ResponseWriter, status int, data []byte) {
+	w.Header().Set("Content-Type", dearpost.ContentType)
+	w.WriteHeader(status)
+	w.Write(data)
 }
 
 func (o *Office) handleAck(w http.ResponseWriter, r *http.Request) {
@@ -332,10 +349,16 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 			ids = append(ids, d.DeviceID)
 		}
 	}
+	// The version enters the key transparency log in the transaction that
+	// stores it, or neither happens (16.6); its index is computed before.
+	o.kt.indexOf(rec.Address)
 	anchor(r) // checking the record took as long as its devices
 	err = o.store.UpdateRecord(r.Context(), rec.Address, old.Version, rec.Version, dearpost.MustMarshal(rec), ids, now)
 	if errors.Is(err, store.ErrConflict) {
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "")
+		return
+	}
+	if o.kt.writeRefused(w, err) {
 		return
 	}
 	if err != nil {
@@ -350,7 +373,13 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	}
 	o.hub.dropDevices(rec.Address, gone) // revoked devices lose their stream
 	o.hub.wakeAddress(rec.Address)       // other devices learn about the change
-	writeCBOR(w, http.StatusOK, dearpost.LookupResponse{Record: rec})
+	// The answer carries the pending binding of the new version (16.6),
+	// with the steps from the version the device knows.
+	since := old.Version
+	if s, err := strconv.ParseUint(r.URL.Query().Get("kt_since"), 10, 64); err == nil && s < since {
+		since = s
+	}
+	o.writeOwnProof(w, r.Context(), rec.Address, since)
 }
 
 func (o *Office) handleUploadPrekeys(w http.ResponseWriter, r *http.Request) {

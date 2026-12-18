@@ -381,6 +381,16 @@ func (o *Office) MetricsHandler() http.Handler {
 		}
 		m.mu.Unlock()
 		p("dearpost_http_requests_total", "HTTP requests by route and status class.", "counter", lines...)
+		// Key transparency (README, "Key transparency").
+		ktm := o.kt.snapshot(r.Context())
+		names := make([]string, 0, len(ktm))
+		for k := range ktm {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			fmt.Fprintf(w, "dearpost_kt_%s %d\n", k, ktm[k])
+		}
 	})
 }
 

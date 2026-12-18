@@ -49,6 +49,7 @@ type pushWorld struct {
 func newPushWorld(t *testing.T, domains ...string) *pushWorld {
 	t.Helper()
 	w := &world{t: t, clk: &clock{t: time.Now()}, offices: map[string]*testOffice{}}
+	w.clk.moved = w.closeDueEpochs
 	pw := &pushWorld{world: w, apns: pushtest.NewAPNs(t), fcm: pushtest.NewFCM(t)}
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
 

@@ -2,6 +2,7 @@ package office
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,6 +19,10 @@ import (
 type clock struct {
 	mu sync.Mutex
 	t  time.Time
+	// moved runs after the clock is moved, outside the lock: the test
+	// world closes the epochs of key transparency logs that are due, as
+	// the offices' background loops would within seconds.
+	moved func()
 }
 
 func (c *clock) Now() time.Time {
@@ -29,13 +34,37 @@ func (c *clock) Now() time.Time {
 func (c *clock) Advance(d time.Duration) {
 	c.mu.Lock()
 	c.t = c.t.Add(d)
+	moved := c.moved
 	c.mu.Unlock()
+	if moved != nil {
+		moved()
+	}
 }
 
 func (c *clock) Set(t time.Time) {
 	c.mu.Lock()
 	c.t = t
+	moved := c.moved
 	c.mu.Unlock()
+	if moved != nil {
+		moved()
+	}
+}
+
+// closeDueEpochs closes the epoch of every office's log whose end has
+// passed, as Run does in the background.
+func (w *world) closeDueEpochs() {
+	ctx := context.Background()
+	for _, to := range w.offices {
+		if to.Office == nil {
+			continue
+		}
+		if due, err := to.kt.due(ctx); err == nil && due {
+			if err := to.kt.closeEpoch(ctx); err != nil && !errors.Is(err, errKTHeld) {
+				w.t.Errorf("close epoch of %s: %v", to.conf.Domains[0], err)
+			}
+		}
+	}
 }
 
 type testOffice struct {
@@ -96,6 +125,7 @@ func newWorldWith(t *testing.T, cacheBytes int64, mod func(w *world, c *Config),
 func newWorldMod(t *testing.T, adjust func(*world, *Config), domains ...string) *world {
 	t.Helper()
 	w := &world{t: t, clk: &clock{t: time.Now()}, offices: map[string]*testOffice{}}
+	w.clk.moved = w.closeDueEpochs
 	peers := map[string]string{}
 	for _, d := range domains {
 		to := &testOffice{}

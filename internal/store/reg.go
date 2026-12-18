@@ -284,6 +284,9 @@ func (s *Store) Register(ctx context.Context, r Registration, now time.Time) err
 		if _, err := tx.ExecContext(ctx, `INSERT INTO record_history(address, version, record, stored) VALUES (?, 1, ?, ?)`, r.Address, r.Record, now.Unix()); err != nil {
 			return err
 		}
+		if err := s.ktRecordAdded(ctx, tx, r.Address, 1, r.Record, now); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO devices(device_id, address) VALUES (?, ?)`, r.DeviceID, r.Address); err != nil {
 			return err
 		}
@@ -566,6 +569,9 @@ func (s *Store) StartRebind(ctx context.Context, r RebindStart, now time.Time) e
 		if _, err := tx.ExecContext(ctx, `INSERT INTO record_history(address, version, record, stored) VALUES (?, ?, ?, ?)`, r.Address, r.Version, r.Record, now.Unix()); err != nil {
 			return err
 		}
+		if err := s.ktRecordAdded(ctx, tx, r.Address, r.Version, r.Record, now); err != nil {
+			return err
+		}
 		for _, d := range r.NewDevices {
 			res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO devices(device_id, address) VALUES (?, ?)`, d, r.Address)
 			if err != nil {
@@ -621,6 +627,9 @@ func (s *Store) CancelRebind(ctx context.Context, address string, prevVersion, v
 			return ErrConflict
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO record_history(address, version, record, stored) VALUES (?, ?, ?, ?)`, address, version, record, now.Unix()); err != nil {
+			return err
+		}
+		if err := s.ktRecordAdded(ctx, tx, address, version, record, now); err != nil {
 			return err
 		}
 		if err := w.removeDevices(remove); err != nil {

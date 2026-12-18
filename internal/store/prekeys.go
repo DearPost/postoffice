@@ -33,11 +33,12 @@ type PrekeyStatus struct {
 	NextID      uint64 // next_prekey_id
 }
 
-type querier interface {
+// rowQuerier is what both *sql.DB and *sql.Tx offer for one row.
+type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func prekeyStatusTx(ctx context.Context, q querier, deviceID []byte) (PrekeyStatus, error) {
+func prekeyStatusTx(ctx context.Context, q rowQuerier, deviceID []byte) (PrekeyStatus, error) {
 	var st PrekeyStatus
 	// The watermark is never below the ids held, even for prekeys stored
 	// by a path that did not keep it.

@@ -2,8 +2,6 @@ package office
 
 import (
 	"context"
-	"io"
-	"log/slog"
 	"net/http/httptest"
 	"sync"
 	"testing"
@@ -40,11 +38,18 @@ type world struct {
 	t       *testing.T
 	clk     *clock
 	offices map[string]*testOffice
+	peers   map[string]string
 }
 
 // newWorld starts one office per domain, all on loopback, each knowing
 // where the others are.
 func newWorld(t *testing.T, cacheBytes int64, domains ...string) *world {
+	return newWorldWith(t, cacheBytes, nil, domains...)
+}
+
+// newWorldWith is newWorld with a hook that adjusts each office's config.
+// extra maps further domains (hosted ones) to the office that serves them.
+func newWorldWith(t *testing.T, cacheBytes int64, mod func(w *world, c *Config), domains ...string) *world {
 	t.Helper()
 	w := &world{t: t, clk: &clock{t: time.Now()}, offices: map[string]*testOffice{}}
 	peers := map[string]string{}
@@ -54,23 +59,21 @@ func newWorld(t *testing.T, cacheBytes int64, domains ...string) *world {
 		srvs[d] = srv
 		peers[d] = "http://" + srv.Listener.Addr().String()
 	}
+	w.peers = peers
 	for _, d := range domains {
-		o, err := New(Config{
-			Domains:           []string{d},
-			APIBase:           peers[d],
-			DataDir:           t.TempDir(),
-			CacheBytes:        cacheBytes,
-			Registration:      RegistrationOpen,
-			Peers:             peers,
-			Now:               w.clk.Now,
-			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-			DirectPassTimeout: 2 * time.Second,
-		})
+		cfg := testConfig(t, d)
+		cfg.APIBase, cfg.CacheBytes, cfg.Peers, cfg.Now = peers[d], cacheBytes, peers, w.clk.Now
+		if mod != nil {
+			mod(w, &cfg)
+		}
+		o, err := New(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		// Every test registers from the same loopback IP.
-		o.registerLimit = newLimiter(1e6, 1000)
+		o.registerLimit = newNetLimiter(1e6, 1000, 1e6, 1000, 1e6)
+		o.challengeLimit = newNarrowLimiter(1e6, 1000, 1e6)
+		o.rebindLimit = newNetLimiter(1e6, 1000, 1e6, 1000, 1e6)
 		srvs[d].Config.Handler = o.Handler()
 		srvs[d].Start()
 		t.Cleanup(func() { srvs[d].Close(); o.Close() })

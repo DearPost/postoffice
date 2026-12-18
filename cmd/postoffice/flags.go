@@ -1,0 +1,326 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/DearPost/postoffice/internal/attest"
+	"github.com/DearPost/postoffice/internal/office"
+	"github.com/DearPost/postoffice/internal/resolver"
+)
+
+const openWarning = `
+WARNING: REGISTRATION IS OPEN.
+Anyone who reaches this post office can create addresses without the app,
+a real device or an Apple or Google account. Use open registration only for
+tests and private offices; a public office uses -registration attested.
+`
+
+// options are the command line flags, each with a DEARPOST_* environment
+// variable as its default.
+type options struct {
+	log *slog.Logger // for the counting resolver's probe; nothing if nil
+
+	domains, api, listen, data, cache string
+	registration, reserved, push      string
+	acme                              bool
+	peers                             peerFlag
+
+	maxPerAccount, deviceLimit int
+	deviceWindow               time.Duration
+	trustedProxies             string
+
+	appleTeam, appleBundle, appleAudiences  string
+	appleMacID                              string
+	appAttestEnv, appAttestCats, appAttestV string
+	allowUnknownKeyPolicies                 bool
+	deviceCheckKey, deviceCheckKeyID        string
+
+	googleClientIDs, playPackage, playCerts, playServiceAccount string
+	playRequireLicensed                                         bool
+
+	maxHostedDomains, maxHostedAddresses int
+	dnsResolver, dnsBrokenName           string
+	dnsLookupResolver                    string
+	dnsInsecure                          bool
+}
+
+func parseFlags(args []string, getenv func(string) string) (*options, error) {
+	o := &options{peers: peerFlag{}}
+	fs := flag.NewFlagSet("postoffice", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	env := func(name, def string) string {
+		if v := getenv(name); v != "" {
+			return v
+		}
+		return def
+	}
+	var envErr error
+	envInt := func(name string, def int) int {
+		v := getenv(name)
+		if v == "" {
+			return def
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil && envErr == nil {
+			envErr = fmt.Errorf("%s: %q is not a number", name, v)
+		}
+		return n
+	}
+	envDuration := func(name string, def time.Duration) time.Duration {
+		v := getenv(name)
+		if v == "" {
+			return def
+		}
+		d, err := time.ParseDuration(v)
+		if err != nil && envErr == nil {
+			envErr = fmt.Errorf("%s: %q is not a duration", name, v)
+		}
+		return d
+	}
+	envBool := func(name string) bool { v := getenv(name); return v == "1" || v == "true" }
+
+	fs.StringVar(&o.domains, "domains", env("DEARPOST_DOMAINS", ""), "comma-separated domains served by this office; the first is primary")
+	fs.StringVar(&o.api, "api", env("DEARPOST_API", ""), "public base URL of the API, e.g. https://post.example.org")
+	fs.StringVar(&o.listen, "listen", env("DEARPOST_LISTEN", ":8080"), "HTTP listen address (behind a reverse proxy)")
+	fs.StringVar(&o.data, "data", env("DEARPOST_DATA", "/var/lib/dearpost"), "data directory")
+	fs.StringVar(&o.cache, "cache", env("DEARPOST_CACHE", "5GiB"), "envelope cache size, e.g. 500MiB or 5GiB")
+	fs.StringVar(&o.registration, "registration", env("DEARPOST_REGISTRATION", office.RegistrationAttested),
+		"attested (the office's app on a real device, signed in with Apple or Google), closed, or open (tests and private offices only)")
+	fs.StringVar(&o.reserved, "reserved-file", env("DEARPOST_RESERVED_FILE", ""), "local file with extra reserved names and people's names, read at start (see the README)")
+	fs.StringVar(&o.push, "push-gateway", env("DEARPOST_PUSH_GATEWAY", ""), "push gateway URL announced to clients")
+	fs.BoolVar(&o.acme, "acme", envBool("DEARPOST_ACME"), "serve HTTPS on :443 with Let's Encrypt certificates for -domains and the -api host")
+	fs.Var(o.peers, "peer", "domain=url: reach the post office of domain at url (private networks and tests); repeatable")
+
+	fs.IntVar(&o.maxPerAccount, "max-addresses-per-account", envInt("DEARPOST_MAX_ADDRESSES_PER_ACCOUNT", 3), "addresses ever issued to one Apple or Google account")
+	fs.IntVar(&o.deviceLimit, "device-limit", envInt("DEARPOST_DEVICE_LIMIT", 0), "registrations per device within -device-window, 1 to 3 (DeviceCheck and Play device recall); 0 for no limit")
+	fs.DurationVar(&o.deviceWindow, "device-window", envDuration("DEARPOST_DEVICE_WINDOW", 365*24*time.Hour), "how long a device's registrations count")
+	fs.StringVar(&o.trustedProxies, "trusted-proxies", env("DEARPOST_TRUSTED_PROXIES", ""), "comma-separated addresses or prefixes of reverse proxies whose X-Forwarded-For is believed")
+
+	fs.StringVar(&o.appleTeam, "apple-team-id", env("DEARPOST_APPLE_TEAM_ID", ""), "Apple developer team id of the iPhone and Mac app")
+	fs.StringVar(&o.appleBundle, "apple-bundle-id", env("DEARPOST_APPLE_BUNDLE_ID", ""), "bundle id of the app, for App Attest")
+	fs.StringVar(&o.appleMacID, "apple-mac-signing-id", env("DEARPOST_APPLE_MAC_SIGNING_ID", ""), "signing identifier of the Mac app, for App Attest on macOS; it must differ from -apple-bundle-id")
+	fs.StringVar(&o.appleAudiences, "apple-sign-in-audiences", env("DEARPOST_APPLE_SIGN_IN_AUDIENCES", ""), "comma-separated client ids accepted in Sign in with Apple tokens (default: -apple-bundle-id and -apple-mac-signing-id)")
+	fs.StringVar(&o.appAttestEnv, "app-attest-env", env("DEARPOST_APP_ATTEST_ENV", "production"), "App Attest environment: production or development")
+	fs.StringVar(&o.appAttestCats, "app-attest-categories", env("DEARPOST_APP_ATTEST_CATEGORIES", ""), "comma-separated App Attest validation categories accepted (default: App Store and TestFlight)")
+	fs.StringVar(&o.appAttestV, "app-attest-min-version", env("DEARPOST_APP_ATTEST_MIN_VERSION", ""), "oldest app version accepted when App Attest reports it")
+	fs.BoolVar(&o.allowUnknownKeyPolicies, "app-attest-allow-unknown-key-policies", envBool("DEARPOST_APP_ATTEST_ALLOW_UNKNOWN_KEY_POLICIES"),
+		"accept iPhone app keys whose key policy is neither the iPhone one nor that of a Mac with System Integrity Protection (switches the Mac check of the iPhone app off)")
+	fs.StringVar(&o.deviceCheckKey, "devicecheck-key", env("DEARPOST_DEVICECHECK_KEY", ""), "DeviceCheck private key (.p8) for -device-limit on iPhone and Mac")
+	fs.StringVar(&o.deviceCheckKeyID, "devicecheck-key-id", env("DEARPOST_DEVICECHECK_KEY_ID", ""), "key id of -devicecheck-key")
+
+	fs.StringVar(&o.googleClientIDs, "google-client-ids", env("DEARPOST_GOOGLE_CLIENT_IDS", ""), "comma-separated OAuth client ids accepted in Sign in with Google tokens")
+	fs.StringVar(&o.playPackage, "play-package", env("DEARPOST_PLAY_PACKAGE", ""), "package name of the Android app, for Play Integrity")
+	fs.StringVar(&o.playCerts, "play-cert-digests", env("DEARPOST_PLAY_CERT_DIGESTS", ""), "comma-separated SHA-256 digests of the app signing certificates (hex or base64)")
+	fs.StringVar(&o.playServiceAccount, "play-service-account", env("DEARPOST_PLAY_SERVICE_ACCOUNT", ""), "Google service account key file (JSON) allowed to decode integrity tokens")
+	fs.BoolVar(&o.playRequireLicensed, "play-require-licensed", envBool("DEARPOST_PLAY_REQUIRE_LICENSED"), "refuse Android installs that did not come from Google Play")
+
+	fs.IntVar(&o.maxHostedDomains, "max-hosted-domains", envInt("DEARPOST_MAX_HOSTED_DOMAINS", 3), "domains one address may host here")
+	fs.IntVar(&o.maxHostedAddresses, "max-hosted-addresses", envInt("DEARPOST_MAX_HOSTED_ADDRESSES", 1000), "addresses per hosted domain")
+	fs.StringVar(&o.dnsResolver, "dns-resolver", env("DEARPOST_DNS_RESOLVER", ""),
+		"counting resolver for checks of hosted domains, which must recurse from the root itself (no forwarders, no forward or stub zones, never the host's resolver), validate DNSSEC and keep nothing in its cache: host[:port] on this host, or tls://host[:port]; without it no domain is ever suspended or passes to another owner")
+	fs.BoolVar(&o.dnsInsecure, "dns-resolver-insecure", envBool("DEARPOST_DNS_RESOLVER_INSECURE"),
+		"allow a -dns-resolver reached in plaintext over the network; anyone on the path can then make a hosted domain pass to another owner")
+	fs.StringVar(&o.dnsBrokenName, "dns-resolver-broken-name", env("DEARPOST_DNS_RESOLVER_BROKEN_NAME", resolver.DefaultBrokenName),
+		"name with deliberately broken DNSSEC signatures; -dns-resolver counts only if it answers SERVFAIL for it")
+	fs.StringVar(&o.dnsLookupResolver, "dns-lookup-resolver", env("DEARPOST_DNS_LOOKUP_RESOLVER", ""),
+		"resolver for the lookups a claimant of a hosted domain can cause, which count for nothing: host[:port] or tls://host[:port]; default the system resolver")
+
+	if envErr != nil {
+		return nil, envErr
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(nil)
+			fs.PrintDefaults()
+		}
+		return nil, err
+	}
+	if fs.NArg() > 0 {
+		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if o.domains == "" || o.api == "" {
+		return nil, errors.New("-domains and -api are required")
+	}
+	return o, nil
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// config turns the options into the office configuration, loading the
+// verifier keys they name.
+func (o *options) config() (office.Config, error) {
+	cacheBytes, err := parseSize(o.cache)
+	if err != nil {
+		return office.Config{}, fmt.Errorf("-cache: %w", err)
+	}
+	cfg := office.Config{
+		Domains:                splitList(o.domains),
+		APIBase:                strings.TrimRight(o.api, "/"),
+		DataDir:                o.data,
+		CacheBytes:             cacheBytes,
+		Registration:           o.registration,
+		ReservedFile:           o.reserved,
+		PushGateway:            o.push,
+		Peers:                  o.peers,
+		MaxAddressesPerAccount: o.maxPerAccount,
+		DeviceLimit:            o.deviceLimit,
+		DeviceWindow:           o.deviceWindow,
+		MaxHostedDomains:       o.maxHostedDomains,
+		MaxHostedAddresses:     o.maxHostedAddresses,
+	}
+	if o.maxPerAccount < 1 || o.maxHostedDomains < 1 || o.maxHostedAddresses < 1 || o.deviceWindow <= 0 {
+		return cfg, errors.New("-max-addresses-per-account, -max-hosted-domains, -max-hosted-addresses and -device-window must be positive")
+	}
+	if o.dnsResolver != "" {
+		// Its answers count only if the zones' own name servers serve the
+		// same, as a walk from the root servers shows.
+		r, err := resolver.New(o.dnsResolver, resolver.Options{Insecure: o.dnsInsecure, BrokenName: o.dnsBrokenName, Source: resolver.NewSource(resolver.SourceOptions{}), Log: o.log})
+		if err != nil {
+			return cfg, fmt.Errorf("-dns-resolver: %w", err)
+		}
+		cfg.DNS = r
+	}
+	if o.dnsLookupResolver != "" {
+		// Its answers never count, so it may be reached in plaintext.
+		r, err := resolver.New(o.dnsLookupResolver, resolver.Options{Insecure: true})
+		if err != nil {
+			return cfg, fmt.Errorf("-dns-lookup-resolver: %w", err)
+		}
+		if o.dnsResolver != "" && resolver.SameServer(o.dnsLookupResolver, o.dnsResolver) {
+			return cfg, errors.New("-dns-lookup-resolver must be another resolver than -dns-resolver")
+		}
+		cfg.LookupDNS = r
+	}
+	for _, p := range splitList(o.trustedProxies) {
+		prefix, err := netip.ParsePrefix(p)
+		if err != nil {
+			addr, aerr := netip.ParseAddr(p)
+			if aerr != nil {
+				return cfg, fmt.Errorf("-trusted-proxies: %q is not an address or prefix", p)
+			}
+			prefix = netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen())
+		}
+		cfg.TrustedProxies = append(cfg.TrustedProxies, prefix.Masked())
+	}
+
+	var development bool
+	switch o.appAttestEnv {
+	case "production":
+	case "development":
+		development = true
+	default:
+		return cfg, fmt.Errorf("-app-attest-env: %q is neither production nor development", o.appAttestEnv)
+	}
+
+	var providers []*attest.Provider
+	appleAud := splitList(o.appleAudiences)
+	if len(appleAud) == 0 {
+		for _, id := range []string{o.appleBundle, o.appleMacID} {
+			if id != "" {
+				appleAud = append(appleAud, id)
+			}
+		}
+	}
+	if len(appleAud) > 0 {
+		providers = append(providers, attest.AppleProvider(appleAud))
+	}
+	if ids := splitList(o.googleClientIDs); len(ids) > 0 {
+		providers = append(providers, attest.GoogleProvider(ids))
+	}
+	if len(providers) > 0 {
+		cfg.SignIn = attest.NewIDTokens(providers...)
+	}
+
+	if o.appleMacID != "" && o.appleBundle == "" {
+		return cfg, errors.New("-apple-mac-signing-id needs -apple-team-id and -apple-bundle-id")
+	}
+	if o.appleBundle != "" {
+		if o.appleTeam == "" {
+			return cfg, errors.New("-apple-bundle-id needs -apple-team-id")
+		}
+		aa := &attest.AppAttest{AppID: o.appleTeam + "." + o.appleBundle, Development: development, Roots: attest.AppleAppAttestRoots(),
+			MinBundleVersion: o.appAttestV, AllowUnknownKeyPolicies: o.allowUnknownKeyPolicies}
+		if o.appleMacID != "" {
+			// On macOS the RP ID uses the signing identifier; the Mac app
+			// accepts only keys of a Mac with System Integrity Protection.
+			if o.appleMacID == o.appleBundle {
+				return cfg, errors.New("-apple-mac-signing-id must differ from -apple-bundle-id: give the Mac app its own identifier")
+			}
+			aa.MacAppID = o.appleTeam + "." + o.appleMacID
+		}
+		for _, c := range splitList(o.appAttestCats) {
+			n, err := strconv.ParseUint(c, 10, 32)
+			if err != nil {
+				return cfg, fmt.Errorf("-app-attest-categories: %q is not a number", c)
+			}
+			aa.Categories = append(aa.Categories, uint32(n))
+		}
+		cfg.AppAttest = aa
+	}
+	if o.deviceCheckKey != "" {
+		if o.appleTeam == "" || o.deviceCheckKeyID == "" {
+			return cfg, errors.New("-devicecheck-key needs -apple-team-id and -devicecheck-key-id")
+		}
+		key, err := attest.LoadDeviceCheckKey(o.deviceCheckKey)
+		if err != nil {
+			return cfg, fmt.Errorf("-devicecheck-key: %w", err)
+		}
+		cfg.DeviceCheck = &attest.DeviceCheck{TeamID: o.appleTeam, KeyID: o.deviceCheckKeyID, Key: key, Development: development}
+	}
+
+	if o.playPackage != "" {
+		if o.playCerts == "" || o.playServiceAccount == "" {
+			return cfg, errors.New("-play-package needs -play-cert-digests and -play-service-account")
+		}
+		p := &attest.PlayIntegrity{Package: o.playPackage, RequireLicensed: o.playRequireLicensed}
+		for _, c := range splitList(o.playCerts) {
+			d, err := attest.ParseCertDigest(c)
+			if err != nil {
+				return cfg, fmt.Errorf("-play-cert-digests: %w", err)
+			}
+			p.CertDigests = append(p.CertDigests, d)
+		}
+		sa, err := attest.LoadServiceAccount(o.playServiceAccount, attest.PlayIntegrityScope)
+		if err != nil {
+			return cfg, fmt.Errorf("-play-service-account: %w", err)
+		}
+		p.Tokens = sa
+		cfg.Play = p
+	}
+
+	if cfg.Registration == office.RegistrationAttested && (cfg.SignIn == nil || cfg.AppAttest == nil && cfg.Play == nil) {
+		return cfg, errors.New("-registration attested (the default) needs Sign in with Apple and App Attest " +
+			"(-apple-team-id and -apple-bundle-id) or Sign in with Google and Play Integrity " +
+			"(-google-client-ids, -play-package, -play-cert-digests and -play-service-account); " +
+			"an office without its own app uses -registration closed, and tests use -registration open")
+	}
+	return cfg, nil
+}
+
+// resolvConfServers returns the name servers that a resolv.conf file
+// names, the system resolver's.
+func resolvConfServers(conf string) []string {
+	var out []string
+	for _, line := range strings.Split(conf, "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && f[0] == "nameserver" {
+			out = append(out, f[1])
+		}
+	}
+	return out
+}

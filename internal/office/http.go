@@ -21,7 +21,17 @@ func (o *Office) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/dearpost", o.handleDescriptor)
 
+	mux.HandleFunc("POST /v0/register/challenge", o.handleChallenge)
 	mux.HandleFunc("POST /v0/register", o.handleRegister)
+	mux.HandleFunc("POST /v0/rebind", o.handleRebind)
+	mux.HandleFunc("POST /v0/rebind/commit", o.handleRebindCommit)
+	mux.HandleFunc("POST /v0/rebind/cancel", o.handleRebindCancel)
+	mux.HandleFunc("POST /v0/domains", o.handleAddDomain)
+	mux.HandleFunc("GET /v0/domains", o.handleListDomains)
+	mux.HandleFunc("GET /v0/domains/{domain}", o.handleDomainStatus)
+	mux.HandleFunc("POST /v0/domains/{domain}/verify", o.handleVerifyDomain)
+	mux.HandleFunc("POST /v0/domains/{domain}/grants", o.handleGrant)
+	mux.HandleFunc("POST /v0/domains/{domain}/remove", o.handleRemoveDomain)
 	mux.HandleFunc("GET /v0/address/{address}", o.handleLookup)
 	mux.HandleFunc("POST /v0/address/{address}/prekeys", o.handleClaim)
 	mux.HandleFunc("POST /v0/envelopes", o.handleSend)
@@ -33,6 +43,7 @@ func (o *Office) Handler() http.Handler {
 	mux.HandleFunc("POST /v0/blocks", o.handleBlock)
 	mux.HandleFunc("POST /v0/blocks/remove", o.handleUnblock)
 	mux.HandleFunc("POST /v0/push", o.handlePush)
+	mux.HandleFunc("POST /v0/move", o.handleMove)
 
 	mux.HandleFunc("GET /v0/federation/address/{address}", o.handleFedLookup)
 	mux.HandleFunc("POST /v0/federation/address/{address}/prekeys", o.handleFedClaim)
@@ -40,11 +51,14 @@ func (o *Office) Handler() http.Handler {
 	mux.HandleFunc("POST /v0/federation/returns", o.handleFedReturn)
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
-	return securityHeaders(mux)
+	return o.securityHeaders(mux)
 }
 
-func securityHeaders(h http.Handler) http.Handler {
+func (o *Office) securityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The office's clock: apps on an office with open registration take
+		// the time for a new device from it (PROTOCOL.md, section 9.1).
+		w.Header().Set("Date", o.cfg.Now().UTC().Format(http.TimeFormat))
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		h.ServeHTTP(w, r)
@@ -75,8 +89,13 @@ func retryAfter(w http.ResponseWriter, d time.Duration) {
 
 func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	if err != nil {
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
 		writeErr(w, http.StatusRequestEntityTooLarge, dearpost.ErrCodeBadRequest, "body too large")
+		return nil, false
+	case err != nil:
+		writeErr(w, http.StatusRequestTimeout, dearpost.ErrCodeBadRequest, "the body did not arrive")
 		return nil, false
 	}
 	return data, true
@@ -100,7 +119,14 @@ func (o *Office) internal(w http.ResponseWriter, err error) {
 type deviceAuth struct {
 	address  string
 	deviceID []byte
+	cert     dearpost.DeviceCertificate
 	record   dearpost.AddressRecord
+	// onHold is set for a device of the new identity of a rebind whose
+	// hold has not ended (PROTOCOL.md, section 6.7).
+	onHold bool
+	// closed is when the address was closed (PROTOCOL.md, section 5.3);
+	// authDevice then also returns errAddressClosed.
+	closed time.Time
 }
 
 var errUnauthorized = errors.New("unauthorized")
@@ -120,25 +146,31 @@ func (o *Office) authDevice(r *http.Request, body []byte, pending *dearpost.Addr
 	}
 	var cert dearpost.DeviceCertificate
 	var rec dearpost.AddressRecord
+	onHold := false
 	addr, err := o.store.DeviceAddress(r.Context(), id)
 	switch {
 	case err == nil:
-		rec, err = o.localRecord(r.Context(), addr)
+		rec, err = o.storedRecord(r.Context(), addr)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, errUnauthorized
+		}
 		if err != nil {
 			return nil, err
 		}
-		c, ok := rec.Device(id)
-		if !ok || rec.IsRevoked(id) {
+		// During a rebind hold the old identity's devices still act for the
+		// address; the new identity's devices wait.
+		c, ok := rec.DeviceAt(id, now)
+		if !ok {
 			return nil, errUnauthorized
 		}
-		cert = c
+		cert, onHold = c, rec.OnHold(id, now)
 	case errors.Is(err, store.ErrNotFound) && pending != nil:
 		c, ok := pending.Device(id)
 		if !ok || pending.IsRevoked(id) {
 			return nil, errUnauthorized
 		}
 		cert, addr = c, pending.Address
-		if rec, err = o.localRecord(r.Context(), addr); err != nil {
+		if rec, err = o.storedRecord(r.Context(), addr); err != nil {
 			return nil, errUnauthorized
 		}
 	case errors.Is(err, store.ErrNotFound):
@@ -152,20 +184,54 @@ func (o *Office) authDevice(r *http.Request, body []byte, pending *dearpost.Addr
 	if !o.nonces.use(p.Signer, p.Nonce, now, 2*dearpost.MaxClockSkew) {
 		return nil, errUnauthorized
 	}
-	return &deviceAuth{address: addr, deviceID: id, record: rec}, nil
+	a := &deviceAuth{address: addr, deviceID: id, cert: cert, record: rec, onHold: onHold}
+	// Only a device that proved itself learns that its address is closed.
+	if a.closed, err = o.addressClosed(r.Context(), addr); err != nil {
+		return nil, err
+	}
+	if !a.closed.IsZero() {
+		return a, errAddressClosed
+	}
+	return a, nil
+}
+
+// writeAuthError answers a failed device authentication.
+func (o *Office) writeAuthError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errUnauthorized):
+		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
+	case errors.Is(err, errAddressClosed):
+		writeErr(w, http.StatusGone, dearpost.ErrCodeAddressClosed, "the address is closed; only a move pointer may be left")
+	default:
+		o.internal(w, err)
+	}
 }
 
 func (o *Office) requireDevice(w http.ResponseWriter, r *http.Request, body []byte) *deviceAuth {
 	a, err := o.authDevice(r, body, nil)
-	if errors.Is(err, errUnauthorized) {
-		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
+	if err != nil {
+		o.writeAuthError(w, err)
 		return nil
 	}
-	if err != nil {
-		o.internal(w, err)
+	if a.onHold && !allowedOnHold(r, a) {
+		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "this device becomes active when the rebind hold ends")
 		return nil
 	}
 	return a
+}
+
+// allowedOnHold lists what a device on hold may do: prepare prekeys and
+// push, read its own record, and keep its (empty) inbox open.
+func allowedOnHold(r *http.Request, a *deviceAuth) bool {
+	switch r.Method + " " + r.URL.Path {
+	case "POST /v0/prekeys", "POST /v0/push", "GET /v0/inbox", "POST /v0/inbox/ack", "GET /v0/stream":
+		return true
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v0/address/") {
+		addr, err := dearpost.NormalizeAddress(r.PathValue("address"))
+		return err == nil && addr == a.address
+	}
+	return false
 }
 
 // authOffice verifies a request signed by another post office (10.1) and
@@ -221,14 +287,6 @@ func (o *Office) requireOffice(w http.ResponseWriter, r *http.Request, body []by
 		return "", false
 	}
 	return domain, true
-}
-
-func (o *Office) clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }
 
 func pathAddress(w http.ResponseWriter, r *http.Request) (string, bool) {

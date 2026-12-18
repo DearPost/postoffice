@@ -1,0 +1,207 @@
+package office
+
+import (
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Unauthenticated requests that cost the office work (registration,
+// rebind, challenges) are limited per network, in memory only. Nothing
+// about the network is stored or logged. IPv4 clients are counted per
+// address, IPv6 clients per /64, because one person easily holds a whole
+// /64. Registration and rebinds also count each /24 and /48, and a /48
+// from which many /64s are counted at once becomes one network, so one
+// site cannot fill the table with its /64s or spread its requests over
+// them. Nothing is grouped wider than a /24 or a /48: an attacker cannot
+// lock out a whole provider. Rebinds have their own budget, so a flood of
+// registrations cannot keep someone who lost everything from their
+// address; challenges count only the narrow network. The tables are
+// bounded: when one is full, a new network takes the place of an idle one
+// and never waits for room.
+
+// clientAddr returns the address of the client. Behind trusted reverse
+// proxies it takes the right-most address in X-Forwarded-For that is not
+// one of them.
+func (o *Office) clientAddr(r *http.Request) netip.Addr {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}
+	}
+	peer = peer.Unmap()
+	if !o.trustedProxy(peer) {
+		return peer
+	}
+	hops := r.Header.Values("X-Forwarded-For")
+	var all []string
+	for _, h := range hops {
+		all = append(all, strings.Split(h, ",")...)
+	}
+	for i := len(all) - 1; i >= 0; i-- {
+		a, err := netip.ParseAddr(strings.TrimSpace(all[i]))
+		if err != nil {
+			return peer // a malformed chain: count it as the proxy itself
+		}
+		a = a.Unmap()
+		if !o.trustedProxy(a) {
+			return a
+		}
+	}
+	return peer
+}
+
+func (o *Office) trustedProxy(a netip.Addr) bool {
+	for _, p := range o.cfg.TrustedProxies {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// networkKeys returns the narrow network of an address (/32 or /64) and
+// the wide one (/24 or /48).
+func networkKeys(a netip.Addr) (narrow, wide string) {
+	if !a.IsValid() {
+		return "invalid", "invalid"
+	}
+	nb, wb := 64, 48
+	if a.Is4() {
+		nb, wb = 32, 24
+	}
+	n, _ := a.Prefix(nb)
+	w, _ := a.Prefix(wb)
+	return n.String(), w.String()
+}
+
+// siteAggregate is how many /64s of one /48 are counted on their own at
+// once; more of them count together as the /48.
+const siteAggregate = 16
+
+// netLimiter limits per narrow network and, if wide is set, per wide
+// network too, aggregating busy /48s. Each table holds at most maxKeys
+// networks.
+type netLimiter struct {
+	narrow, wide *limiter
+	maxKeys      int
+	mu           sync.Mutex
+	sites        map[string]int // /48 -> its /64s in the narrow table (with wide only)
+}
+
+// newNetLimiter limits per narrow network, per wide network, and per
+// busy /48.
+func newNetLimiter(perHour float64, burst int, widePerHour float64, wideBurst int, maxKeys int) *netLimiter {
+	n := &netLimiter{narrow: newLimiter(perHour, burst), wide: newLimiter(widePerHour, wideBurst), maxKeys: maxKeys, sites: map[string]int{}}
+	n.narrow.onDelete = n.forgetNarrow
+	return n
+}
+
+// newRebindLimit is the budget of rebinds: per narrow network, and per /24
+// and /48 like registration, so one site cannot spread a flood over its
+// /64s.
+func newRebindLimit() *netLimiter { return newNetLimiter(30, 10, 120, 30, 100_000) }
+
+// newNarrowLimiter limits per narrow network only.
+func newNarrowLimiter(perHour float64, burst int, maxKeys int) *netLimiter {
+	return &netLimiter{narrow: newLimiter(perHour, burst), maxKeys: maxKeys}
+}
+
+func (n *netLimiter) allow(a netip.Addr, now time.Time) (bool, time.Duration) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	narrow, wide := networkKeys(a)
+	if n.wide == nil {
+		n.narrow.makeRoom(narrow, n.maxKeys, now)
+		return n.narrow.allow(narrow, now)
+	}
+	site := a.Is6() && narrow != wide
+	if site && !n.narrow.has(narrow) && n.sites[wide] >= siteAggregate {
+		narrow, site = wide, false // a busy /48 counts as one network
+	}
+	n.wide.makeRoom(wide, n.maxKeys, now)
+	n.narrow.makeRoom(narrow, n.maxKeys, now)
+	// The wide network pays first, so a flood from one /48 or /24 cannot
+	// fill the narrow table.
+	if ok, wait := n.wide.allow(wide, now); !ok {
+		return false, wait
+	}
+	isNew := !n.narrow.has(narrow)
+	ok, wait := n.narrow.allow(narrow, now)
+	if site && isNew {
+		n.sites[wide]++
+	}
+	return ok, wait
+}
+
+// forgetNarrow keeps the /64 count of a /48 in step when the narrow table
+// drops a /64. It runs under n.mu, from makeRoom and cleanup.
+func (n *netLimiter) forgetNarrow(key string) {
+	p, err := netip.ParsePrefix(key)
+	if err != nil || !p.Addr().Is6() || p.Bits() != 64 {
+		return
+	}
+	site, _ := p.Addr().Prefix(48)
+	k := site.String()
+	if n.sites[k] <= 1 {
+		delete(n.sites, k)
+	} else {
+		n.sites[k]--
+	}
+}
+
+func (n *netLimiter) cleanup(now time.Time) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.narrow.cleanup(now)
+	if n.wide != nil {
+		n.wide.cleanup(now)
+	}
+}
+
+// evictSample is how many entries makeRoom compares to pick one to evict.
+const evictSample = 8
+
+// makeRoom makes sure key fits: if the table is full and key is new, it
+// evicts the fullest of a few entries taken at random (map order), that
+// is the one idle longest relative to its use, much like LRU but in
+// constant time. An evicted network starts again with a full bucket,
+// which is what it would have after being idle.
+func (l *limiter) makeRoom(key string, maxKeys int, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.buckets[key]; ok || len(l.buckets) < maxKeys {
+		return
+	}
+	var victim string
+	best := -1.0
+	i := 0
+	for k, b := range l.buckets {
+		if t := b.tokens + now.Sub(b.last).Seconds()*l.rate; t > best {
+			victim, best = k, t
+		}
+		if i++; i >= evictSample {
+			break
+		}
+	}
+	l.drop(victim)
+}
+
+func (l *limiter) has(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.buckets[key]
+	return ok
+}
+
+func (l *limiter) size() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.buckets)
+}

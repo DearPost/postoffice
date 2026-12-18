@@ -275,30 +275,32 @@ type Prekey struct {
 // when a new last-resort prekey arrives, older ones beyond the newest two are
 // removed.
 func (s *Store) AddPrekeys(ctx context.Context, keys []Prekey, maxOneTime int) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		for _, k := range keys {
-			if k.Kind == "one-time" {
-				var n int
-				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM prekeys WHERE device_id = ? AND kind = 'one-time'`, k.DeviceID).Scan(&n); err != nil {
-					return err
-				}
-				if n >= maxOneTime {
-					continue
-				}
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO prekeys(device_id, prekey_id, kind, expires, data) VALUES (?, ?, ?, ?, ?)`,
-				k.DeviceID, k.PrekeyID, k.Kind, k.Expires, k.Data); err != nil {
+	return s.tx(ctx, func(tx *sql.Tx) error { return addPrekeysTx(ctx, tx, keys, maxOneTime) })
+}
+
+func addPrekeysTx(ctx context.Context, tx *sql.Tx, keys []Prekey, maxOneTime int) error {
+	for _, k := range keys {
+		if k.Kind == "one-time" {
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM prekeys WHERE device_id = ? AND kind = 'one-time'`, k.DeviceID).Scan(&n); err != nil {
 				return err
 			}
-			if k.Kind == "last-resort" {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM prekeys WHERE device_id = ? AND kind = 'last-resort' AND prekey_id NOT IN
-					(SELECT prekey_id FROM prekeys WHERE device_id = ? AND kind = 'last-resort' ORDER BY prekey_id DESC LIMIT 2)`, k.DeviceID, k.DeviceID); err != nil {
-					return err
-				}
+			if n >= maxOneTime {
+				continue
 			}
 		}
-		return nil
-	})
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO prekeys(device_id, prekey_id, kind, expires, data) VALUES (?, ?, ?, ?, ?)`,
+			k.DeviceID, k.PrekeyID, k.Kind, k.Expires, k.Data); err != nil {
+			return err
+		}
+		if k.Kind == "last-resort" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM prekeys WHERE device_id = ? AND kind = 'last-resort' AND prekey_id NOT IN
+				(SELECT prekey_id FROM prekeys WHERE device_id = ? AND kind = 'last-resort' ORDER BY prekey_id DESC LIMIT 2)`, k.DeviceID, k.DeviceID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // ClaimPrekey hands out one prekey of a device: a one-time prekey, which is
@@ -354,41 +356,45 @@ type Quota struct {
 
 // PutItem stores an item for the given devices, within the quota.
 func (s *Store) PutItem(ctx context.Context, it Item, devices [][]byte, q Quota) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		var used, bySender, byDomain int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM items`).Scan(&used); err != nil {
+	return s.tx(ctx, func(tx *sql.Tx) error { return putItemTx(ctx, tx, it, devices, q) })
+}
+
+// putItemTx is the one path that writes items, so every item is counted
+// against the cache the same way.
+func putItemTx(ctx context.Context, tx *sql.Tx, it Item, devices [][]byte, q Quota) error {
+	var used, bySender, byDomain int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM items`).Scan(&used); err != nil {
+		return err
+	}
+	if used+it.Size > q.Total {
+		return ErrCacheFull
+	}
+	if q.SenderShare > 0 {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM items WHERE sender = ?`, it.Sender).Scan(&bySender); err != nil {
 			return err
 		}
-		if used+it.Size > q.Total {
+		if bySender+it.Size > q.SenderShare {
 			return ErrCacheFull
 		}
-		if q.SenderShare > 0 {
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM items WHERE sender = ?`, it.Sender).Scan(&bySender); err != nil {
-				return err
-			}
-			if bySender+it.Size > q.SenderShare {
-				return ErrCacheFull
-			}
-		}
-		if q.DomainShare > 0 && q.SenderDomain != "" {
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM items WHERE sender LIKE ?`, "%@"+q.SenderDomain).Scan(&byDomain); err != nil {
-				return err
-			}
-			if byDomain+it.Size > q.DomainShare {
-				return ErrCacheFull
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO items(kind, id, address, sender, size, expires, data) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			it.Kind, it.ID, it.Address, it.Sender, it.Size, it.Expires, it.Data); err != nil {
+	}
+	if q.DomainShare > 0 && q.SenderDomain != "" {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM items WHERE sender LIKE ?`, "%@"+q.SenderDomain).Scan(&byDomain); err != nil {
 			return err
 		}
-		for _, d := range devices {
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO item_pending(kind, id, device_id) VALUES (?, ?, ?)`, it.Kind, it.ID, d); err != nil {
-				return err
-			}
+		if byDomain+it.Size > q.DomainShare {
+			return ErrCacheFull
 		}
-		return nil
-	})
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO items(kind, id, address, sender, size, expires, data) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		it.Kind, it.ID, it.Address, it.Sender, it.Size, it.Expires, it.Data); err != nil {
+		return err
+	}
+	for _, d := range devices {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO item_pending(kind, id, device_id) VALUES (?, ?, ?)`, it.Kind, it.ID, d); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // PendingFor returns the items a device has not acknowledged yet.

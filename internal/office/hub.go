@@ -13,7 +13,14 @@ import (
 type hub struct {
 	mu      sync.Mutex
 	conns   map[string]map[*streamConn]struct{} // address -> connections
-	waiters map[string]chan struct{}            // direct item id -> first ack
+	waiters map[string]*waiter                  // direct item id -> first ack
+}
+
+// waiter waits for the first acknowledgement of a direct item by one of
+// the devices it was offered to.
+type waiter struct {
+	acked   chan struct{}
+	offered map[string]bool
 }
 
 type streamConn struct {
@@ -21,10 +28,11 @@ type streamConn struct {
 	deviceID []byte
 	wake     chan struct{}           // new stored items for this device
 	direct   chan dearpost.InboxItem // items passed without storing
+	cancel   func()                  // closes the stream
 }
 
 func newHub() *hub {
-	return &hub{conns: map[string]map[*streamConn]struct{}{}, waiters: map[string]chan struct{}{}}
+	return &hub{conns: map[string]map[*streamConn]struct{}{}, waiters: map[string]*waiter{}}
 }
 
 func (h *hub) add(c *streamConn) {
@@ -68,26 +76,38 @@ func (h *hub) connected(address string) bool {
 	return len(h.conns[address]) > 0
 }
 
-// passDirect offers an item to every connected device of the address and
-// waits for the first acknowledgement. It returns false if no device
+// passDirect offers an item to the connected devices of the address that
+// are among devices (those that may receive it now) and waits for the
+// first acknowledgement by one of them. It returns false if no device
 // acknowledged in time; the caller then stores the item.
-func (h *hub) passDirect(address string, item dearpost.InboxItem, timeout time.Duration) bool {
+func (h *hub) passDirect(address string, devices [][]byte, item dearpost.InboxItem, timeout time.Duration) bool {
 	key := item.Kind + "\x00" + string(item.ID())
-	acked := make(chan struct{})
+	eligible := map[string]bool{}
+	for _, d := range devices {
+		eligible[string(d)] = true
+	}
+	wt := &waiter{acked: make(chan struct{}), offered: map[string]bool{}}
 	h.mu.Lock()
-	conns := make([]*streamConn, 0, len(h.conns[address]))
+	var conns []*streamConn
 	for c := range h.conns[address] {
-		conns = append(conns, c)
+		if eligible[string(c.deviceID)] {
+			conns = append(conns, c)
+		}
 	}
 	if len(conns) == 0 {
 		h.mu.Unlock()
 		return false
 	}
-	h.waiters[key] = acked
+	for _, c := range conns {
+		wt.offered[string(c.deviceID)] = true
+	}
+	h.waiters[key] = wt
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
-		delete(h.waiters, key)
+		if h.waiters[key] == wt {
+			delete(h.waiters, key)
+		}
 		h.mu.Unlock()
 	}()
 
@@ -102,21 +122,52 @@ func (h *hub) passDirect(address string, item dearpost.InboxItem, timeout time.D
 	if !sent {
 		return false
 	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
 	select {
-	case <-acked:
+	case <-wt.acked:
 		return true
-	case <-time.After(timeout):
+	case <-t.C:
 		return false
 	}
 }
 
-// acked is called for every acknowledgement a device sends.
-func (h *hub) acked(kind string, id []byte) {
+// acked is called for every acknowledgement a device sends. Only an
+// acknowledgement by a device the item was offered to completes a direct
+// pass.
+func (h *hub) acked(kind string, id, deviceID []byte) {
 	key := kind + "\x00" + string(id)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if ch, ok := h.waiters[key]; ok {
-		close(ch)
+	if wt, ok := h.waiters[key]; ok && wt.offered[string(deviceID)] {
+		close(wt.acked)
 		delete(h.waiters, key)
+	}
+}
+
+// dropDevices closes the streams of devices that no longer belong to the
+// address.
+func (h *hub) dropDevices(address string, devices [][]byte) {
+	gone := map[string]bool{}
+	for _, d := range devices {
+		gone[string(d)] = true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for c := range h.conns[address] {
+		if gone[string(c.deviceID)] && c.cancel != nil {
+			c.cancel()
+		}
+	}
+}
+
+// dropAddress closes every stream of an address that is no longer served.
+func (h *hub) dropAddress(address string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for c := range h.conns[address] {
+		if c.cancel != nil {
+			c.cancel()
+		}
 	}
 }

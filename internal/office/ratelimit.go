@@ -8,10 +8,11 @@ import (
 // limiter is an in-memory token bucket per key. Keys are device ids, domains
 // or, for registration only, client IPs; nothing is written to disk or logs.
 type limiter struct {
-	mu      sync.Mutex
-	rate    float64 // tokens per second
-	burst   float64
-	buckets map[string]*bucket
+	mu       sync.Mutex
+	rate     float64 // tokens per second
+	burst    float64
+	buckets  map[string]*bucket
+	onDelete func(key string) // called when a bucket is dropped, under mu
 }
 
 type bucket struct {
@@ -47,8 +48,16 @@ func (l *limiter) cleanup(now time.Time) {
 	defer l.mu.Unlock()
 	for k, b := range l.buckets {
 		if b.tokens+now.Sub(b.last).Seconds()*l.rate >= l.burst {
-			delete(l.buckets, k)
+			l.drop(k)
 		}
+	}
+}
+
+// drop deletes a bucket. The caller holds l.mu.
+func (l *limiter) drop(key string) {
+	delete(l.buckets, key)
+	if l.onDelete != nil {
+		l.onDelete(key)
 	}
 }
 

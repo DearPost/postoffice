@@ -36,6 +36,10 @@ func (o *Office) handleFedLookup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoSuchAddress, "")
 		return
 	}
+	if errors.Is(err, errAddressClosed) {
+		o.writeClosed(w, r.Context(), address)
+		return
+	}
 	if err != nil {
 		o.internal(w, err)
 		return
@@ -52,7 +56,7 @@ func (o *Office) handleFedClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, err := o.claimLocalPrekeys(r.Context(), address)
-	o.writeBundle(w, b, err)
+	o.writeBundle(w, r, address, b, err)
 }
 
 func (o *Office) handleFedDeliver(w http.ResponseWriter, r *http.Request) {
@@ -85,7 +89,7 @@ func (o *Office) handleFedDeliver(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoPostOffice, "")
 		return
 	}
-	o.writeDeliveryResult(w, o.deliverLocal(r.Context(), d.Envelope, from))
+	o.writeDeliveryResult(w, r, d.Envelope.To, o.deliverLocal(r.Context(), d.Envelope, from))
 }
 
 func (o *Office) handleFedReturn(w http.ResponseWriter, r *http.Request) {
@@ -109,7 +113,9 @@ func (o *Office) handleFedReturn(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoPostOffice, "")
 		return
 	}
-	if fr.Return.Reason != dearpost.ReturnExpired && fr.Return.Reason != dearpost.ReturnRejected {
+	switch fr.Return.Reason {
+	case dearpost.ReturnExpired, dearpost.ReturnRejected, dearpost.ReturnClosed:
+	default:
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "unknown reason")
 		return
 	}

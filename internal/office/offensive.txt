@@ -1,0 +1,46 @@
+# Names a post office refuses because they insult or harass (the brief,
+# "Имена адресов": in Matrix people were harassed with slurs written into
+# user names). Kept short on purpose: it targets abuse, not ordinary words.
+#
+# A plain word is refused when it is the whole name; a word after "*" is
+# refused anywhere inside a name. Both compare after look-alike folding.
+# Words that occur inside ordinary names or words (therapist, Scunthorpe,
+# Slutsky, rebate) are whole-name only.
+
+*fuck
+*nigger
+*nigga
+*faggot
+*whore
+*asshole
+*bitch
+*pedophile
+*paedophile
+*hitler
+*bullshit
+*blyad
+*blyat
+*pizda
+*huesos
+*mudak
+*pidor
+*pidar
+*yebat
+*zalupa
+shit
+ass
+cunt
+slut
+rapist
+retard
+retarded
+nazi
+kike
+spic
+chink
+tranny
+twat
+wanker
+huy
+xuy
+gandon

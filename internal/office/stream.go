@@ -32,6 +32,7 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 		deviceID: a.deviceID,
 		wake:     make(chan struct{}, 1),
 		direct:   make(chan dearpost.InboxItem, 4),
+		cancel:   cancel,
 	}
 	o.hub.add(sc)
 	defer o.hub.remove(sc)

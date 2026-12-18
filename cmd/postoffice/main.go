@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/DearPost/postoffice/internal/office"
+	"github.com/DearPost/postoffice/internal/resolver"
 )
 
 type peerFlag map[string]string
@@ -32,56 +33,62 @@ func (p peerFlag) Set(v string) error {
 	return nil
 }
 
-func env(name, def string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
-	}
-	return def
-}
-
 func main() {
-	peers := peerFlag{}
-	var (
-		domains      = flag.String("domains", env("DEARPOST_DOMAINS", ""), "comma-separated domains served by this office; the first is primary")
-		api          = flag.String("api", env("DEARPOST_API", ""), "public base URL of the API, e.g. https://post.example.org")
-		listen       = flag.String("listen", env("DEARPOST_LISTEN", ":8080"), "HTTP listen address (behind a reverse proxy)")
-		data         = flag.String("data", env("DEARPOST_DATA", "/var/lib/dearpost"), "data directory")
-		cache        = flag.String("cache", env("DEARPOST_CACHE", "5GiB"), "envelope cache size, e.g. 500MiB or 5GiB")
-		registration = flag.String("registration", env("DEARPOST_REGISTRATION", office.RegistrationClosed), "closed or open")
-		reserved     = flag.String("reserved-file", env("DEARPOST_RESERVED_FILE", ""), "file with extra reserved names, one per line")
-		push         = flag.String("push-gateway", env("DEARPOST_PUSH_GATEWAY", ""), "push gateway URL announced to clients")
-		acme         = flag.Bool("acme", env("DEARPOST_ACME", "") == "1", "serve HTTPS on :443 with Let's Encrypt certificates for -domains and the -api host")
-	)
-	flag.Var(peers, "peer", "domain=url: reach the post office of domain at url (private networks and tests); repeatable")
-	flag.Parse()
-
+	if len(os.Args) > 1 && os.Args[1] == "grant-name" {
+		if err := grantName(os.Args[2:], os.Getenv, os.Stdout, time.Now()); err != nil {
+			fmt.Fprintln(os.Stderr, "postoffice grant-name:", err)
+			os.Exit(2)
+		}
+		return
+	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	if *domains == "" || *api == "" {
-		fmt.Fprintln(os.Stderr, "postoffice: -domains and -api are required")
-		flag.Usage()
-		os.Exit(2)
+	opts, err := parseFlags(os.Args[1:], os.Getenv)
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
 	}
-	cacheBytes, err := parseSize(*cache)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "postoffice: -cache:", err)
+		fmt.Fprintln(os.Stderr, "postoffice:", err)
+		fmt.Fprintln(os.Stderr, "run postoffice -h for the flags")
 		os.Exit(2)
 	}
-	o, err := office.New(office.Config{
-		Domains:      strings.Split(*domains, ","),
-		APIBase:      strings.TrimRight(*api, "/"),
-		DataDir:      *data,
-		CacheBytes:   cacheBytes,
-		Registration: *registration,
-		ReservedFile: *reserved,
-		PushGateway:  *push,
-		Peers:        peers,
-		Logger:       log,
-	})
+	opts.log = log
+	cfg, err := opts.config()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "postoffice:", err)
+		os.Exit(2)
+	}
+	cfg.Logger = log
+	if cfg.Registration == office.RegistrationOpen {
+		fmt.Fprint(os.Stderr, openWarning)
+		log.Warn("registration is OPEN: anyone can create addresses here without an app, a device or an account")
+	}
+	if opts.dnsInsecure {
+		log.Warn("-dns-resolver-insecure: the DNS resolver is reached in plaintext; anyone on the path can make a hosted domain pass to another owner")
+	}
+	if cfg.DNS == nil {
+		log.Warn("no -dns-resolver: hosted domains are never suspended, brought back by the post office's checks or passed to another owner")
+	} else {
+		if conf, err := os.ReadFile("/etc/resolv.conf"); err == nil {
+			for _, ns := range resolvConfServers(string(conf)) {
+				if resolver.SameServer(ns, opts.dnsResolver) {
+					log.Warn("the counting DNS resolver is also this host's resolver (/etc/resolv.conf): anything on the host, and the lookups a claimant causes unless -dns-lookup-resolver is set, go to it; give the host another resolver")
+				}
+			}
+		}
+		probe, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		if !cfg.DNS.Counts(probe) {
+			log.Error("the counting DNS resolver is not shown to validate DNSSEC and keep nothing in its cache (no AD bit on the root zone, a root SOA TTL above 0, a name that does not exist answered without the AD bit or with an SOA TTL above 0, no SERVFAIL for -dns-resolver-broken-name, or the root name servers out of reach over TCP); hosted domains are neither suspended, brought back nor passed to another owner until it is")
+		}
+		cancel()
+	}
+	o, err := office.New(cfg)
 	if err != nil {
 		log.Error("start", "err", err)
 		os.Exit(1)
 	}
 	defer o.Close()
+	domains, api, acme, data := opts.domains, opts.api, opts.acme, opts.data
+	cacheBytes, registration := cfg.CacheBytes, cfg.Registration
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -89,22 +96,22 @@ func main() {
 
 	// No access log: the office does not record IP addresses.
 	srv := &http.Server{
-		Addr:              *listen,
+		Addr:              opts.listen,
 		Handler:           o.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          nil,
 	}
 	errc := make(chan error, 2)
-	if *acme {
-		hosts := strings.Split(*domains, ",")
-		if h := apiHost(*api); h != "" {
+	if acme {
+		hosts := strings.Split(domains, ",")
+		if h := apiHost(api); h != "" {
 			hosts = append(hosts, h)
 		}
 		m := &autocert.Manager{
 			Prompt:     autocert.AcceptTOS,
 			HostPolicy: autocert.HostWhitelist(hosts...),
-			Cache:      autocert.DirCache(*data + "/acme"),
+			Cache:      autocert.DirCache(data + "/acme"),
 		}
 		srv.Addr = ":443"
 		srv.TLSConfig = &tls.Config{GetCertificate: m.GetCertificate, MinVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1", "acme-tls/1"}}
@@ -113,7 +120,7 @@ func main() {
 	} else {
 		go func() { errc <- srv.ListenAndServe() }()
 	}
-	log.Info("post office started", "domains", *domains, "api", *api, "cache_bytes", cacheBytes, "registration", *registration)
+	log.Info("post office started", "domains", domains, "api", api, "cache_bytes", cacheBytes, "registration", registration)
 
 	select {
 	case <-ctx.Done():

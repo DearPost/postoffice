@@ -534,12 +534,8 @@ func (o *Office) handlePushGateways(w http.ResponseWriter, r *http.Request) {
 }
 
 func (o *Office) handlePushRegister(w http.ResponseWriter, r *http.Request) {
-	body, ok := readBody(w, r, maxPushRegisterBody)
+	a, body, ok := o.readDevice(w, r, o.pickMem, maxPushRegisterBody)
 	if !ok {
-		return
-	}
-	a := o.requireDevice(w, r, body)
-	if a == nil {
 		return
 	}
 	now := o.cfg.Now()
@@ -597,12 +593,8 @@ func (o *Office) handlePushRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (o *Office) handlePushRemove(w http.ResponseWriter, r *http.Request) {
-	body, ok := readBody(w, r, maxPushRegisterBody)
+	a, _, ok := o.readDevice(w, r, o.pickMem, maxPushRegisterBody)
 	if !ok {
-		return
-	}
-	a := o.requireDevice(w, r, body)
-	if a == nil {
 		return
 	}
 	if err := o.store.RemovePushHandle(r.Context(), a.deviceID); err != nil {

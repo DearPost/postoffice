@@ -256,7 +256,7 @@ func TestNetLimiterFlood(t *testing.T) {
 	if ok, _ := r.allow(netip.MustParseAddr("192.0.2.1"), now); ok {
 		t.Fatal("a narrow network got more than its burst")
 	}
-	narrow, wide := networkKeys(netip.MustParseAddr("2001:db8:1:2::1"))
+	narrow, wide := networkKeys(netip.MustParseAddr("2001:db8:1:2::1"), false)
 	if narrow != "2001:db8:1:2::/64" || wide != "2001:db8:1::/48" {
 		t.Fatalf("keys %s %s", narrow, wide)
 	}
@@ -305,35 +305,5 @@ func TestChallengesAndTickets(t *testing.T) {
 	if string(s.accountHash("apple", "1")) == string(s.accountHash("google", "1")) ||
 		string(s.accountHash("apple", "1")) == string(other.accountHash("apple", "1")) {
 		t.Fatal("account hashes collide across providers or offices")
-	}
-}
-
-func TestDirectPassOnlyToEligibleDevices(t *testing.T) {
-	h := newHub()
-	held := &streamConn{address: "a@x.test", deviceID: []byte("held"), wake: make(chan struct{}, 1), direct: make(chan dearpost.InboxItem, 4)}
-	active := &streamConn{address: "a@x.test", deviceID: []byte("active"), wake: make(chan struct{}, 1), direct: make(chan dearpost.InboxItem, 4)}
-	h.add(held)
-	item := dearpost.InboxItem{Kind: dearpost.ItemEnvelope, Envelope: &dearpost.Envelope{EnvelopeID: make([]byte, 16)}}
-	if h.passDirect("a@x.test", [][]byte{[]byte("active")}, item, 50*time.Millisecond) {
-		t.Fatal("passed to a device that may not receive it")
-	}
-	if len(held.direct) != 0 {
-		t.Fatal("item offered to a held device")
-	}
-	h.add(active)
-	done := make(chan bool)
-	go func() { done <- h.passDirect("a@x.test", [][]byte{[]byte("active")}, item, 2*time.Second) }()
-	got := <-active.direct
-	// An acknowledgement by a device the item was not offered to does not
-	// count.
-	h.acked(got.Kind, got.ID(), []byte("held"))
-	select {
-	case <-done:
-		t.Fatal("ack by another device completed the pass")
-	case <-time.After(50 * time.Millisecond):
-	}
-	h.acked(got.Kind, got.ID(), []byte("active"))
-	if !<-done {
-		t.Fatal("ack by the device did not complete the pass")
 	}
 }

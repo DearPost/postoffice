@@ -66,15 +66,20 @@ func (o *Office) trustedProxy(a netip.Addr) bool {
 	return false
 }
 
-// networkKeys returns the narrow network of an address (/32 or /64) and
-// the wide one (/24 or /48).
-func networkKeys(a netip.Addr) (narrow, wide string) {
+// networkKeys returns the narrow and the wide network of an address.
+// coarse widens IPv6 networks to /48 and /32.
+func networkKeys(a netip.Addr, coarse bool) (narrow, wide string) {
 	if !a.IsValid() {
 		return "invalid", "invalid"
 	}
-	nb, wb := 64, 48
 	if a.Is4() {
-		nb, wb = 32, 24
+		n, _ := a.Prefix(32)
+		w, _ := a.Prefix(24)
+		return n.String(), w.String()
+	}
+	nb, wb := 64, 48
+	if coarse {
+		nb, wb = 48, 32
 	}
 	n, _ := a.Prefix(nb)
 	w, _ := a.Prefix(wb)
@@ -116,7 +121,7 @@ func newNarrowLimiter(perHour float64, burst int, maxKeys int) *netLimiter {
 func (n *netLimiter) allow(a netip.Addr, now time.Time) (bool, time.Duration) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	narrow, wide := networkKeys(a)
+	narrow, wide := networkKeys(a, false)
 	if n.wide == nil {
 		n.narrow.makeRoom(narrow, n.maxKeys, now)
 		return n.narrow.allow(narrow, now)
@@ -204,4 +209,78 @@ func (l *limiter) size() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return len(l.buckets)
+}
+
+// LimitListener closes connections beyond perNetwork open at once from one
+// network (an IPv4 address or IPv6 /64), so a single client cannot take
+// all the server's connections. Connections from trusted reverse proxies
+// are not limited here: the office counts their clients by
+// X-Forwarded-For (Config.NetworkRequests).
+func LimitListener(l net.Listener, perNetwork int, trusted []netip.Prefix) net.Listener {
+	return &limitListener{Listener: l, per: perNetwork, trusted: trusted, open: map[string]int{}}
+}
+
+type limitListener struct {
+	net.Listener
+	per     int
+	trusted []netip.Prefix
+
+	mu   sync.Mutex
+	open map[string]int
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := l.key(c.RemoteAddr())
+		if !ok {
+			return c, nil
+		}
+		l.mu.Lock()
+		if l.open[key] >= l.per {
+			l.mu.Unlock()
+			c.Close()
+			continue
+		}
+		l.open[key]++
+		l.mu.Unlock()
+		return &limitConn{Conn: c, l: l, key: key}, nil
+	}
+}
+
+func (l *limitListener) key(a net.Addr) (string, bool) {
+	ap, err := netip.ParseAddrPort(a.String())
+	if err != nil {
+		return "", false
+	}
+	ip := ap.Addr().Unmap()
+	for _, p := range l.trusted {
+		if p.Contains(ip) {
+			return "", false
+		}
+	}
+	narrow, _ := networkKeys(ip, false)
+	return narrow, true
+}
+
+type limitConn struct {
+	net.Conn
+	l    *limitListener
+	key  string
+	once sync.Once
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() {
+		c.l.mu.Lock()
+		if c.l.open[c.key]--; c.l.open[c.key] <= 0 {
+			delete(c.l.open, c.key)
+		}
+		c.l.mu.Unlock()
+	})
+	return err
 }

@@ -24,7 +24,7 @@ func (o *Office) localPathAddress(w http.ResponseWriter, r *http.Request) (strin
 }
 
 func (o *Office) handleFedLookup(w http.ResponseWriter, r *http.Request) {
-	if _, ok := o.requireOffice(w, r, nil); !ok {
+	if _, ok := o.requireOffice(w, r); !ok {
 		return
 	}
 	address, ok := o.localPathAddress(w, r)
@@ -48,56 +48,21 @@ func (o *Office) handleFedLookup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (o *Office) handleFedClaim(w http.ResponseWriter, r *http.Request) {
-	if _, ok := o.requireOffice(w, r, nil); !ok {
+	if _, ok := o.requireOffice(w, r); !ok {
 		return
 	}
 	address, ok := o.localPathAddress(w, r)
 	if !ok {
 		return
 	}
+	anchor(r)
 	b, err := o.claimLocalPrekeys(r.Context(), address)
 	o.writeBundle(w, r, address, b, err)
 }
 
-func (o *Office) handleFedDeliver(w http.ResponseWriter, r *http.Request) {
-	body, ok := readBody(w, r, dearpost.MaxEnvelopeSize+maxSmallBody)
-	if !ok {
-		return
-	}
-	domain, ok := o.requireOffice(w, r, body)
-	if !ok {
-		return
-	}
-	var d dearpost.Delivery
-	if !decode(w, body, &d) {
-		return
-	}
-	from, err := dearpost.NormalizeAddress(d.From)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "invalid sender")
-		return
-	}
-	if _, fromDomain := dearpost.SplitAddress(from); fromDomain != domain {
-		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "sender is not on the signing domain")
-		return
-	}
-	if err := d.Envelope.CheckShape(); err != nil {
-		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
-		return
-	}
-	if _, toDomain := dearpost.SplitAddress(d.Envelope.To); !o.isLocal(toDomain) {
-		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoPostOffice, "")
-		return
-	}
-	o.writeDeliveryResult(w, r, d.Envelope.To, o.deliverLocal(r.Context(), d.Envelope, from))
-}
-
 func (o *Office) handleFedReturn(w http.ResponseWriter, r *http.Request) {
-	body, ok := readBody(w, r, maxSmallBody)
+	domain, body, ok := o.readOffice(w, r, maxSmallBody)
 	if !ok {
-		return
-	}
-	if _, ok := o.requireOffice(w, r, body); !ok {
 		return
 	}
 	var fr dearpost.FederatedReturn
@@ -114,14 +79,21 @@ func (o *Office) handleFedReturn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch fr.Return.Reason {
-	case dearpost.ReturnExpired, dearpost.ReturnRejected, dearpost.ReturnClosed:
+	case dearpost.ReturnExpired, dearpost.ReturnRejected, dearpost.ReturnLost, dearpost.ReturnClosed:
 	default:
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "unknown reason")
 		return
 	}
-	if err := o.deliverReturn(r.Context(), to, fr.Return); err != nil {
+	anchor(r)
+	err = o.deliverReturn(r.Context(), to, fr.Return, domain)
+	var full *store.FullError
+	if errors.As(err, &full) {
+		o.writeFull(w, full.RetryAfter)
+		return
+	}
+	if err != nil {
 		o.internal(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusAccepted)
+	writeEmpty(w, http.StatusAccepted)
 }

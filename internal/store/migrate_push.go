@@ -19,6 +19,17 @@ package store
 // A row goes away when its handle goes: the device removed it, it expired,
 // the gateway reported it dead, or the device left the address record
 // (0401).
+// pushWakeOnItem queues a push signal for every item stored for a device
+// with a push handle. A migration that rebuilds item_pending drops the
+// trigger with the table and must create it again.
+const pushWakeOnItem = `CREATE TRIGGER push_wake_on_item AFTER INSERT ON item_pending
+WHEN EXISTS (SELECT 1 FROM push_handles h WHERE h.device_id = NEW.device_id)
+BEGIN
+	INSERT INTO push_outbox(device_id, due, gen) VALUES (NEW.device_id, 0, 1)
+	ON CONFLICT(device_id) DO UPDATE SET gen = gen + 1;
+END;
+`
+
 func init() {
 	register("0400_push", `
 DELETE FROM push_handles;
@@ -34,13 +45,7 @@ CREATE TABLE push_outbox (
 	refill    INTEGER NOT NULL DEFAULT 0  -- 1: wake to upload prekeys
 );
 CREATE INDEX push_outbox_due ON push_outbox(due);
-CREATE TRIGGER push_wake_on_item AFTER INSERT ON item_pending
-WHEN EXISTS (SELECT 1 FROM push_handles h WHERE h.device_id = NEW.device_id)
-BEGIN
-	INSERT INTO push_outbox(device_id, due, gen) VALUES (NEW.device_id, 0, 1)
-	ON CONFLICT(device_id) DO UPDATE SET gen = gen + 1;
-END;
-CREATE TRIGGER push_forget_with_handle AFTER DELETE ON push_handles
+`+pushWakeOnItem+`CREATE TRIGGER push_forget_with_handle AFTER DELETE ON push_handles
 BEGIN
 	DELETE FROM push_outbox WHERE device_id = OLD.device_id;
 END;

@@ -270,12 +270,8 @@ func (o *Office) claimable(d string) bool {
 
 func (o *Office) handleAddDomain(w http.ResponseWriter, r *http.Request) {
 	now := o.cfg.Now()
-	body, ok := readBody(w, r, maxSmallBody)
+	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
 	if !ok {
-		return
-	}
-	a := o.requireDevice(w, r, body)
-	if a == nil {
 		return
 	}
 	var req dearpost.DomainRequest
@@ -415,12 +411,8 @@ func (o *Office) handleVerifyDomain(w http.ResponseWriter, r *http.Request) {
 
 func (o *Office) handleGrant(w http.ResponseWriter, r *http.Request) {
 	now := o.cfg.Now()
-	body, ok := readBody(w, r, maxSmallBody)
+	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
 	if !ok {
-		return
-	}
-	a := o.requireDevice(w, r, body)
-	if a == nil {
 		return
 	}
 	hd, ok := o.ownedDomain(w, r, a)
@@ -1039,6 +1031,9 @@ func (o *Office) checkAndSave(ctx context.Context, hd store.HostedDomain, schedu
 	for _, a := range ch.Closed {
 		o.hub.dropAddress(a)
 	}
+	if len(ch.Closed) > 0 {
+		o.returnsQueued() // letters waiting for the closed addresses go back
+	}
 	if len(ch.Closed) > 0 || len(ch.Restored) > 0 {
 		o.log.Info("hosted domain passed to another owner", "closed", len(ch.Closed), "restored", len(ch.Restored))
 	}
@@ -1089,7 +1084,6 @@ func (o *Office) domainAlerts(ctx context.Context, before store.HostedDomain, af
 	return []store.Alert{{
 		Item:    store.Item{ID: id, Address: owner, Expires: now.Add(dearpost.EnvelopeTTL).Unix(), Data: dearpost.MustMarshal(alert)},
 		Devices: devices,
-		Quota:   store.Quota{Total: o.cfg.CacheBytes}, // the reserve envelopes leave free
 	}}, nil
 }
 
@@ -1345,20 +1339,15 @@ func (q *fairQueue) started(account string, now time.Time) {
 // for dearpost.MovePointerWindow after the closure.
 func (o *Office) handleMove(w http.ResponseWriter, r *http.Request) {
 	now := o.cfg.Now()
-	body, ok := readBody(w, r, maxSmallBody)
+	// readDevice lets a device of a closed address through to here only,
+	// and refuses a device on hold.
+	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
 	if !ok {
 		return
 	}
-	a, err := o.authDevice(r, body, nil)
 	switch {
-	case err == nil:
+	case a.closed.IsZero():
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "the address is not closed")
-		return
-	case !errors.Is(err, errAddressClosed):
-		o.writeAuthError(w, err)
-		return
-	case a.onHold:
-		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "this device never became active for the address")
 		return
 	case now.Sub(a.closed) > dearpost.MovePointerWindow:
 		writeErr(w, http.StatusGone, dearpost.ErrCodeAddressClosed, "the time to leave a move pointer is over")
@@ -1386,7 +1375,7 @@ func (o *Office) handleMove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "the pointer is issued in the future")
 		return
 	}
-	err = o.store.SaveMovePointer(r.Context(), a.address, dearpost.MustMarshal(m), int64(m.Issued), dearpost.MovePointerWindow, now)
+	err := o.store.SaveMovePointer(r.Context(), a.address, dearpost.MustMarshal(m), int64(m.Issued), dearpost.MovePointerWindow, now)
 	switch {
 	case errors.Is(err, store.ErrNotClosed):
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "the address is not closed")

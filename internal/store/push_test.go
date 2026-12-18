@@ -9,13 +9,9 @@ import (
 	"time"
 )
 
-func openTest(t *testing.T) *Store {
+func openPushTest(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.Close() })
+	s, _, _ := openTest(t)
 	return s
 }
 
@@ -30,7 +26,8 @@ func addDevice(t *testing.T, s *Store, address string, id []byte) {
 
 func putItem(t *testing.T, s *Store, id string, address string, devices ...[]byte) {
 	t.Helper()
-	err := s.PutItem(context.Background(), Item{Kind: "envelope", ID: []byte(id), Address: address, Sender: "a@x.test", Size: 10, Expires: t0.Add(time.Hour).Unix(), Data: []byte("x")},
+	// The body names the envelope (repeats.go): one body per item.
+	err := s.PutItem(context.Background(), Item{Kind: "envelope", ID: []byte(id), Address: address, Sender: "a@x.test", Expires: t0.Add(time.Hour).Unix(), Data: []byte(address + "/" + id)},
 		devices, Quota{Total: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +54,7 @@ func due(t *testing.T, s *Store, now time.Time) []PushTarget {
 
 func TestPushOutboxFollowsItems(t *testing.T) {
 	ctx := context.Background()
-	s := openTest(t)
+	s := openPushTest(t)
 	dev, other := []byte("dev-1"), []byte("dev-2")
 	addDevice(t, s, "bob@x.test", dev)
 	addDevice(t, s, "eve@x.test", other)
@@ -117,7 +114,7 @@ func TestPushOutboxFollowsItems(t *testing.T) {
 
 func TestPushOutboxRetries(t *testing.T) {
 	ctx := context.Background()
-	s := openTest(t)
+	s := openPushTest(t)
 	dev := []byte("dev-1")
 	addDevice(t, s, "bob@x.test", dev)
 	s.SetPushHandle(ctx, dev, "https://push.test", []byte("h1"), t0.Add(time.Hour))
@@ -168,7 +165,7 @@ func TestPushOutboxRetries(t *testing.T) {
 // before the time it was given, however much of a second that has.
 func TestPushDueIsNeverEarly(t *testing.T) {
 	ctx := context.Background()
-	s := openTest(t)
+	s := openPushTest(t)
 	dev := []byte("dev-1")
 	addDevice(t, s, "bob@x.test", dev)
 	s.SetPushHandle(ctx, dev, "https://push.test", []byte("h1"), t0.Add(time.Hour))
@@ -193,7 +190,7 @@ func TestPushDueIsNeverEarly(t *testing.T) {
 // must not end early (the review found it truncated).
 func TestPushSinceIsNeverEarly(t *testing.T) {
 	ctx := context.Background()
-	s := openTest(t)
+	s := openPushTest(t)
 	dev := []byte("dev-1")
 	addDevice(t, s, "bob@x.test", dev)
 	s.SetPushHandle(ctx, dev, "https://push.test", []byte("h1"), t0.Add(30*24*time.Hour))
@@ -223,7 +220,7 @@ func TestPushSinceIsNeverEarly(t *testing.T) {
 
 func TestPushGoneKeepsNewHandle(t *testing.T) {
 	ctx := context.Background()
-	s := openTest(t)
+	s := openPushTest(t)
 	dev := []byte("dev-1")
 	addDevice(t, s, "bob@x.test", dev)
 	exp := t0.Add(time.Hour)
@@ -251,7 +248,7 @@ func TestPushGoneKeepsNewHandle(t *testing.T) {
 
 func TestPushRefill(t *testing.T) {
 	ctx := context.Background()
-	s := openTest(t)
+	s := openPushTest(t)
 	dev, bare := []byte("dev-1"), []byte("dev-2")
 	addDevice(t, s, "bob@x.test", dev)
 	addDevice(t, s, "eve@x.test", bare)
@@ -278,7 +275,7 @@ func TestPushRefill(t *testing.T) {
 
 func TestPushRowsGoWithDevice(t *testing.T) {
 	ctx := context.Background()
-	s := openTest(t)
+	s := openPushTest(t)
 	dev := []byte("dev-1")
 	addDevice(t, s, "bob@x.test", dev)
 	s.SetPushHandle(ctx, dev, "https://push.test", []byte("h1"), t0.Add(time.Hour))
@@ -294,7 +291,7 @@ func TestPushRowsGoWithDevice(t *testing.T) {
 
 func TestSetPushHandleNeedsDevice(t *testing.T) {
 	ctx := context.Background()
-	s := openTest(t)
+	s := openPushTest(t)
 	// The device left its address record while the gateway was asked.
 	if err := s.SetPushHandle(ctx, []byte("gone"), "https://push.test", []byte("h"), t0.Add(time.Hour)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("handle for an unknown device: %v", err)
@@ -316,7 +313,7 @@ func TestSetPushHandleNeedsDevice(t *testing.T) {
 
 func TestPushRowsGoWithAnyDeviceDelete(t *testing.T) {
 	ctx := context.Background()
-	s := openTest(t)
+	s := openPushTest(t)
 	dev := []byte("dev-1")
 	addDevice(t, s, "bob@x.test", dev)
 	s.SetPushHandle(ctx, dev, "https://push.test", []byte("h1"), t0.Add(time.Hour))
@@ -339,7 +336,7 @@ func TestPushRowsGoWithAnyDeviceDelete(t *testing.T) {
 func TestPushMigrationDropsOrphans(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "test.db")
-	s, err := Open(path)
+	s, err := Open(path, Options{AreaBytes: testArea, NoFullFsync: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +358,7 @@ func TestPushMigrationDropsOrphans(t *testing.T) {
 		}
 	}
 	s.Close()
-	s, err = Open(path)
+	s, err = Open(path, Options{AreaBytes: testArea, NoFullFsync: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +372,7 @@ func TestPushMigrationDropsOrphans(t *testing.T) {
 
 func TestPrunePushInBatches(t *testing.T) {
 	ctx := context.Background()
-	s := openTest(t)
+	s := openPushTest(t)
 	const n = 2*pruneBatch + 500
 	tx, _ := s.db.BeginTx(ctx, nil)
 	for i := range n {

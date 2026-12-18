@@ -40,7 +40,7 @@ func (o *Office) handleRebind(w http.ResponseWriter, r *http.Request) {
 	if !o.limitNetwork(w, r, o.rebindLimit) {
 		return
 	}
-	body, ok := readBody(w, r, maxSmallBody)
+	body, ok := o.readBody(w, r)
 	if !ok {
 		return
 	}
@@ -137,7 +137,7 @@ func (o *Office) handleRebindCommit(w http.ResponseWriter, r *http.Request) {
 	if !o.limitNetwork(w, r, o.rebindLimit) {
 		return
 	}
-	body, ok := readBody(w, r, maxSmallBody)
+	body, ok := o.readBody(w, r)
 	if !ok {
 		return
 	}
@@ -229,7 +229,6 @@ func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *ap
 			Data:    dearpost.MustMarshal(alert),
 		},
 		AlertDevices: old,
-		AlertQuota:   store.Quota{Total: o.cfg.CacheBytes}, // the reserve envelopes leave free
 		Prekeys:      keys,
 		MaxOneTime:   maxOneTimePrekeys,
 	}, now)
@@ -237,8 +236,9 @@ func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *ap
 		return refuse(http.StatusConflict, dearpost.ErrCodeConflict, "the address record changed; start again")
 	}
 	if errors.Is(err, store.ErrCacheFull) {
-		// No rebind starts without its alert to the old devices. Even the
-		// reserve is full: retry soon, well within the ticket's lifetime.
+		// No rebind starts without its alert to the old devices. Alerts
+		// are not capped, so this is only a store that cannot write:
+		// retry soon, well within the ticket's lifetime.
 		return &apiError{status: http.StatusServiceUnavailable, code: dearpost.ErrCodeCacheFull, msg: "", retry: rebindRetry}
 	}
 	if err != nil {
@@ -254,12 +254,8 @@ func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *ap
 // signed by the old identity key and sent by one of its devices.
 func (o *Office) handleRebindCancel(w http.ResponseWriter, r *http.Request) {
 	now := o.cfg.Now()
-	body, ok := readBody(w, r, maxSmallBody)
+	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
 	if !ok {
-		return
-	}
-	a := o.requireDevice(w, r, body)
-	if a == nil {
 		return
 	}
 	var rec dearpost.AddressRecord

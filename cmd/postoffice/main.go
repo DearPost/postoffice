@@ -8,9 +8,11 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"syscall"
@@ -53,15 +55,24 @@ func main() {
 		os.Exit(2)
 	}
 	opts.log = log
+	if err := run(opts, log); err != nil {
+		fmt.Fprintln(os.Stderr, "postoffice:", err)
+		os.Exit(1)
+	}
+}
+
+func run(opts *options, log *slog.Logger) error {
 	if _, deprecated := pushGateways(opts.push, opts.pushOld); deprecated {
 		log.Warn("-push-gateway and DEARPOST_PUSH_GATEWAY are deprecated; use -push-gateways or DEARPOST_PUSH_GATEWAYS")
 	}
 	cfg, err := opts.config()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "postoffice:", err)
-		os.Exit(2)
+		return err
 	}
 	cfg.Logger = log
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid configuration:\n%w", err)
+	}
 	if cfg.Registration == office.RegistrationOpen {
 		fmt.Fprint(os.Stderr, openWarning)
 		log.Warn("registration is OPEN: anyone can create addresses here without an app, a device or an account")
@@ -87,63 +98,111 @@ func main() {
 	}
 	o, err := office.New(cfg)
 	if err != nil {
-		log.Error("start", "err", err)
-		os.Exit(1)
+		return err
 	}
-	defer o.Close()
-	domains, api, acme, data := opts.domains, opts.api, opts.acme, opts.data
-	cacheBytes, registration := cfg.CacheBytes, cfg.Registration
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(office.SoftMemoryLimit(cfg.MemoryBytes))
+	}
+	addr := opts.listen
+	if opts.acme {
+		addr = ":443"
+	}
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		o.Close()
+		return err
+	}
+	l = office.LimitListener(l, opts.netConns, cfg.TrustedProxies)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	runDone := make(chan struct{})
+	bg, stopBG := context.WithCancel(context.Background())
+	bgDone := make(chan struct{})
 	go func() {
-		defer close(runDone)
-		o.Run(ctx)
+		defer close(bgDone)
+		o.Run(bg)
 	}()
 
 	// No access log: the office does not record IP addresses.
+	// Bodies are read under deadlines of their own (minimum rates), and
+	// streams and large responses would not fit one ReadTimeout or
+	// WriteTimeout, so the server bounds only headers and idle time.
 	srv := &http.Server{
-		Addr:              opts.listen,
+		Addr:              addr,
 		Handler:           o.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
 		// The server's own error log names client addresses (TLS
 		// handshake errors); the office records none.
 		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError),
 	}
-	errc := make(chan error, 2)
-	if acme {
-		hosts := strings.Split(domains, ",")
-		if h := apiHost(api); h != "" {
+	srv.RegisterOnShutdown(o.Drain)
+	servers := []*http.Server{srv}
+	errc := make(chan error, 4)
+	if opts.acme {
+		hosts := splitList(opts.domains)
+		if h := apiHost(opts.api); h != "" {
 			hosts = append(hosts, h)
 		}
 		m := &autocert.Manager{
 			Prompt:     autocert.AcceptTOS,
 			HostPolicy: autocert.HostWhitelist(hosts...),
-			Cache:      autocert.DirCache(data + "/acme"),
+			Cache:      autocert.DirCache(opts.data + "/acme"),
 		}
-		srv.Addr = ":443"
 		srv.TLSConfig = &tls.Config{GetCertificate: m.GetCertificate, MinVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1", "acme-tls/1"}}
-		go func() { errc <- http.ListenAndServe(":80", m.HTTPHandler(nil)) }()
-		go func() { errc <- srv.ListenAndServeTLS("", "") }()
+		redirect := &http.Server{Addr: ":80", Handler: m.HTTPHandler(nil), ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10,
+			ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)}
+		servers = append(servers, redirect)
+		go func() { errc <- redirect.ListenAndServe() }()
+		go func() { errc <- srv.ServeTLS(l, "", "") }()
 	} else {
-		go func() { errc <- srv.ListenAndServe() }()
+		go func() { errc <- srv.Serve(l) }()
 	}
-	log.Info("post office started", "domains", domains, "api", api, "cache_bytes", cacheBytes, "registration", registration)
+	if opts.metricsListen != "" {
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", o.MetricsHandler())
+		mux.Handle("GET /healthz", o.Handler())
+		mux.Handle("GET /readyz", o.Handler())
+		ms := &http.Server{Addr: opts.metricsListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10,
+			ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)}
+		servers = append(servers, ms)
+		go func() { errc <- ms.ListenAndServe() }()
+	}
+	log.Info("post office started", "domains", opts.domains, "api", opts.api, "cache_bytes", cfg.CacheBytes, "registration", cfg.Registration)
 
+	var serveErr error
 	select {
 	case <-ctx.Done():
 	case err := <-errc:
 		if !errors.Is(err, http.ErrServerClosed) {
-			log.Error("serve", "err", err)
+			serveErr = fmt.Errorf("serve: %w", err)
 		}
 	}
-	stop()
-	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Graceful stop: report not ready, stop accepting, close streams so
+	// devices reconnect later, let requests in flight finish their writes,
+	// stop background work, then close the store.
+	log.Info("shutting down")
+	o.Drain()
+	shutdown, cancel := context.WithTimeout(context.Background(), opts.drainTimeout)
 	defer cancel()
-	srv.Shutdown(shutdown)
-	<-runDone // the database is closed after the background work stopped
+	for _, s := range servers {
+		if err := s.Shutdown(shutdown); err != nil {
+			log.Warn("http shutdown", "err", err)
+		}
+	}
+	if err := o.Shutdown(shutdown); err != nil {
+		log.Warn("stream shutdown", "err", err)
+	}
+	stopBG()
+	<-bgDone // the database is closed after the background work stopped
+	if err := o.Close(); err != nil {
+		return errors.Join(serveErr, fmt.Errorf("close: %w", err))
+	}
+	log.Info("stopped")
+	return serveErr
 }
 
 // pushGateways merges -push-gateways with the deprecated -push-gateway, so

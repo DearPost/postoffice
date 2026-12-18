@@ -1,49 +1,129 @@
 package office
 
 import (
+	"bytes"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"github.com/DearPost/protocol/go/dearpost"
 )
 
-// hub tracks devices that hold an open stream, so an envelope can be passed
-// to them directly without touching the disk (PROTOCOL.md, section 8.2).
-// It keeps no history: a connection is forgotten when it closes.
+// hub tracks devices that hold an open stream, so they can be woken when
+// an item for them is stored (PROTOCOL.md, section 9.6). Every envelope is
+// stored before its sender is answered, whether a device of the recipient
+// is connected or not, so the hub never decides how a delivery goes and
+// presence shows nowhere. It keeps no history: a connection is forgotten
+// when it closes.
 type hub struct {
-	mu      sync.Mutex
-	conns   map[string]map[*streamConn]struct{} // address -> connections
-	waiters map[string]*waiter                  // direct item id -> first ack
+	mu     sync.Mutex
+	conns  map[string]map[*streamConn]struct{} // address -> connections
+	closed bool                                // draining: no new connections
+	active sync.WaitGroup                      // connections not yet done
 }
 
-// waiter waits for the first acknowledgement of a direct item by one of
-// the devices it was offered to.
-type waiter struct {
-	acked   chan struct{}
-	offered map[string]bool
-}
+// maxDeviceStreams is how many streams one device may hold open. A newer
+// stream replaces the one that has been quiet longest, which is usually one
+// the device lost track of (a network change), never one it still uses.
+const maxDeviceStreams = 2
+
+// closeReplaced is the close reason of a stream replaced by a newer stream
+// of the same device (close code 1008).
+const closeReplaced = "replaced"
 
 type streamConn struct {
 	address  string
 	deviceID []byte
-	wake     chan struct{}           // new stored items for this device
-	direct   chan dearpost.InboxItem // items passed without storing
-	cancel   func()                  // closes the stream
+	wake     chan struct{} // new stored items for this device
+	quit     chan struct{} // closed when the office drains or the stream is replaced
+
+	lastActive atomic.Int64 // unix nanoseconds of the last sign of life
+
+	ended    bool // quit is closed; under hub.mu
+	replaced bool // closed for a newer stream of the device; under hub.mu
+	dropped  bool // closed because its device or address is no longer served; under hub.mu
 }
+
+// alive records a sign of life from the device: the stream opened, the
+// device sent a message, or it answered a ping.
+func (c *streamConn) alive() { c.lastActive.Store(time.Now().UnixNano()) }
 
 func newHub() *hub {
-	return &hub{conns: map[string]map[*streamConn]struct{}{}, waiters: map[string]*waiter{}}
+	return &hub{conns: map[string]map[*streamConn]struct{}{}}
 }
 
-func (h *hub) add(c *streamConn) {
+// add registers a connection. It returns false while the office drains.
+// After a true result the caller must call done when the connection ends.
+func (h *hub) add(c *streamConn) bool {
+	c.alive()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	h.active.Add(1) // under mu and before closed: never races with wait
 	m := h.conns[c.address]
 	if m == nil {
 		m = map[*streamConn]struct{}{}
 		h.conns[c.address] = m
 	}
+	for {
+		var quietest *streamConn
+		n := 0
+		for x := range m {
+			if x.ended || !bytes.Equal(x.deviceID, c.deviceID) {
+				continue
+			}
+			n++
+			if quietest == nil || x.lastActive.Load() < quietest.lastActive.Load() {
+				quietest = x
+			}
+		}
+		if n < maxDeviceStreams {
+			break
+		}
+		quietest.replaced = true
+		h.end(quietest)
+	}
 	m[c] = struct{}{}
+	return true
+}
+
+// end closes the quit channel of a connection once. Called under mu.
+func (h *hub) end(c *streamConn) {
+	if !c.ended {
+		c.ended = true
+		close(c.quit)
+	}
+}
+
+// wasReplaced reports whether a connection was closed for a newer one.
+func (h *hub) wasReplaced(c *streamConn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return c.replaced
+}
+
+// closeAll asks every connection to close and refuses new ones.
+func (h *hub) closeAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
+	h.closed = true
+	for _, m := range h.conns {
+		for c := range m {
+			h.end(c)
+		}
+	}
+}
+
+// done marks a connection accepted by add as ended.
+func (h *hub) done() { h.active.Done() }
+
+// wait closes all connections and waits until they have ended.
+func (h *hub) wait() {
+	h.closeAll()
+	h.active.Wait()
 }
 
 func (h *hub) remove(c *streamConn) {
@@ -69,84 +149,8 @@ func (h *hub) wakeAddress(address string) {
 	}
 }
 
-// connected reports whether any device of the address has a stream open.
-func (h *hub) connected(address string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return len(h.conns[address]) > 0
-}
-
-// passDirect offers an item to the connected devices of the address that
-// are among devices (those that may receive it now) and waits for the
-// first acknowledgement by one of them. It returns false if no device
-// acknowledged in time; the caller then stores the item.
-func (h *hub) passDirect(address string, devices [][]byte, item dearpost.InboxItem, timeout time.Duration) bool {
-	key := item.Kind + "\x00" + string(item.ID())
-	eligible := map[string]bool{}
-	for _, d := range devices {
-		eligible[string(d)] = true
-	}
-	wt := &waiter{acked: make(chan struct{}), offered: map[string]bool{}}
-	h.mu.Lock()
-	var conns []*streamConn
-	for c := range h.conns[address] {
-		if eligible[string(c.deviceID)] {
-			conns = append(conns, c)
-		}
-	}
-	if len(conns) == 0 {
-		h.mu.Unlock()
-		return false
-	}
-	for _, c := range conns {
-		wt.offered[string(c.deviceID)] = true
-	}
-	h.waiters[key] = wt
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		if h.waiters[key] == wt {
-			delete(h.waiters, key)
-		}
-		h.mu.Unlock()
-	}()
-
-	sent := false
-	for _, c := range conns {
-		select {
-		case c.direct <- item:
-			sent = true
-		default: // that connection is busy; skip it
-		}
-	}
-	if !sent {
-		return false
-	}
-	t := time.NewTimer(timeout)
-	defer t.Stop()
-	select {
-	case <-wt.acked:
-		return true
-	case <-t.C:
-		return false
-	}
-}
-
-// acked is called for every acknowledgement a device sends. Only an
-// acknowledgement by a device the item was offered to completes a direct
-// pass.
-func (h *hub) acked(kind string, id, deviceID []byte) {
-	key := kind + "\x00" + string(id)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if wt, ok := h.waiters[key]; ok && wt.offered[string(deviceID)] {
-		close(wt.acked)
-		delete(h.waiters, key)
-	}
-}
-
 // dropDevices closes the streams of devices that no longer belong to the
-// address.
+// address (revoked, or retired by a rebind).
 func (h *hub) dropDevices(address string, devices [][]byte) {
 	gone := map[string]bool{}
 	for _, d := range devices {
@@ -155,8 +159,9 @@ func (h *hub) dropDevices(address string, devices [][]byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for c := range h.conns[address] {
-		if gone[string(c.deviceID)] && c.cancel != nil {
-			c.cancel()
+		if gone[string(c.deviceID)] {
+			c.dropped = true
+			h.end(c)
 		}
 	}
 }
@@ -166,8 +171,15 @@ func (h *hub) dropAddress(address string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for c := range h.conns[address] {
-		if c.cancel != nil {
-			c.cancel()
-		}
+		c.dropped = true
+		h.end(c)
 	}
+}
+
+// wasDropped reports whether a connection was closed because its device
+// or address is no longer served.
+func (h *hub) wasDropped(c *streamConn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return c.dropped
 }

@@ -59,7 +59,7 @@ func TestRegisterSkewedClock(t *testing.T) {
 // office's time.
 func TestRequestExpiredCarriesTime(t *testing.T) {
 	ctx := context.Background()
-	w := newWorld(t, 1<<30, "a.test")
+	w := newWorld(t, 64<<20, "a.test")
 	c := w.newClient("anna@a.test")
 	c.Device.SetActiveFrom(uint64(w.clk.Now().Add(-dearpost.MaxRegisterAge - time.Minute).Unix()))
 	rec, _ := dearpost.NewRecord(c.Device.Identity, c.Device.Address, 1, []dearpost.DeviceCertificate{c.Device.Cert}, nil)

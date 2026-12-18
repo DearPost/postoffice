@@ -15,7 +15,7 @@ import (
 // It fails with ErrNotFound if the device is no longer in its address
 // record (it may have been removed while the gateway was asked).
 func (s *Store) SetPushHandle(ctx context.Context, deviceID []byte, gateway string, handle []byte, expires time.Time) error {
-	res, err := s.db.ExecContext(ctx, `INSERT INTO push_handles(device_id, handle, gateway, expires)
+	res, err := s.execW(ctx, `INSERT INTO push_handles(device_id, handle, gateway, expires)
 		SELECT device_id, ?, ?, ? FROM devices WHERE device_id = ?
 		ON CONFLICT(device_id) DO UPDATE SET handle = excluded.handle, gateway = excluded.gateway, expires = excluded.expires`,
 		// An expiry: in whole seconds as the gateway gives it; were it
@@ -33,7 +33,7 @@ func (s *Store) SetPushHandle(ctx context.Context, deviceID []byte, gateway stri
 // RemovePushHandle forgets the push handle of a device and any wake-up
 // waiting for it.
 func (s *Store) RemovePushHandle(ctx context.Context, deviceID []byte) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM push_handles WHERE device_id = ?`, deviceID)
+	_, err := s.execW(ctx, `DELETE FROM push_handles WHERE device_id = ?`, deviceID)
 	return err
 }
 
@@ -42,7 +42,7 @@ func (s *Store) PushHandle(ctx context.Context, deviceID []byte) (string, []byte
 	var gw string
 	var h []byte
 	var exp int64
-	err := s.db.QueryRowContext(ctx, `SELECT gateway, handle, expires FROM push_handles WHERE device_id = ?`, deviceID).Scan(&gw, &h, &exp)
+	err := s.rdb.QueryRowContext(ctx, `SELECT gateway, handle, expires FROM push_handles WHERE device_id = ?`, deviceID).Scan(&gw, &h, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil, time.Time{}, ErrNotFound
 	}
@@ -87,7 +87,7 @@ type PushTarget struct {
 // DuePushes returns up to limit devices whose wake-up is due. lowPrekeys is
 // the one-time prekey count below which a refill wake-up still matters.
 func (s *Store) DuePushes(ctx context.Context, now time.Time, lowPrekeys, limit int) ([]PushTarget, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT o.device_id, d.address, h.gateway, h.handle, h.expires,
+	rows, err := s.rdb.QueryContext(ctx, `SELECT o.device_id, d.address, h.gateway, h.handle, h.expires,
 			o.gen, o.attempts, o.since,
 			EXISTS (SELECT 1 FROM item_pending p WHERE p.device_id = o.device_id),
 			o.refill = 1 AND (SELECT COUNT(*) FROM prekeys k WHERE k.device_id = o.device_id AND k.kind = 'one-time') < ?
@@ -120,7 +120,7 @@ func (s *Store) DuePushes(ctx context.Context, now time.Time, lowPrekeys, limit 
 // due.
 func (s *Store) NextPushDue(ctx context.Context) (time.Time, bool, error) {
 	var due sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MIN(o.due) FROM push_outbox o
+	if err := s.rdb.QueryRowContext(ctx, `SELECT MIN(o.due) FROM push_outbox o
 		JOIN push_handles h ON h.device_id = o.device_id
 		JOIN devices d ON d.device_id = o.device_id`).Scan(&due); err != nil {
 		return time.Time{}, false, err
@@ -248,7 +248,7 @@ func (s *Store) PrunePush(ctx context.Context, now time.Time, maxAge time.Durati
 		{`DELETE FROM push_tickets WHERE updated < ?`, now.Add(-pushTicketAge).Unix()},
 	} {
 		for range pruneBatches {
-			res, err := s.db.ExecContext(ctx, q.sql, q.arg)
+			res, err := s.execW(ctx, q.sql, q.arg)
 			if err != nil {
 				return err
 			}
@@ -263,7 +263,7 @@ func (s *Store) PrunePush(ctx context.Context, now time.Time, maxAge time.Durati
 // PushTicket returns the ticket a gateway gave for domain, or "".
 func (s *Store) PushTicket(ctx context.Context, gateway, domain string) (string, error) {
 	var t string
-	err := s.db.QueryRowContext(ctx, `SELECT ticket FROM push_tickets WHERE gateway = ? AND domain = ?`, gateway, domain).Scan(&t)
+	err := s.rdb.QueryRowContext(ctx, `SELECT ticket FROM push_tickets WHERE gateway = ? AND domain = ?`, gateway, domain).Scan(&t)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -272,7 +272,7 @@ func (s *Store) PushTicket(ctx context.Context, gateway, domain string) (string,
 
 // SetPushTicket keeps the ticket a gateway gave for domain.
 func (s *Store) SetPushTicket(ctx context.Context, gateway, domain, ticket string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO push_tickets(gateway, domain, ticket, updated) VALUES (?, ?, ?, ?)
+	_, err := s.execW(ctx, `INSERT INTO push_tickets(gateway, domain, ticket, updated) VALUES (?, ?, ?, ?)
 		ON CONFLICT(gateway, domain) DO UPDATE SET ticket = excluded.ticket, updated = excluded.updated`,
 		// When it was last renewed, for pruning: rounded down, a ticket
 		// unused for pushTicketAge goes at worst a second early, and the
@@ -284,6 +284,6 @@ func (s *Store) SetPushTicket(ctx context.Context, gateway, domain, ticket strin
 // PushOutboxSize returns the number of devices waiting for a wake-up.
 func (s *Store) PushOutboxSize(ctx context.Context) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM push_outbox`).Scan(&n)
+	err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM push_outbox`).Scan(&n)
 	return n, err
 }

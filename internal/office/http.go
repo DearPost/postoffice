@@ -35,7 +35,12 @@ func (o *Office) Handler() http.Handler {
 	mux.HandleFunc("GET /v0/address/{address}", o.handleLookup)
 	mux.HandleFunc("POST /v0/address/{address}/prekeys", o.handleClaim)
 	mux.HandleFunc("POST /v0/envelopes", o.handleSend)
+	mux.HandleFunc("POST /v0/uploads", o.handleUploadCreate)
+	mux.HandleFunc("GET /v0/uploads/{upload}", o.handleUploadStatus)
+	mux.HandleFunc("PUT /v0/uploads/{upload}/{offset}", o.handleUploadPut)
+	mux.HandleFunc("DELETE /v0/uploads/{upload}", o.handleUploadDelete)
 	mux.HandleFunc("GET /v0/inbox", o.handleInbox)
+	mux.HandleFunc("GET /v0/items/{kind}/{id}", o.handleItem)
 	mux.HandleFunc("POST /v0/inbox/ack", o.handleAck)
 	mux.HandleFunc("GET /v0/stream", o.handleStream)
 	mux.HandleFunc("PUT /v0/address-record", o.handleUpdateRecord)
@@ -52,9 +57,238 @@ func (o *Office) Handler() http.Handler {
 	mux.HandleFunc("POST /v0/federation/envelopes", o.handleFedDeliver)
 	mux.HandleFunc("POST /v0/federation/returns", o.handleFedReturn)
 
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
-	return o.securityHeaders(mux)
+	mux.HandleFunc("GET /healthz", o.handleHealth)
+	mux.HandleFunc("GET /readyz", o.handleReady)
+	return o.guardConn(o.stepAnswers(o.securityHeaders(o.withRequestMem(o.countRequests(mux))), mux))
 }
+
+// guardConn bounds the requests in flight, and keeps a client from holding
+// its connection with a body it announced but does not send: when a
+// handler answers without reading the whole body, the connection closes
+// after the answer instead of waiting for the rest.
+//
+// A request signed with the hash of its body (every request of a DearPost
+// client or post office) is authenticated from its headers here, and then
+// counted against its device and address, or against the domain of the
+// post office that sent it. Only requests that cannot be authenticated
+// before their body is read count against their network, so a client
+// sharing an address with an attacker (a carrier's NAT) is not crowded
+// out by it (PROTOCOL.md, section 9.2).
+func (o *Office) guardConn(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/stream" { // streams: at most two per device (hub.go)
+			caps, ha, msg := o.requestCaps(r)
+			// The step counts from here: checking the headers may fetch
+			// the descriptor of the sender's post office, which that post
+			// office serves when it likes (step.go).
+			r = withBodyClock(r)
+			if !takeAll(1, caps...) {
+				o.metrics.refusedNetwork.Add(1)
+				if r.ProtoMajor == 1 {
+					w.Header().Set("Connection", "close")
+				}
+				retryAfter(w, busyRetry)
+				writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, msg)
+				closeUnread(w, r, nil)
+				return
+			}
+			defer giveAll(1, caps...)
+			if ha != nil {
+				r = r.WithContext(context.WithValue(r.Context(), headAuthKey{}, ha))
+			}
+		}
+		if r.ProtoMajor != 1 {
+			// HTTP/2 and later reset a stream whose body is not read;
+			// the connection is not held.
+			h.ServeHTTP(w, r)
+			return
+		}
+		body := &trackedBody{ReadCloser: r.Body, want: r.ContentLength}
+		r.Body = body
+		h.ServeHTTP(&guardWriter{ResponseWriter: w, body: body}, r)
+		closeUnread(w, r, body)
+	})
+}
+
+// Requests in flight at once from one device and from all devices of one
+// address. A device runs a stream (not counted), an inbox page, a few
+// downloads, acknowledgements and a few uploads.
+const (
+	deviceRequests  = 32
+	addressRequests = 64
+)
+
+// requestCaps returns the caps a request counts against, the
+// authentication of its headers if they could be checked, and what to say
+// when a cap is full.
+func (o *Office) requestCaps(r *http.Request) ([]capKey, *headAuth, string) {
+	narrow, wide := networkKeys(o.clientAddr(r), false)
+	n := int64(o.cfg.NetworkRequests)
+	busy := "too many requests from your network at once"
+	if kind := headAuthKind(r); kind != "" {
+		// Checking the headers holds a slot of its own kind, for the
+		// moments it takes, so neither unauthenticated bodies nor the
+		// other kind (other post offices' keys may need fetching) can
+		// keep it from running.
+		check := []capKey{{&o.requests, kind + narrow, n}, {&o.requests, kind + "w:" + wide, 4 * n}}
+		if !takeAll(1, check...) {
+			return check, nil, busy
+		}
+		ha := o.authHead(r, kind)
+		giveAll(1, check...)
+		switch {
+		case ha != nil && ha.device != nil:
+			id := string(ha.device.deviceID)
+			return []capKey{{&o.requests, "d:" + id, deviceRequests}, {&o.requests, "a:" + ha.device.address, addressRequests}},
+				ha, "too many requests from your device at once"
+		case ha != nil:
+			return []capKey{{&o.requests, "o:" + registrable(ha.domain), 4 * n}},
+				ha, "too many requests from your post office at once"
+		}
+	}
+	return []capKey{{&o.requests, narrow, n}, {&o.requests, "w:" + wide, 4 * n}}, nil, busy
+}
+
+// headAuth is a request authenticated from its headers by guardConn: a
+// device of this office, or another post office.
+type headAuth struct {
+	p      *dearpost.ParsedRequestAuth
+	device *deviceAuth
+	domain string
+}
+
+type headAuthKey struct{}
+
+// headAuthOf returns what guardConn authenticated, or nil.
+func headAuthOf(r *http.Request) *headAuth {
+	ha, _ := r.Context().Value(headAuthKey{}).(*headAuth)
+	return ha
+}
+
+// headAuthKind tells whether a request names the hash of its body, so its
+// signature can be checked before the body is read: "hd:" for a device,
+// "ho:" for a post office, "" otherwise.
+func headAuthKind(r *http.Request) string {
+	if r.Header.Get(dearpost.HeaderBodySHA256) == "" {
+		return ""
+	}
+	switch {
+	case r.Header.Get(dearpost.HeaderDevice) != "":
+		return "hd:"
+	case r.Header.Get(dearpost.HeaderOffice) != "":
+		return "ho:"
+	}
+	return ""
+}
+
+// authHead checks the signature of a request from its headers and uses up
+// its nonce. On failure it returns nil and uses nothing: the handler
+// checks the request again and answers it.
+func (o *Office) authHead(r *http.Request, kind string) *headAuth {
+	if kind == "hd:" {
+		p, err := dearpost.ParseRequestHeaders(r, dearpost.HeaderDevice, o.cfg.Now())
+		if err != nil || !p.BodyHashed() {
+			return nil
+		}
+		a, err := o.verifyDevice(r.Context(), p, nil)
+		if err != nil {
+			return nil
+		}
+		return &headAuth{p: p, device: a}
+	}
+	p, err := dearpost.ParseRequestHeaders(r, dearpost.HeaderOffice, o.cfg.Now())
+	if err != nil || !p.BodyHashed() {
+		return nil
+	}
+	if d, err := officeDomain(p); err != nil || o.isLocal(d) {
+		return nil
+	}
+	domain, err := o.verifyOffice(r.Context(), p)
+	if err != nil {
+		return nil
+	}
+	return &headAuth{p: p, domain: domain}
+}
+
+// lingerTime is how long the rest of an unread body is read and dropped
+// after the answer, so the client sees the answer before the connection
+// closes under it (a client still sending gets a reset otherwise, and may
+// lose the answer). A variable for tests.
+var lingerTime = 2 * time.Second
+
+// closeUnread bounds the time the server spends on a body the handler did
+// not read (net/http would otherwise read up to 256 KiB of it after the
+// answer, with no deadline): the answer goes out at once, the rest of the
+// body is dropped for at most lingerTime, and the connection closes.
+func closeUnread(w http.ResponseWriter, r *http.Request, body *trackedBody) {
+	if r.ContentLength == 0 || (body != nil && body.done()) {
+		return
+	}
+	rc := http.NewResponseController(w)
+	if r.Header.Get("Expect") == "100-continue" || body == nil {
+		// A client that waits for 100 Continue sends nothing more;
+		// reading would ask it to.
+		rc.SetReadDeadline(time.Now())
+		return
+	}
+	rc.Flush()
+	rc.SetReadDeadline(time.Now().Add(lingerTime))
+	var buf [8 << 10]byte
+	for {
+		if _, err := body.Read(buf[:]); err != nil {
+			break
+		}
+	}
+	rc.SetReadDeadline(time.Now())
+}
+
+// trackedBody reports whether a request body was read to its end.
+type trackedBody struct {
+	io.ReadCloser
+	want   int64 // Content-Length, -1 if unknown
+	n      int64
+	sawEOF bool
+}
+
+func (b *trackedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.n += int64(n)
+	if err == io.EOF {
+		b.sawEOF = true
+	}
+	return n, err
+}
+
+func (b *trackedBody) done() bool {
+	return b.sawEOF || b.want == 0 || (b.want > 0 && b.n >= b.want)
+}
+
+// guardWriter asks for the connection to close after the answer when the
+// answer starts before the request body was read to its end.
+type guardWriter struct {
+	http.ResponseWriter
+	body  *trackedBody
+	wrote bool
+}
+
+func (g *guardWriter) WriteHeader(code int) {
+	if !g.wrote {
+		g.wrote = true
+		if !g.body.done() && code != http.StatusSwitchingProtocols {
+			g.Header().Set("Connection", "close")
+		}
+	}
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *guardWriter) Write(p []byte) (int, error) {
+	if !g.wrote {
+		g.WriteHeader(http.StatusOK)
+	}
+	return g.ResponseWriter.Write(p)
+}
+
+func (g *guardWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 
 func (o *Office) securityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,8 +310,21 @@ func writeCBOR(w http.ResponseWriter, status int, v any) {
 		return
 	}
 	w.Header().Set("Content-Type", dearpost.ContentType)
+	// With its length declared, an answer is whole once flushed, also
+	// while the office still drops the rest of a body it did not read
+	// (closeUnread).
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(status)
 	w.Write(data)
+}
+
+// writeEmpty answers status without a body. Its Content-Length of 0 makes
+// the answer whole at once, also when it goes out before the request's
+// body is read (a repeat, an upload done): the client sees its end
+// without waiting for the office to drop the rest of the body.
+func writeEmpty(w http.ResponseWriter, status int) {
+	w.Header().Set("Content-Length", "0")
+	w.WriteHeader(status)
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
@@ -87,20 +334,6 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 func retryAfter(w http.ResponseWriter, d time.Duration) {
 	secs := int(d.Seconds()) + 1
 	w.Header().Set("Retry-After", strconv.Itoa(secs))
-}
-
-func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
-	var tooLarge *http.MaxBytesError
-	switch {
-	case errors.As(err, &tooLarge):
-		writeErr(w, http.StatusRequestEntityTooLarge, dearpost.ErrCodeBadRequest, "body too large")
-		return nil, false
-	case err != nil:
-		writeErr(w, http.StatusRequestTimeout, dearpost.ErrCodeBadRequest, "the body did not arrive")
-		return nil, false
-	}
-	return data, true
 }
 
 func decode(w http.ResponseWriter, data []byte, v any) bool {
@@ -127,106 +360,136 @@ type deviceAuth struct {
 	// hold has not ended (PROTOCOL.md, section 6.7).
 	onHold bool
 	// closed is when the address was closed (PROTOCOL.md, section 5.3);
-	// authDevice then also returns errAddressClosed.
+	// deviceAllowed refuses such a device all but a move pointer.
 	closed time.Time
 }
 
 var errUnauthorized = errors.New("unauthorized")
 
-// authDevice verifies a request signed by a device key (PROTOCOL.md 9.2).
-// pending, if not nil, is a new record that may contain the signing device
-// before it is stored (a device adding itself).
+// authDevice verifies a request signed by a device key (PROTOCOL.md 9.2)
+// whose body has been read. pending, if not nil, is a new record that may
+// contain the signing device before it is stored (a device adding itself).
 func (o *Office) authDevice(r *http.Request, body []byte, pending *dearpost.AddressRecord) (*deviceAuth, error) {
-	now := o.cfg.Now()
-	p, err := dearpost.ParseRequestAuth(r, body, dearpost.HeaderDevice, now)
+	p, err := dearpost.ParseRequestAuth(r, body, dearpost.HeaderDevice, o.cfg.Now())
 	if err != nil {
 		return nil, errUnauthorized
 	}
+	return o.verifyDevice(r.Context(), p, pending)
+}
+
+// signingDevice finds the device that signed a request and checks that it
+// may sign, without checking the signature. During a rebind hold the old
+// identity's devices still act for the address and the new identity's
+// devices wait (onHold). A device of a closed address is found too:
+// verifyDevice tells it apart once the signature is checked.
+func (o *Office) signingDevice(ctx context.Context, p *dearpost.ParsedRequestAuth, pending *dearpost.AddressRecord) (*deviceAuth, error) {
+	now := o.cfg.Now()
 	id, err := dearpost.FromB64(p.Signer)
 	if err != nil || len(id) != dearpost.DeviceIDSize {
 		return nil, errUnauthorized
 	}
-	var cert dearpost.DeviceCertificate
-	var rec dearpost.AddressRecord
-	onHold := false
-	addr, err := o.store.DeviceAddress(r.Context(), id)
+	addr, err := o.store.DeviceAddress(ctx, id)
 	switch {
 	case err == nil:
-		rec, err = o.storedRecord(r.Context(), addr)
+		rec, err := o.storedRecord(ctx, addr)
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, errUnauthorized
 		}
 		if err != nil {
 			return nil, err
 		}
-		// During a rebind hold the old identity's devices still act for the
-		// address; the new identity's devices wait.
 		c, ok := rec.DeviceAt(id, now)
 		if !ok {
 			return nil, errUnauthorized
 		}
-		cert, onHold = c, rec.OnHold(id, now)
+		return &deviceAuth{address: addr, deviceID: id, cert: c, record: rec, onHold: rec.OnHold(id, now)}, nil
 	case errors.Is(err, store.ErrNotFound) && pending != nil:
 		c, ok := pending.Device(id)
 		if !ok || pending.IsRevoked(id) {
 			return nil, errUnauthorized
 		}
-		cert, addr = c, pending.Address
-		if rec, err = o.storedRecord(r.Context(), addr); err != nil {
+		rec, err := o.storedRecord(ctx, pending.Address)
+		if err != nil {
 			return nil, errUnauthorized
 		}
+		return &deviceAuth{address: pending.Address, deviceID: id, cert: c, record: rec}, nil
 	case errors.Is(err, store.ErrNotFound):
 		return nil, errUnauthorized
 	default:
 		return nil, err
 	}
-	if err := p.Verify(cert.DeviceKey); err != nil {
-		return nil, errUnauthorized
-	}
-	if !o.nonces.use(p.Signer, p.Nonce, now, 2*dearpost.MaxClockSkew) {
-		return nil, errUnauthorized
-	}
-	a := &deviceAuth{address: addr, deviceID: id, cert: cert, record: rec, onHold: onHold}
-	// Only a device that proved itself learns that its address is closed.
-	if a.closed, err = o.addressClosed(r.Context(), addr); err != nil {
+}
+
+// verifyDevice checks the signature of a request against the device key
+// and uses up its nonce. Only a device that proved itself learns that its
+// address is closed (closed is set); deviceAllowed answers for it.
+func (o *Office) verifyDevice(ctx context.Context, p *dearpost.ParsedRequestAuth, pending *dearpost.AddressRecord) (*deviceAuth, error) {
+	a, err := o.signingDevice(ctx, p, pending)
+	if err != nil {
 		return nil, err
 	}
-	if !a.closed.IsZero() {
-		return a, errAddressClosed
+	if err := p.Verify(a.cert.DeviceKey); err != nil {
+		return nil, errUnauthorized
+	}
+	if !o.nonces.use(p.Signer, p.Nonce, o.cfg.Now(), 2*dearpost.MaxClockSkew) {
+		return nil, errUnauthorized
+	}
+	if a.closed, err = o.addressClosed(ctx, a.address); err != nil {
+		return nil, err
 	}
 	return a, nil
 }
 
-// writeAuthError answers a failed device authentication.
-func (o *Office) writeAuthError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, errUnauthorized):
-		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
-	case errors.Is(err, errAddressClosed):
-		writeErr(w, http.StatusGone, dearpost.ErrCodeAddressClosed, "the address is closed; only a move pointer may be left")
-	default:
-		o.internal(w, err)
-	}
-}
-
-func (o *Office) requireDevice(w http.ResponseWriter, r *http.Request, body []byte) *deviceAuth {
-	a, err := o.authDevice(r, body, nil)
-	if err != nil {
-		o.writeAuthError(w, err)
-		return nil
+// deviceAllowed answers a device that may not make this request: one of a
+// closed address (410 address-closed; only POST /v0/move is left to it),
+// and one on hold during a rebind, which may only prepare itself.
+func (o *Office) deviceAllowed(w http.ResponseWriter, r *http.Request, a *deviceAuth) bool {
+	if !o.refuseClosed(w, r, a) {
+		return false
 	}
 	if a.onHold && !allowedOnHold(r, a) {
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "this device becomes active when the rebind hold ends")
+		return false
+	}
+	return true
+}
+
+func (o *Office) requireDevice(w http.ResponseWriter, r *http.Request, body []byte) *deviceAuth {
+	var a *deviceAuth
+	if ha := headAuthOf(r); ha != nil && ha.device != nil {
+		if ha.p.Body(body) != nil {
+			writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
+			return nil
+		}
+		a = ha.device
+	} else {
+		var err error
+		if a, err = o.authDevice(r, body, nil); err != nil {
+			o.authFailed(w, err)
+			return nil
+		}
+	}
+	if !o.deviceAllowed(w, r, a) {
 		return nil
 	}
 	return a
+}
+
+// refuseClosed answers 410 address-closed to a device of a closed address,
+// for anything but leaving a move pointer.
+func (o *Office) refuseClosed(w http.ResponseWriter, r *http.Request, a *deviceAuth) bool {
+	if !a.closed.IsZero() && !(r.Method == http.MethodPost && r.URL.Path == "/v0/move") {
+		writeErr(w, http.StatusGone, dearpost.ErrCodeAddressClosed, "the address is closed; only a move pointer may be left")
+		return false
+	}
+	return true
 }
 
 // allowedOnHold lists what a device on hold may do: prepare prekeys and
 // push, read its own record, and keep its (empty) inbox open.
 func allowedOnHold(r *http.Request, a *deviceAuth) bool {
 	switch r.Method + " " + r.URL.Path {
-	case "POST /v0/prekeys", "POST /v0/push", "GET /v0/inbox", "POST /v0/inbox/ack", "GET /v0/stream":
+	case "POST /v0/prekeys", "POST /v0/push", "POST /v0/push/remove", "GET /v0/push/gateways", "GET /v0/inbox", "POST /v0/inbox/ack", "GET /v0/stream":
 		return true
 	}
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v0/address/") {
@@ -236,17 +499,22 @@ func allowedOnHold(r *http.Request, a *deviceAuth) bool {
 	return false
 }
 
-// authOffice verifies a request signed by another post office (10.1) and
-// returns the domain it speaks for.
-func (o *Office) authOffice(ctx context.Context, r *http.Request, body []byte) (string, error) {
-	now := o.cfg.Now()
-	p, err := dearpost.ParseRequestAuth(r, body, dearpost.HeaderOffice, now)
-	if err != nil {
-		return "", errUnauthorized
-	}
+// officeDomain returns the domain a post office signs for, if it is one.
+func officeDomain(p *dearpost.ParsedRequestAuth) (string, error) {
 	domain := strings.ToLower(p.Signer)
 	if _, err := dearpost.NormalizeAddress("xxx@" + domain); err != nil {
 		return "", errUnauthorized
+	}
+	return domain, nil
+}
+
+// verifyOffice checks a request signed by another post office (10.1)
+// against its domain key and returns the domain it speaks for.
+func (o *Office) verifyOffice(ctx context.Context, p *dearpost.ParsedRequestAuth) (string, error) {
+	now := o.cfg.Now()
+	domain, err := officeDomain(p)
+	if err != nil {
+		return "", err
 	}
 	d, err := o.resolver.Descriptor(ctx, domain)
 	if err != nil {
@@ -273,17 +541,28 @@ func (o *Office) authOffice(ctx context.Context, r *http.Request, body []byte) (
 	return domain, nil
 }
 
-func (o *Office) requireOffice(w http.ResponseWriter, r *http.Request, body []byte) (string, bool) {
-	domain, err := o.authOffice(r.Context(), r, body)
-	if errors.Is(err, errUnauthorized) {
-		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
-		return "", false
+// requireOffice authenticates a request from another post office that has
+// no body to read.
+func (o *Office) requireOffice(w http.ResponseWriter, r *http.Request) (string, bool) {
+	var domain string
+	if ha := headAuthOf(r); ha != nil && ha.device == nil {
+		if ha.p.Body(nil) != nil {
+			writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
+			return "", false
+		}
+		domain = ha.domain
+	} else {
+		p, err := dearpost.ParseRequestAuth(r, nil, dearpost.HeaderOffice, o.cfg.Now())
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
+			return "", false
+		}
+		var ok bool
+		if domain, ok = o.verifyOfficeOrFail(w, r, p); !ok {
+			return "", false
+		}
 	}
-	if err != nil {
-		o.internal(w, err)
-		return "", false
-	}
-	if ok, wait := o.fedLimit.allow(domain, o.cfg.Now()); !ok {
+	if ok, wait := o.fedLimit.allow(registrable(domain), o.cfg.Now()); !ok {
 		retryAfter(w, wait)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return "", false

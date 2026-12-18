@@ -2,8 +2,12 @@ package office
 
 import (
 	"context"
+	"io"
+	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,58 +32,147 @@ func (c *clock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
+func (c *clock) Set(t time.Time) {
+	c.mu.Lock()
+	c.t = t
+	c.mu.Unlock()
+}
+
 type testOffice struct {
 	*Office
-	base string
-	srv  *httptest.Server
+	base    string
+	srv     *httptest.Server
+	handler atomic.Pointer[http.Handler]
+	// conf is the config the office starts from; the running office's
+	// own is Office.cfg.
+	conf Config
 }
 
 type world struct {
-	t       *testing.T
-	clk     *clock
-	offices map[string]*testOffice
-	peers   map[string]string
+	t        *testing.T
+	clk      *clock
+	offices  map[string]*testOffice
+	peers    map[string]string
+	noSpread bool // see exact
 }
+
+// exact makes the offices answer a full cache without the random spread
+// of Retry-After, also after a restart, so tests compare answers exactly.
+func (w *world) exact() {
+	w.noSpread = true
+	for _, to := range w.offices {
+		to.spread = noSpread
+	}
+}
+
+func noSpread(time.Duration) time.Duration { return 0 }
 
 // newWorld starts one office per domain, all on loopback, each knowing
 // where the others are.
 func newWorld(t *testing.T, cacheBytes int64, domains ...string) *world {
-	return newWorldWith(t, cacheBytes, nil, domains...)
+	return newWorldCfg(t, func(c *Config) { c.CacheBytes = cacheBytes }, domains...)
 }
 
-// newWorldWith is newWorld with a hook that adjusts each office's config.
-// extra maps further domains (hosted ones) to the office that serves them.
+// newWorldCfg is newWorld with a hook to adjust each office's config.
+func newWorldCfg(t *testing.T, adjust func(*Config), domains ...string) *world {
+	return newWorldMod(t, func(_ *world, c *Config) {
+		if adjust != nil {
+			adjust(c)
+		}
+	}, domains...)
+}
+
+// newWorldWith is newWorld with a hook that adjusts each office's config
+// and may use the world (its peers, for hosted domains).
 func newWorldWith(t *testing.T, cacheBytes int64, mod func(w *world, c *Config), domains ...string) *world {
+	return newWorldMod(t, func(w *world, c *Config) {
+		c.CacheBytes = cacheBytes
+		if mod != nil {
+			mod(w, c)
+		}
+	}, domains...)
+}
+
+func newWorldMod(t *testing.T, adjust func(*world, *Config), domains ...string) *world {
 	t.Helper()
 	w := &world{t: t, clk: &clock{t: time.Now()}, offices: map[string]*testOffice{}}
 	peers := map[string]string{}
-	srvs := map[string]*httptest.Server{}
 	for _, d := range domains {
-		srv := httptest.NewUnstartedServer(nil)
-		srvs[d] = srv
-		peers[d] = "http://" + srv.Listener.Addr().String()
+		to := &testOffice{}
+		to.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			(*to.handler.Load()).ServeHTTP(rw, r)
+		}))
+		to.base = "http://" + to.srv.Listener.Addr().String()
+		peers[d] = to.base
+		w.offices[d] = to
 	}
 	w.peers = peers
 	for _, d := range domains {
-		cfg := testConfig(t, d)
-		cfg.APIBase, cfg.CacheBytes, cfg.Peers, cfg.Now = peers[d], cacheBytes, peers, w.clk.Now
-		if mod != nil {
-			mod(w, &cfg)
+		to := w.offices[d]
+		to.conf = Config{
+			Domains:      []string{d},
+			APIBase:      peers[d],
+			DataDir:      t.TempDir(),
+			CacheBytes:   64 << 20,
+			Registration: RegistrationOpen,
+			Peers:        peers,
+			Now:          w.clk.Now,
+			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+			noFullFsync:  true,
+			answerStep:   -1,
 		}
-		o, err := New(cfg)
-		if err != nil {
-			t.Fatal(err)
+		if adjust != nil {
+			adjust(w, &to.conf)
 		}
-		// Every test registers from the same loopback IP.
-		o.registerLimit = newNetLimiter(1e6, 1000, 1e6, 1000, 1e6)
-		o.challengeLimit = newNarrowLimiter(1e6, 1000, 1e6)
-		o.rebindLimit = newNetLimiter(1e6, 1000, 1e6, 1000, 1e6)
-		srvs[d].Config.Handler = o.Handler()
-		srvs[d].Start()
-		t.Cleanup(func() { srvs[d].Close(); o.Close() })
-		w.offices[d] = &testOffice{Office: o, base: peers[d], srv: srvs[d]}
+		w.start(to)
+		to.srv.Start()
+		t.Cleanup(func() {
+			to.srv.CloseClientConnections()
+			to.srv.Close()
+			to.Office.Close()
+		})
 	}
 	return w
+}
+
+// start opens the office of to from its config and routes its server to it.
+func (w *world) start(to *testOffice) {
+	w.t.Helper()
+	o, err := New(to.conf)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	// Every test registers and sends from the same loopback IP and address.
+	o.registerLimit = newNetLimiter(1e6, 1000, 1e6, 1000, 1e6)
+	o.challengeLimit = newNarrowLimiter(1e6, 1000, 1e6)
+	o.rebindLimit = newNetLimiter(1e6, 1000, 1e6, 1000, 1e6)
+	o.sendLimit = newLimiter(1e6, 10000)
+	if w.noSpread {
+		o.spread = noSpread
+	}
+	to.Office = o
+	w.t.Cleanup(trackOffice(to.conf.Domains[0], o))
+	h := o.Handler()
+	to.handler.Store(&h)
+}
+
+// restart stops an office the way an operator does and starts it again on
+// the same data directory and address.
+func (w *world) restart(domain string, adjust func(*Config)) {
+	w.t.Helper()
+	to := w.offices[domain]
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := to.Office.Shutdown(ctx); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := to.Office.Close(); err != nil {
+		w.t.Fatal(err)
+	}
+	if adjust != nil {
+		adjust(&to.conf)
+	}
+	w.start(to)
 }
 
 func (w *world) user(address string) *client.Client {
@@ -124,7 +217,7 @@ func openAll(t *testing.T, c *client.Client) []dearpost.SignedLetter {
 }
 
 func TestFederatedLetter(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test", "b.test")
+	w := newWorld(t, 64<<20, "a.test", "b.test")
 	ctx := context.Background()
 	alice := w.user("alice@a.test")
 	bob := w.user("bob@b.test")
@@ -160,7 +253,7 @@ func TestFederatedLetter(t *testing.T) {
 }
 
 func TestLookupAnswers(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test", "b.test")
+	w := newWorld(t, 64<<20, "a.test", "b.test")
 	ctx := context.Background()
 	alice := w.user("alice@a.test")
 	if _, err := alice.Lookup(ctx, "nobody@b.test"); !client.IsCode(err, dearpost.ErrCodeNoSuchAddress) {
@@ -179,8 +272,10 @@ func TestLookupAnswers(t *testing.T) {
 	}
 }
 
-func TestDirectPassSkipsDisk(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test", "b.test")
+// A letter for a connected device is stored like any other, reaches the
+// stream at once, and leaves the cache with the acknowledgement.
+func TestStreamGetsLetterAtOnce(t *testing.T) {
+	w := newWorld(t, 64<<20, "a.test", "b.test")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	alice := w.user("alice@a.test")
@@ -224,13 +319,14 @@ func TestDirectPassSkipsDisk(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("no letter on the stream")
 	}
-	if n, _ := w.offices["b.test"].store.CacheUsed(context.Background()); n != 0 {
-		t.Fatalf("direct pass wrote %d bytes to the cache", n)
-	}
+	eventually(t, "cache empty after the ack", func() bool {
+		n, _ := w.offices["b.test"].store.CacheUsed(context.Background())
+		return n == 0
+	})
 }
 
 func TestStreamDeliversStored(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test")
+	w := newWorld(t, 64<<20, "a.test")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	alice := w.user("alice@a.test")
@@ -272,7 +368,7 @@ func TestStreamDeliversStored(t *testing.T) {
 }
 
 func TestReturnAfterSevenDays(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test", "b.test")
+	w := newWorld(t, 64<<20, "a.test", "b.test")
 	ctx := context.Background()
 	alice := w.user("alice@a.test")
 	w.user("bob@b.test")
@@ -298,7 +394,7 @@ func TestReturnAfterSevenDays(t *testing.T) {
 }
 
 func TestPickedUpMeansNoReturn(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test")
+	w := newWorld(t, 64<<20, "a.test")
 	ctx := context.Background()
 	alice := w.user("alice@a.test")
 	carol := w.user("carol@a.test")
@@ -313,31 +409,8 @@ func TestPickedUpMeansNoReturn(t *testing.T) {
 	}
 }
 
-func TestBackpressure(t *testing.T) {
-	w := newWorld(t, 4000, "a.test", "b.test") // a cache too small for one envelope
-	ctx := context.Background()
-	alice := w.user("alice@a.test")
-	w.user("bob@b.test")
-	_, err := alice.Send(ctx, "bob@b.test", "This will not fit.", client.SendOptions{})
-	var apiErr *client.APIError
-	if !client.IsCode(err, dearpost.ErrCodeCacheFull) {
-		t.Fatalf("want cache-full, got %v", err)
-	}
-	if ok := asAPIError(err, &apiErr); !ok || apiErr.Status != 503 || apiErr.RetryAfter <= 0 {
-		t.Fatalf("want 503 with Retry-After, got %+v", apiErr)
-	}
-}
-
-func asAPIError(err error, out **client.APIError) bool {
-	e, ok := err.(*client.APIError)
-	if ok {
-		*out = e
-	}
-	return ok
-}
-
 func TestBlockDiscardsSilently(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test", "b.test")
+	w := newWorld(t, 64<<20, "a.test", "b.test")
 	ctx := context.Background()
 	alice := w.user("alice@a.test")
 	bob := w.user("bob@b.test")
@@ -353,7 +426,7 @@ func TestBlockDiscardsSilently(t *testing.T) {
 }
 
 func TestNames(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test")
+	w := newWorld(t, 64<<20, "a.test")
 	ctx := context.Background()
 	for _, name := range []string{"postmaster@a.test", "dear-p0st@a.test", "Admin@a.test", "writeme.fan@a.test"} {
 		addr, _ := dearpost.NormalizeAddress(name)
@@ -374,7 +447,7 @@ func TestNames(t *testing.T) {
 }
 
 func TestAddDevice(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test", "b.test")
+	w := newWorld(t, 64<<20, "a.test", "b.test")
 	ctx := context.Background()
 	alice := w.user("alice@a.test")
 	bob := w.user("bob@b.test")
@@ -430,7 +503,7 @@ func TestAddDevice(t *testing.T) {
 }
 
 func TestForwardSecrecyOnServer(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test")
+	w := newWorld(t, 64<<20, "a.test")
 	ctx := context.Background()
 	alice := w.user("alice@a.test")
 	carol := w.user("carol@a.test")

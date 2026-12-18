@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"database/sql"
 	"errors"
+	"os"
 	"strings"
 	"time"
 )
@@ -38,11 +39,25 @@ const (
 type Alert struct {
 	Item    Item // ID, Address, Expires and Data; Kind and Size are filled in
 	Devices [][]byte
-	Quota   Quota
+}
+
+// putAlert stores an alert as an inline item. Alerts are not capped: they
+// are a few hundred bytes and rare, and the alert that lets an owner stop
+// a stolen address or domain never waits for room (PROTOCOL.md, section
+// 8.4). With none of the devices left there is no one to alert.
+func (w *wtx) putAlert(it Item, devices [][]byte) error {
+	if len(devices) == 0 {
+		return nil
+	}
+	err := w.putInline(it, devices, InlineQuota{})
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 // rebindAlertItem is the alert of a rebind as an item for the old devices.
-// It has no sender and counts against the cache like any other item.
+// It has no sender.
 func rebindAlertItem(r RebindStart) Item {
 	a := r.Alert
 	a.Kind, a.Address, a.Sender, a.Size = KindRebind, r.Address, "", int64(len(a.Data))
@@ -69,7 +84,7 @@ type Proof struct {
 // ChallengeUsed reports whether a challenge already served a request.
 func (s *Store) ChallengeUsed(ctx context.Context, id []byte) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reg_challenges WHERE id = ?`, id).Scan(&n)
+	err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM reg_challenges WHERE id = ?`, id).Scan(&n)
 	return n > 0, err
 }
 
@@ -113,7 +128,7 @@ func (s *Store) ConsumeProof(ctx context.Context, p Proof, now time.Time) error 
 func (s *Store) AppAttestKey(ctx context.Context, keyID []byte) ([]byte, uint32, error) {
 	var pub []byte
 	var c uint32
-	err := s.db.QueryRowContext(ctx, `SELECT public_key, counter FROM reg_appattest_keys WHERE key_id = ?`, keyID).Scan(&pub, &c)
+	err := s.rdb.QueryRowContext(ctx, `SELECT public_key, counter FROM reg_appattest_keys WHERE key_id = ?`, keyID).Scan(&pub, &c)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, ErrNotFound
 	}
@@ -280,7 +295,7 @@ func (s *Store) Register(ctx context.Context, r Registration, now time.Time) err
 // skeleton was ever issued.
 func (s *Store) SkeletonTaken(ctx context.Context, skeleton []byte) (bool, error) {
 	var x int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM reg_skeletons WHERE hash = ?`, skeleton).Scan(&x)
+	err := s.rdb.QueryRowContext(ctx, `SELECT 1 FROM reg_skeletons WHERE hash = ?`, skeleton).Scan(&x)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -290,7 +305,7 @@ func (s *Store) SkeletonTaken(ctx context.Context, skeleton []byte) (bool, error
 // AccountIssued returns how many addresses an account was ever issued.
 func (s *Store) AccountIssued(ctx context.Context, account []byte) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT issued FROM reg_accounts WHERE account = ?`, account).Scan(&n)
+	err := s.rdb.QueryRowContext(ctx, `SELECT issued FROM reg_accounts WHERE account = ?`, account).Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -305,11 +320,46 @@ type NameGrant struct {
 	Code []byte
 }
 
+// GrantNameAt stores a grant (as GrantName does) in the database at path,
+// of a post office that may be running. It takes neither the office's lock
+// nor its cache area and runs no migration: in one transaction, which
+// SQLite serialises with the office's own writer, it checks issued_names
+// and writes one row of reg_name_grants. A name issued before gets
+// ErrNameTaken.
+func GrantNameAt(ctx context.Context, path string, nameHash []byte, g NameGrant, expires time.Time) error {
+	if _, err := os.Stat(path); err != nil {
+		return err // opening a missing path would make an empty database
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?_txlock=immediate&_pragma=busy_timeout(10000)&_pragma=synchronous(FULL)")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var x int
+	switch err := tx.QueryRowContext(ctx, `SELECT 1 FROM issued_names WHERE hash = ?`, nameHash).Scan(&x); {
+	case err == nil:
+		return ErrNameTaken
+	case !errors.Is(err, sql.ErrNoRows):
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO reg_name_grants(name, code, expires) VALUES (?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET code = excluded.code, expires = excluded.expires`, g.Name, g.Code, expires.Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // GrantName lets the next registration of an address that carries the
 // grant's code pass the reserved file, once, until expires. A new grant of
 // the same name replaces the one before, whose code no longer works.
 func (s *Store) GrantName(ctx context.Context, g NameGrant, expires time.Time) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO reg_name_grants(name, code, expires) VALUES (?, ?, ?)
+	_, err := s.execW(ctx, `INSERT INTO reg_name_grants(name, code, expires) VALUES (?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET code = excluded.code, expires = excluded.expires`, g.Name, g.Code, expires.Unix())
 	return err
 }
@@ -337,7 +387,7 @@ func nameGrantTx(ctx context.Context, q interface {
 func (s *Store) NameRefusals(ctx context.Context, account []byte, now time.Time) (int, time.Time, error) {
 	var n int
 	var until int64
-	err := s.db.QueryRowContext(ctx, `SELECT count, until FROM reg_name_refusals WHERE account = ? AND until > ?`, account, now.Unix()).Scan(&n, &until)
+	err := s.rdb.QueryRowContext(ctx, `SELECT count, until FROM reg_name_refusals WHERE account = ? AND until > ?`, account, now.Unix()).Scan(&n, &until)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, time.Time{}, nil
 	}
@@ -359,16 +409,18 @@ type RefusalSlot struct {
 // is given back (ReturnNameRefusal).
 func (s *Store) TakeNameRefusal(ctx context.Context, account []byte, max int, now time.Time, window time.Duration) (slot RefusalSlot, ok bool, until time.Time, err error) {
 	var end int64
-	err = s.db.QueryRowContext(ctx, `INSERT INTO reg_name_refusals(account, until, count) VALUES (?, ?, 1)
+	err = s.wtx(ctx, func(w *wtx) error {
+		return w.tx.QueryRowContext(ctx, `INSERT INTO reg_name_refusals(account, until, count) VALUES (?, ?, 1)
 		ON CONFLICT(account) DO UPDATE SET
 			count = CASE WHEN until <= ? THEN 1 ELSE count + 1 END,
 			until = CASE WHEN until <= ? THEN excluded.until ELSE until END
 		WHERE until <= ? OR count < ?
 		RETURNING until`,
-		account, now.Add(window).Unix(), now.Unix(), now.Unix(), now.Unix(), max).Scan(&end)
+			account, now.Add(window).Unix(), now.Unix(), now.Unix(), now.Unix(), max).Scan(&end)
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		// Every slot of the window is taken.
-		err = s.db.QueryRowContext(ctx, `SELECT until FROM reg_name_refusals WHERE account = ?`, account).Scan(&end)
+		err = s.rdb.QueryRowContext(ctx, `SELECT until FROM reg_name_refusals WHERE account = ?`, account).Scan(&end)
 		return RefusalSlot{}, false, time.Unix(end, 0), err
 	}
 	if err != nil {
@@ -383,14 +435,14 @@ func (s *Store) ReturnNameRefusal(ctx context.Context, slot RefusalSlot) error {
 	if slot.account == nil {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE reg_name_refusals SET count = count - 1 WHERE account = ? AND until = ? AND count > 0`, slot.account, slot.until)
+	_, err := s.execW(ctx, `UPDATE reg_name_refusals SET count = count - 1 WHERE account = ? AND until = ? AND count > 0`, slot.account, slot.until)
 	return err
 }
 
 // AddressAccount returns the account hash an address was registered with.
 func (s *Store) AddressAccount(ctx context.Context, address string) ([]byte, error) {
 	var a []byte
-	err := s.db.QueryRowContext(ctx, `SELECT account FROM reg_address_accounts WHERE address = ?`, address).Scan(&a)
+	err := s.rdb.QueryRowContext(ctx, `SELECT account FROM reg_address_accounts WHERE address = ?`, address).Scan(&a)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -411,7 +463,7 @@ func (s *Store) DeviceExists(ctx context.Context, deviceID []byte) (bool, error)
 // Meta returns a value of the registration metadata.
 func (s *Store) Meta(ctx context.Context, key string) ([]byte, error) {
 	var v []byte
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM reg_meta WHERE key = ?`, key).Scan(&v)
+	err := s.rdb.QueryRowContext(ctx, `SELECT value FROM reg_meta WHERE key = ?`, key).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -420,7 +472,7 @@ func (s *Store) Meta(ctx context.Context, key string) ([]byte, error) {
 
 // AddressesAfter lists up to limit addresses after the given one, in order.
 func (s *Store) AddressesAfter(ctx context.Context, after string, limit int) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT address FROM addresses WHERE address > ? ORDER BY address LIMIT ?`, after, limit)
+	rows, err := s.rdb.QueryContext(ctx, `SELECT address FROM addresses WHERE address > ? ORDER BY address LIMIT ?`, after, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -475,7 +527,7 @@ type RebindRow struct {
 // RebindState returns the latest rebind of an address.
 func (s *Store) RebindState(ctx context.Context, address string) (RebindRow, error) {
 	r := RebindRow{Address: address}
-	err := s.db.QueryRowContext(ctx, `SELECT version, requested, active_from, state, cancelled_at FROM reg_rebinds WHERE address = ?`, address).
+	err := s.rdb.QueryRowContext(ctx, `SELECT version, requested, active_from, state, cancelled_at FROM reg_rebinds WHERE address = ?`, address).
 		Scan(&r.Version, &r.Requested, &r.ActiveFrom, &r.State, &r.CancelledAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, ErrNotFound
@@ -494,7 +546,6 @@ type RebindStart struct {
 	ActiveFrom   int64
 	Alert        Item // Kind, Address and Size are filled in
 	AlertDevices [][]byte
-	AlertQuota   Quota
 	Prekeys      []Prekey // of the new device
 	MaxOneTime   int
 }
@@ -503,7 +554,8 @@ type RebindStart struct {
 // the old identity stay; the new devices are added; the old devices get
 // the alert.
 func (s *Store) StartRebind(ctx context.Context, r RebindStart, now time.Time) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.wtx(ctx, func(w *wtx) error {
+		tx := w.tx
 		res, err := tx.ExecContext(ctx, `UPDATE addresses SET version = ?, record = ? WHERE address = ? AND version = ?`, r.Version, r.Record, r.Address, r.PrevVersion)
 		if err != nil {
 			return err
@@ -527,23 +579,20 @@ func (s *Store) StartRebind(ctx context.Context, r RebindStart, now time.Time) e
 			r.Address, r.Version, now.Unix(), r.ActiveFrom, RebindPending); err != nil {
 			return err
 		}
-		if err := putItemTx(ctx, tx, rebindAlertItem(r), r.AlertDevices, r.AlertQuota); err != nil {
+		if err := w.putAlert(rebindAlertItem(r), r.AlertDevices); err != nil {
 			return err
 		}
-		if err := addPrekeysTx(ctx, tx, r.Prekeys, r.MaxOneTime); err != nil {
-			return err
-		}
-		return deleteFinishedItems(ctx, tx)
+		return addPrekeysTx(ctx, tx, r.Prekeys, r.MaxOneTime)
 	})
 }
 
-// removeDevicesTx deletes devices with their prekeys and push handles.
-// Items still waiting for them expire at once, so the next sweep returns
-// unpicked envelopes to their senders instead of dropping them.
-func removeDevicesTx(ctx context.Context, tx *sql.Tx, ids [][]byte, now time.Time) error {
+// removeDevices deletes devices with their prekeys and push handles.
+// Items no other device waits for are marked lost, so the next expiry
+// returns unpicked envelopes to their senders instead of dropping them.
+func (w *wtx) removeDevices(ids [][]byte) error {
+	ctx, tx := w.ctx, w.tx
 	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, `UPDATE items SET expires = MIN(expires, ?) WHERE EXISTS
-			(SELECT 1 FROM item_pending p WHERE p.kind = items.kind AND p.id = items.id AND p.device_id = ?)`, now.Unix(), id); err != nil {
+		if err := w.dropDevice(id); err != nil {
 			return err
 		}
 		for _, q := range []string{
@@ -562,7 +611,8 @@ func removeDevicesTx(ctx context.Context, tx *sql.Tx, ids [][]byte, now time.Tim
 // CancelRebind stores the record that cancels a rebind on hold and removes
 // the devices of the new identity.
 func (s *Store) CancelRebind(ctx context.Context, address string, prevVersion, version uint64, record []byte, remove [][]byte, now time.Time) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.wtx(ctx, func(w *wtx) error {
+		tx := w.tx
 		res, err := tx.ExecContext(ctx, `UPDATE addresses SET version = ?, record = ? WHERE address = ? AND version = ?`, version, record, address, prevVersion)
 		if err != nil {
 			return err
@@ -573,7 +623,7 @@ func (s *Store) CancelRebind(ctx context.Context, address string, prevVersion, v
 		if _, err := tx.ExecContext(ctx, `INSERT INTO record_history(address, version, record, stored) VALUES (?, ?, ?, ?)`, address, version, record, now.Unix()); err != nil {
 			return err
 		}
-		if err := removeDevicesTx(ctx, tx, remove, now); err != nil {
+		if err := w.removeDevices(remove); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE reg_rebinds SET state = ?, cancelled_at = ? WHERE address = ?`, RebindCancelled, now.Unix(), address)
@@ -583,7 +633,7 @@ func (s *Store) CancelRebind(ctx context.Context, address string, prevVersion, v
 
 // DueRebinds lists addresses whose rebind hold has ended.
 func (s *Store) DueRebinds(ctx context.Context, now time.Time, limit int) ([]RebindRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT address, version, requested, active_from, state, cancelled_at FROM reg_rebinds
+	rows, err := s.rdb.QueryContext(ctx, `SELECT address, version, requested, active_from, state, cancelled_at FROM reg_rebinds
 		WHERE state = ? AND active_from <= ? ORDER BY active_from LIMIT ?`, RebindPending, now.Unix(), limit)
 	if err != nil {
 		return nil, err
@@ -604,15 +654,15 @@ func (s *Store) DueRebinds(ctx context.Context, now time.Time, limit int) ([]Reb
 // are removed and letters still waiting for them go back to their senders.
 // It does nothing if the rebind is no longer pending.
 func (s *Store) FinishRebind(ctx context.Context, address string, version uint64, remove [][]byte, now time.Time) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE reg_rebinds SET state = ? WHERE address = ? AND version = ? AND state = ?`, RebindDone, address, version, RebindPending)
+	return s.wtx(ctx, func(w *wtx) error {
+		res, err := w.tx.ExecContext(ctx, `UPDATE reg_rebinds SET state = ? WHERE address = ? AND version = ? AND state = ?`, RebindDone, address, version, RebindPending)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
 		}
-		return removeDevicesTx(ctx, tx, remove, now)
+		return w.removeDevices(remove)
 	})
 }
 
@@ -678,7 +728,7 @@ func scanDomain(sc interface{ Scan(...any) error }) (HostedDomain, error) {
 }
 
 func (s *Store) queryDomains(ctx context.Context, q string, args ...any) ([]HostedDomain, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+domainColumns+` FROM reg_domains `+q, args...)
+	rows, err := s.rdb.QueryContext(ctx, `SELECT `+domainColumns+` FROM reg_domains `+q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -769,7 +819,7 @@ func (s *Store) AddDomain(ctx context.Context, d HostedDomain, lim ClaimLimits, 
 
 // Domain returns an owner's claim for a domain.
 func (s *Store) Domain(ctx context.Context, domain, owner string) (HostedDomain, error) {
-	d, err := scanDomain(s.db.QueryRowContext(ctx, `SELECT `+domainColumns+` FROM reg_domains WHERE domain = ? AND owner = ?`, domain, owner))
+	d, err := scanDomain(s.rdb.QueryRowContext(ctx, `SELECT `+domainColumns+` FROM reg_domains WHERE domain = ? AND owner = ?`, domain, owner))
 	if errors.Is(err, sql.ErrNoRows) {
 		return d, ErrNotFound
 	}
@@ -829,7 +879,7 @@ const (
 // of a kind before the next, and within a kind every account with a claim
 // due, is among them unless more than limit are.
 func (s *Store) DueDomains(ctx context.Context, now time.Time, limit, perAccount int) ([]DueDomain, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+domainColumns+`, account, kind FROM (
+	rows, err := s.rdb.QueryContext(ctx, `SELECT `+domainColumns+`, account, kind FROM (
 			SELECT *, ROW_NUMBER() OVER (PARTITION BY account, CASE WHEN account IS NULL THEN owner END ORDER BY kind, next_check) AS n FROM (
 				SELECT *, (SELECT account FROM reg_address_accounts WHERE address = owner) AS account,
 					CASE
@@ -898,7 +948,7 @@ func (s *Store) OtherClaim(ctx context.Context, domain, owner string) (OtherClai
 // domain from owner started, or 0 if no other claim is in one.
 func (s *Store) TakeoverSince(ctx context.Context, domain, owner string) (int64, error) {
 	var t sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT MIN(streak_first) FROM reg_domains WHERE domain = ? AND owner != ? AND streak_checks > 0`, domain, owner).Scan(&t)
+	err := s.rdb.QueryRowContext(ctx, `SELECT MIN(streak_first) FROM reg_domains WHERE domain = ? AND owner != ? AND streak_checks > 0`, domain, owner).Scan(&t)
 	return t.Int64, err
 }
 
@@ -955,7 +1005,8 @@ type DomainSave struct {
 func (s *Store) SaveDomain(ctx context.Context, d HostedDomain, opt DomainSave, now time.Time) (DomainChange, error) {
 	other := opt.Other
 	var ch DomainChange
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.wtx(ctx, func(w *wtx) error {
+		tx := w.tx
 		ch = DomainChange{}
 		var prev string
 		var rev int64
@@ -991,7 +1042,7 @@ func (s *Store) SaveDomain(ctx context.Context, d HostedDomain, opt DomainSave, 
 					return ErrTakeoverWait
 				}
 			}
-			if ch, err = takeOverDomainTx(ctx, tx, d.Domain, d.Owner, now); err != nil {
+			if ch, err = w.takeOverDomain(d.Domain, d.Owner, now); err != nil {
 				return err
 			}
 			d.StreakChecks, d.StreakFirst, d.SlotAnchor = 0, 0, 0
@@ -1019,7 +1070,7 @@ func (s *Store) SaveDomain(ctx context.Context, d HostedDomain, opt DomainSave, 
 		for _, a := range opt.Alerts {
 			it := a.Item
 			it.Kind, it.Sender, it.Size = KindDomain, "", int64(len(it.Data))
-			if err := putItemTx(ctx, tx, it, a.Devices, a.Quota); err != nil {
+			if err := w.putAlert(it, a.Devices); err != nil {
 				return err
 			}
 		}
@@ -1052,7 +1103,8 @@ func addressesTx(ctx context.Context, tx *sql.Tx, q string, args ...any) ([]stri
 // other owners gave out on it are closed and their grants void, and
 // owner's own closed addresses are served again. Routine rechecks of an
 // active claim do not call it, so they leave other people's claims alone.
-func takeOverDomainTx(ctx context.Context, tx *sql.Tx, domain, owner string, now time.Time) (DomainChange, error) {
+func (w *wtx) takeOverDomain(domain, owner string, now time.Time) (DomainChange, error) {
+	ctx, tx := w.ctx, w.tx
 	var ch DomainChange
 	var err error
 	if ch.Closed, err = addressesTx(ctx, tx, `SELECT address FROM reg_hosted_addresses WHERE domain = ? AND owner != ? AND closed = 0`, domain, owner); err != nil {
@@ -1061,16 +1113,18 @@ func takeOverDomainTx(ctx context.Context, tx *sql.Tx, domain, owner string, now
 	if ch.Restored, err = addressesTx(ctx, tx, `SELECT address FROM reg_hosted_addresses WHERE domain = ? AND owner = ? AND closed != 0`, domain, owner); err != nil {
 		return ch, err
 	}
+	// What waits for the addresses about to close goes now: their devices
+	// may no longer fetch it, and the senders of unpicked envelopes get
+	// returns with the reason closed, queued in this transaction.
+	for _, a := range ch.Closed {
+		if err := w.closeItems(a, now); err != nil {
+			return ch, err
+		}
+	}
 	for _, q := range []struct {
 		sql  string
 		args []any
 	}{
-		// What waits for the addresses about to close expires now: their
-		// devices may no longer fetch it, and the senders of unpicked
-		// envelopes get returns. Items have no index by address, so this is
-		// one scan of the bounded cache, and it must run before the
-		// addresses are marked closed.
-		{`UPDATE items SET expires = MIN(expires, ?) WHERE address IN (SELECT address FROM reg_hosted_addresses WHERE domain = ? AND owner != ? AND closed = 0)`, []any{now.Unix(), domain, owner}},
 		{`DELETE FROM reg_domains WHERE domain = ? AND owner != ?`, []any{domain, owner}},
 		{`DELETE FROM reg_grants WHERE domain = ? AND owner != ?`, []any{domain, owner}},
 		{`UPDATE reg_hosted_addresses SET closed = ? WHERE domain = ? AND owner != ? AND closed = 0`, []any{now.Unix(), domain, owner}},
@@ -1088,7 +1142,7 @@ func takeOverDomainTx(ctx context.Context, tx *sql.Tx, domain, owner string, now
 // DomainServed reports whether some owner's claim of domain is active.
 func (s *Store) DomainServed(ctx context.Context, domain string) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reg_domains WHERE domain = ? AND state = ?`, domain, DomainActive).Scan(&n)
+	err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM reg_domains WHERE domain = ? AND state = ?`, domain, DomainActive).Scan(&n)
 	return n > 0, err
 }
 
@@ -1096,7 +1150,7 @@ func (s *Store) DomainServed(ctx context.Context, domain string) (bool, error) {
 // passed to another owner, or the zero time if it is open or not hosted.
 func (s *Store) AddressClosed(ctx context.Context, address string) (time.Time, error) {
 	var closed int64
-	err := s.db.QueryRowContext(ctx, `SELECT closed FROM reg_hosted_addresses WHERE address = ?`, address).Scan(&closed)
+	err := s.rdb.QueryRowContext(ctx, `SELECT closed FROM reg_hosted_addresses WHERE address = ?`, address).Scan(&closed)
 	if errors.Is(err, sql.ErrNoRows) || closed == 0 {
 		return time.Time{}, nil
 	}
@@ -1130,7 +1184,7 @@ func (s *Store) SaveMovePointer(ctx context.Context, address string, pointer []b
 // after closedSince, or nil.
 func (s *Store) MovePointer(ctx context.Context, address string, closedSince time.Time) ([]byte, error) {
 	var p []byte
-	err := s.db.QueryRowContext(ctx, `SELECT m.pointer FROM reg_moves m JOIN reg_hosted_addresses h ON h.address = m.address
+	err := s.rdb.QueryRowContext(ctx, `SELECT m.pointer FROM reg_moves m JOIN reg_hosted_addresses h ON h.address = m.address
 		WHERE m.address = ? AND h.closed != 0 AND h.closed >= ?`, address, closedSince.Unix()).Scan(&p)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -1171,7 +1225,7 @@ func (s *Store) DeleteDomainClaim(ctx context.Context, domain, owner string) err
 // domain and still holds.
 func (s *Store) HostedAddresses(ctx context.Context, domain, owner string) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM reg_hosted_addresses WHERE domain = ? AND owner = ? AND closed = 0`, domain, owner).Scan(&n)
+	err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM reg_hosted_addresses WHERE domain = ? AND owner = ? AND closed = 0`, domain, owner).Scan(&n)
 	return n, err
 }
 
@@ -1212,7 +1266,7 @@ func (s *Store) PruneRegistration(ctx context.Context, now time.Time, keyAge, re
 		{`DELETE FROM reg_rebinds WHERE state != 'pending' AND MAX(active_from, cancelled_at) < ?`, now.Add(-rebindAge).Unix()},
 		{`DELETE FROM reg_moves WHERE address IN (SELECT address FROM reg_hosted_addresses WHERE closed != 0 AND closed < ?)`, now.Add(-moveAge).Unix()},
 	} {
-		if _, err := s.db.ExecContext(ctx, q.sql, q.arg); err != nil {
+		if _, err := s.execW(ctx, q.sql, q.arg); err != nil {
 			return err
 		}
 	}
@@ -1221,7 +1275,7 @@ func (s *Store) PruneRegistration(ctx context.Context, now time.Time, keyAge, re
 
 // AddressDevices lists the device ids stored for an address.
 func (s *Store) AddressDevices(ctx context.Context, address string) ([][]byte, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT device_id FROM devices WHERE address = ?`, address)
+	rows, err := s.rdb.QueryContext(ctx, `SELECT device_id FROM devices WHERE address = ?`, address)
 	if err != nil {
 		return nil, err
 	}
@@ -1245,4 +1299,42 @@ func (s *Store) AddAppAttestKey(ctx context.Context, keyID, publicKey []byte, no
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		return useProofTx(ctx, tx, Proof{AppAttest: &AppAttestUse{KeyID: keyID, PublicKey: publicKey, New: true}}, now)
 	})
+}
+
+// closeItems removes the items waiting for a closed address and queues a
+// return with the reason closed for each envelope no device picked up.
+func (w *wtx) closeItems(address string, now time.Time) error {
+	// Every kind is named, so the lookup uses the key (kind, address, id).
+	rows, err := w.tx.QueryContext(w.ctx, `SELECT `+itemCols+` FROM items WHERE kind IN (?, ?, ?, ?, ?) AND address = ?`,
+		KindEnvelope, KindReturn, KindRebind, KindDomain, KindUpload, address)
+	if err != nil {
+		return err
+	}
+	var items []itemMeta
+	for rows.Next() {
+		var m itemMeta
+		if err := scanMeta(rows, &m); err != nil {
+			rows.Close()
+			return err
+		}
+		items = append(items, m)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, m := range items {
+		if m.state == stateUploading {
+			continue // its upload fails on commit: the address takes no new items
+		}
+		if err := w.drop(m); err != nil {
+			return err
+		}
+		if m.kind == KindEnvelope && !m.acked && m.sender != "" {
+			if err := w.queueReturn(m, ReasonClosed, now); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

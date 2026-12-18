@@ -63,16 +63,16 @@ func newPushWorld(t *testing.T, domains ...string) *pushWorld {
 	}
 	for _, d := range domains {
 		o, err := New(Config{
-			Domains:           []string{d},
-			APIBase:           peers[d],
-			DataDir:           t.TempDir(),
-			CacheBytes:        1 << 30,
-			Registration:      RegistrationOpen,
-			PushGateways:      []string{pw.gwURL},
-			Peers:             peers,
-			Now:               w.clk.Now,
-			Logger:            discard,
-			DirectPassTimeout: 200 * time.Millisecond,
+			Domains:      []string{d},
+			APIBase:      peers[d],
+			DataDir:      t.TempDir(),
+			CacheBytes:   64 << 20,
+			Registration: RegistrationOpen,
+			PushGateways: []string{pw.gwURL},
+			Peers:        peers,
+			Now:          w.clk.Now,
+			Logger:       discard,
+			noFullFsync:  true,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -325,7 +325,7 @@ func TestPushCoalescesWithinWindow(t *testing.T) {
 	}
 }
 
-func TestPushNotForDirectPass(t *testing.T) {
+func TestPushNotForStreamedLetter(t *testing.T) {
 	pw := newPushWorld(t, "a.test")
 	ctx := context.Background()
 	alice := pw.user("alice@a.test")
@@ -353,9 +353,17 @@ func TestPushNotForDirectPass(t *testing.T) {
 	}()
 	send(t, alice, "bob@a.test", "Straight to you.")
 	<-got
-	pw.flush("a.test")
-	if pw.apnsFor(tok) != 0 || pw.outbox("a.test") != 0 {
-		t.Fatal("push for a directly passed letter")
+	// The letter was stored and its wake-up queued; the stream took it,
+	// and once its acknowledgement is written the wake-up goes unsent.
+	deadline := time.Now().Add(10 * time.Second)
+	for pw.flush("a.test"); pw.outbox("a.test") != 0; pw.flush("a.test") {
+		if time.Now().After(deadline) {
+			t.Fatal("wake-up kept for a letter the stream delivered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pw.apnsFor(tok) != 0 {
+		t.Fatal("push for a letter the stream delivered")
 	}
 }
 
@@ -366,8 +374,11 @@ func TestPushAfterStreamGrace(t *testing.T) {
 	bob, tok := pw.iphone("bob@a.test")
 	// Bob's phone went to sleep with its stream half open: the office
 	// still sees the connection, but nothing is read from it.
-	dead := &streamConn{address: "bob@a.test", deviceID: bob.Device.ID, wake: make(chan struct{}, 1), direct: make(chan dearpost.InboxItem, 1)}
-	o.hub.add(dead)
+	dead := &streamConn{address: "bob@a.test", deviceID: bob.Device.ID, wake: make(chan struct{}, 1), quit: make(chan struct{})}
+	if !o.hub.add(dead) {
+		t.Fatal("hub closed")
+	}
+	defer o.hub.done()
 	defer o.hub.remove(dead)
 
 	start := pw.clk.Now()

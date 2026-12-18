@@ -29,10 +29,16 @@ type options struct {
 	log *slog.Logger // for the counting resolver's probe; nothing if nil
 
 	domains, api, listen, data, cache string
+	cachePath, metricsListen          string
 	registration, reserved            string
 	push, pushOld                     string
 	acme                              bool
 	peers                             peerFlag
+
+	senderShare, domainShare, remoteShare float64
+	memory                                string
+	netRequests, netConns                 int
+	drainTimeout                          time.Duration
 
 	maxPerAccount, deviceLimit int
 	deviceWindow               time.Duration
@@ -86,13 +92,33 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 		}
 		return d
 	}
+	envFloat := func(name string, def float64) float64 {
+		v := getenv(name)
+		if v == "" {
+			return def
+		}
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil && envErr == nil {
+			envErr = fmt.Errorf("%s: %q is not a number", name, v)
+		}
+		return f
+	}
 	envBool := func(name string) bool { v := getenv(name); return v == "1" || v == "true" }
 
 	fs.StringVar(&o.domains, "domains", env("DEARPOST_DOMAINS", ""), "comma-separated domains served by this office; the first is primary")
 	fs.StringVar(&o.api, "api", env("DEARPOST_API", ""), "public base URL of the API, e.g. https://post.example.org")
 	fs.StringVar(&o.listen, "listen", env("DEARPOST_LISTEN", ":8080"), "HTTP listen address (behind a reverse proxy)")
 	fs.StringVar(&o.data, "data", env("DEARPOST_DATA", "/var/lib/dearpost"), "data directory")
-	fs.StringVar(&o.cache, "cache", env("DEARPOST_CACHE", "5GiB"), "envelope cache size, e.g. 500MiB or 5GiB")
+	fs.StringVar(&o.metricsListen, "metrics-listen", env("DEARPOST_METRICS_LISTEN", ""), "private listen address for /metrics, /healthz and /readyz, e.g. 127.0.0.1:9090; empty: no metrics")
+	fs.StringVar(&o.cache, "cache", env("DEARPOST_CACHE", "5GiB"), "envelope cache size, reserved on disk at start, e.g. 500MiB or 5GiB (at least 64MiB)")
+	fs.StringVar(&o.cachePath, "cache-path", env("DEARPOST_CACHE_PATH", ""), "file of the envelope cache; default cache.area in the data directory. Keep it out of backups")
+	fs.Float64Var(&o.senderShare, "sender-share", envFloat("DEARPOST_SENDER_SHARE", office.DefaultSenderShare), "most of the cache one sender address may send in any 7 days, as a fraction")
+	fs.Float64Var(&o.domainShare, "domain-share", envFloat("DEARPOST_DOMAIN_SHARE", office.DefaultDomainShare), "most of the cache one other post office's registrable domain may send in any 7 days, as a fraction")
+	fs.Float64Var(&o.remoteShare, "remote-share", envFloat("DEARPOST_REMOTE_SHARE", office.DefaultRemoteShare), "most of the cache all other post offices together may hold, as a fraction; local senders keep the rest")
+	fs.StringVar(&o.memory, "memory", env("DEARPOST_MEMORY", "256MiB"), "most memory for request and answer bodies at once (at least 48MiB)")
+	fs.IntVar(&o.netRequests, "network-requests", envInt("DEARPOST_NETWORK_REQUESTS", office.DefaultNetworkRequests), "most requests in flight from one IPv4 address or IPv6 /64 (four times that from a /24 or /48), streams apart")
+	fs.IntVar(&o.netConns, "network-conns", envInt("DEARPOST_NETWORK_CONNS", 1024), "most open connections from one IPv4 address or IPv6 /64; trusted proxies are not limited")
+	fs.DurationVar(&o.drainTimeout, "drain-timeout", envDuration("DEARPOST_DRAIN_TIMEOUT", 25*time.Second), "how long to wait for requests and streams on shutdown")
 	fs.StringVar(&o.registration, "registration", env("DEARPOST_REGISTRATION", office.RegistrationAttested),
 		"attested (the office's app on a real device, signed in with Apple or Google), closed, or open (tests and private offices only)")
 	fs.StringVar(&o.reserved, "reserved-file", env("DEARPOST_RESERVED_FILE", ""), "local file with extra reserved names and people's names, read at start (see the README)")
@@ -171,12 +197,22 @@ func (o *options) config() (office.Config, error) {
 	if err != nil {
 		return office.Config{}, fmt.Errorf("-cache: %w", err)
 	}
+	memBytes, err := parseSize(o.memory)
+	if err != nil {
+		return office.Config{}, fmt.Errorf("-memory: %w", err)
+	}
 	gateways, _ := pushGateways(o.push, o.pushOld)
 	cfg := office.Config{
 		Domains:                splitList(o.domains),
 		APIBase:                strings.TrimRight(o.api, "/"),
 		DataDir:                o.data,
 		CacheBytes:             cacheBytes,
+		CachePath:              o.cachePath,
+		SenderShare:            o.senderShare,
+		DomainShare:            o.domainShare,
+		RemoteShare:            o.remoteShare,
+		MemoryBytes:            memBytes,
+		NetworkRequests:        o.netRequests,
 		Registration:           o.registration,
 		ReservedFile:           o.reserved,
 		PushGateways:           gateways,

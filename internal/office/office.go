@@ -1,10 +1,9 @@
 // Package office implements a DearPost post office: addresses, keys and
-// prekeys, a bounded envelope cache with direct pass, returns, and
-// federation with other post offices over HTTPS.
+// prekeys, a bounded envelope cache that every envelope passes through,
+// returns, and federation with other post offices over HTTPS.
 package office
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,7 +36,8 @@ type Config struct {
 	Domains      []string // served domains; the first is the primary one
 	APIBase      string   // public base URL of this office's API
 	DataDir      string
-	CacheBytes   int64
+	CacheBytes   int64  // size of the envelope cache area, reserved on disk at start
+	CachePath    string // file of the cache area; default DataDir/cache.area
 	Registration string
 	ReservedFile string
 	// PushGateways are the push gateways (PROTOCOL.md, section 11) this
@@ -48,9 +49,6 @@ type Config struct {
 	Logger       *slog.Logger
 	Now          func() time.Time
 
-	DirectPassTimeout time.Duration
-	SweepEvery        time.Duration
-
 	// Attested registration (section 9.1). SignIn is required; at least one
 	// of AppAttest and Play is.
 	SignIn                 IDTokenVerifier
@@ -60,10 +58,6 @@ type Config struct {
 	MaxAddressesPerAccount int               // addresses ever issued per account; default 3
 	DeviceLimit            int               // registrations per device within DeviceWindow, 1 to 3; 0 = no limit
 	DeviceWindow           time.Duration     // default 365 days
-
-	// Reverse proxies whose X-Forwarded-For is believed when limiting
-	// unauthenticated requests per network.
-	TrustedProxies []netip.Prefix
 
 	// Domains hosted for their owners (section 5.3). DNS is the counting
 	// resolver: only its answers suspend a domain, bring it back or pass
@@ -75,6 +69,145 @@ type Config struct {
 	LookupDNS          DNS
 	MaxHostedDomains   int // per owner; default 3
 	MaxHostedAddresses int // per hosted domain; default 1000
+
+	// Fair shares of the cache (PROTOCOL.md, section 13.4), as fractions
+	// of the cache: the most one sender address may send in any 7 days
+	// (default 1/20), and one registrable domain of other post offices
+	// (default 1/4), counting each letter for its 7 days whether it was
+	// picked up or not; and the most all other post offices together may
+	// hold at once (default 3/4), so local senders always keep room.
+	SenderShare float64
+	DomainShare float64
+	RemoteShare float64
+	// MemoryBytes bounds the memory held for request and answer bodies at
+	// once. Default 256 MiB, at least 48 MiB. See memoryPlan.
+	MemoryBytes int64
+	// NetworkRequests bounds the requests in flight from one network (an
+	// IPv4 address or IPv6 /64; four times that for a /24 or /48), streams
+	// apart. Default 256: generous for carrier-grade NAT.
+	NetworkRequests int
+
+	// Reverse proxies whose X-Forwarded-For is believed when limiting
+	// requests per network.
+	TrustedProxies []netip.Prefix
+
+	SweepEvery  time.Duration // housekeeping (history, limiters) and retries of returns
+	ExpireEvery time.Duration // expiry of cached items, in bounded batches
+
+	noFullFsync bool          // tests on macOS: see store.Options.NoFullFsync
+	chunkDelay  time.Duration // tests: see store.Options.ChunkDelay
+	// answerStep replaces defaultAnswerStep; below zero, envelopes are
+	// answered as soon as they are stored (tests that send many).
+	answerStep time.Duration
+}
+
+// Defaults.
+const (
+	DefaultCacheBytes      = 5 << 30
+	DefaultSenderShare     = 1.0 / 20
+	DefaultDomainShare     = 1.0 / 4
+	DefaultRemoteShare     = 3.0 / 4
+	DefaultMemoryBytes     = 256 << 20
+	DefaultNetworkRequests = 256
+)
+
+// SoftMemoryLimit is the Go runtime memory limit for an office with the
+// given body budget: the budget, half again for garbage not yet collected,
+// and room for the rest of the process. The garbage collector works harder
+// as the heap nears it, so memory stays bounded under any load.
+func SoftMemoryLimit(memoryBytes int64) int64 {
+	return memoryBytes + memoryBytes/2 + 128<<20
+}
+
+// withDefaults fills unset fields.
+func (c Config) withDefaults() Config {
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+	if c.HTTPClient == nil {
+		c.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	if c.CacheBytes == 0 {
+		c.CacheBytes = DefaultCacheBytes
+	}
+	if c.CachePath == "" && c.DataDir != "" {
+		c.CachePath = filepath.Join(c.DataDir, "cache.area")
+	}
+	if c.SenderShare == 0 {
+		c.SenderShare = DefaultSenderShare
+	}
+	if c.DomainShare == 0 {
+		c.DomainShare = DefaultDomainShare
+	}
+	if c.RemoteShare == 0 {
+		c.RemoteShare = DefaultRemoteShare
+	}
+	if c.NetworkRequests <= 0 {
+		c.NetworkRequests = DefaultNetworkRequests
+	}
+	if c.MemoryBytes == 0 {
+		c.MemoryBytes = DefaultMemoryBytes
+	}
+	if c.SweepEvery <= 0 {
+		c.SweepEvery = time.Minute
+	}
+	if c.ExpireEvery <= 0 {
+		c.ExpireEvery = time.Second
+	}
+	if c.Registration == "" {
+		c.Registration = RegistrationClosed
+	}
+	return c
+}
+
+// Validate checks the configuration and explains what is wrong.
+func (c Config) Validate() error {
+	c = c.withDefaults()
+	var errs []error
+	if len(c.Domains) == 0 {
+		errs = append(errs, errors.New("no domains: name at least one domain this post office serves"))
+	}
+	for _, d := range c.Domains {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if _, err := dearpost.NormalizeAddress("xxx@" + d); err != nil || d == "" {
+			errs = append(errs, fmt.Errorf("domain %q is not a valid domain name", d))
+		}
+	}
+	if u, err := url.Parse(c.APIBase); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+		errs = append(errs, fmt.Errorf("API base URL %q must be an absolute http(s) URL without a path, e.g. https://post.example.org", c.APIBase))
+	}
+	if c.DataDir == "" {
+		errs = append(errs, errors.New("no data directory"))
+	}
+	if c.CacheBytes < store.MinAreaBytes {
+		errs = append(errs, fmt.Errorf("cache size %d bytes is below the minimum of %d bytes (64 MiB)", c.CacheBytes, store.MinAreaBytes))
+	}
+	if !(c.SenderShare > 0 && c.SenderShare <= 1) {
+		errs = append(errs, fmt.Errorf("sender share %v must be a fraction in (0, 1]", c.SenderShare))
+	}
+	if !(c.DomainShare > 0 && c.DomainShare <= 1) {
+		errs = append(errs, fmt.Errorf("domain share %v must be a fraction in (0, 1]", c.DomainShare))
+	}
+	if !(c.RemoteShare > 0 && c.RemoteShare < 1) {
+		errs = append(errs, fmt.Errorf("remote share %v must be a fraction in (0, 1): local senders keep the rest", c.RemoteShare))
+	}
+	if c.MemoryBytes < minMemoryBytes {
+		errs = append(errs, fmt.Errorf("memory budget %d bytes is below the minimum of %d bytes (48 MiB)", c.MemoryBytes, int64(minMemoryBytes)))
+	}
+	switch c.Registration {
+	case RegistrationClosed, RegistrationOpen, RegistrationAttested:
+	default:
+		errs = append(errs, fmt.Errorf("registration %q must be %q, %q or %q", c.Registration, RegistrationClosed, RegistrationOpen, RegistrationAttested))
+	}
+	for d, u := range c.Peers {
+		if p, err := url.Parse(u); err != nil || (p.Scheme != "https" && p.Scheme != "http") || p.Host == "" {
+			errs = append(errs, fmt.Errorf("peer %s: %q is not an absolute http(s) URL", d, u))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Office is a running post office.
@@ -86,7 +219,9 @@ type Office struct {
 	names    *Names
 	hosted   *hostedSet
 	resolver *Resolver
-	fed      *fedClient
+	fed      *fedClient // calls for senders: lookups, claims, deliveries
+	retFed   *fedClient // calls of the return workers, apart from senders'
+	twins    twins      // identical envelopes in flight wait for each other
 	hub      *hub
 	nonces   *nonceCache
 	log      *slog.Logger
@@ -101,8 +236,6 @@ type Office struct {
 	rebindLimit    *netLimiter
 	registering    inFlight                          // registrations in progress per network
 	jitter         func(time.Duration) time.Duration // random times of takeover checks
-	bodyTimeout    time.Duration                     // for the body of a registration, plus its length at bodyRate
-	bodyRate       int64                             // bytes per second
 	registerWrite  time.Duration                     // the most a registration may take to be stored (lateAgeMargin)
 	beforeStore    func(address string)              // tests: runs just before a registration is stored
 	hostedSync     sync.Mutex
@@ -114,37 +247,52 @@ type Office struct {
 	skeletonsReady atomic.Bool // registration waits until old addresses have skeletons
 	stop           context.CancelFunc
 	background     sync.WaitGroup
+	metrics        *metrics
+
+	// Memory for bodies: senders, pickups and the return workers have
+	// budgets of their own, so nothing a sender is told depends on a
+	// pickup or a return going out (intake.go).
+	sendMem *budget
+	pickMem *budget
+	retMem  *budget
+
+	// Bodies of requests not yet authenticated have a pool of their own,
+	// so they can never hold memory that signed requests need, and a cap
+	// per network within it (intake.go).
+	unauthMem *budget
+	inNetwork inflight // unauthenticated body bytes per network
+	upCount   inflight // uploads in flight per sender, domain and network
+	upBytes   inflight // bytes reserved by uploads in flight per network
+	pickups   inflight // inbox pages and item downloads per device
+	requests  inflight // requests in flight per network
+
+	returnsDue chan struct{} // returns were queued
+
+	// partLimit counts upload parts per device (PUT /v0/uploads).
+	partLimit *limiter
+
+	// spread is the random part added to a Retry-After of a full cache
+	// (writeFull); tests set it to nothing to compare answers exactly.
+	spread func(wait time.Duration) time.Duration
+
+	// steps is the step on which requests that may take the database
+	// writer are answered (step.go).
+	steps answerSteps
+	// acks writes devices' acknowledgements in batches (acks.go).
+	acks *ackWriter
+
+	draining atomic.Bool
 }
 
 // New opens the office state in cfg.DataDir, creating the domain key on
-// first start.
+// first start, and reserves the envelope cache on disk.
 func New(cfg Config) (*Office, error) {
-	if len(cfg.Domains) == 0 {
-		return nil, errors.New("office: no domains")
+	cfg = cfg.withDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("office: invalid configuration: %w", err)
 	}
 	for i, d := range cfg.Domains {
 		cfg.Domains[i] = strings.ToLower(strings.TrimSpace(d))
-	}
-	if cfg.Now == nil {
-		cfg.Now = time.Now
-	}
-	if cfg.Logger == nil {
-		cfg.Logger = slog.Default()
-	}
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 30 * time.Second}
-	}
-	if cfg.CacheBytes <= 0 {
-		cfg.CacheBytes = 5 << 30
-	}
-	if cfg.DirectPassTimeout <= 0 {
-		cfg.DirectPassTimeout = 5 * time.Second
-	}
-	if cfg.SweepEvery <= 0 {
-		cfg.SweepEvery = time.Minute
-	}
-	if cfg.Registration == "" {
-		cfg.Registration = RegistrationClosed
 	}
 	if err := checkRegistrationConfig(&cfg); err != nil {
 		return nil, err
@@ -156,7 +304,7 @@ func New(cfg Config) (*Office, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+	if err := prepareDataDir(cfg.DataDir, cfg.Logger); err != nil {
 		return nil, err
 	}
 	key, err := loadOrCreateKey(filepath.Join(cfg.DataDir, "domain.key"))
@@ -176,7 +324,13 @@ func New(cfg Config) (*Office, error) {
 		// anyone could learn the people listed by trying their names.
 		return nil, errors.New("office: the reserved file lists people (person: lines), which open registration would let anyone learn by trying names; list them only with -registration attested or closed")
 	}
-	st, err := store.Open(filepath.Join(cfg.DataDir, "postoffice.db"))
+	st, err := store.Open(filepath.Join(cfg.DataDir, "postoffice.db"), store.Options{
+		AreaPath:    cfg.CachePath,
+		AreaBytes:   cfg.CacheBytes,
+		Now:         cfg.Now,
+		NoFullFsync: cfg.noFullFsync,
+		ChunkDelay:  cfg.chunkDelay,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -189,13 +343,13 @@ func New(cfg Config) (*Office, error) {
 		names:    names,
 		hosted:   &hostedSet{m: map[string]bool{}},
 		resolver: res,
-		fed:      &fedClient{resolver: res, key: key, now: cfg.Now},
+		fed:      &fedClient{resolver: res, client: noTimeout(cfg.HTTPClient), key: key, now: cfg.Now, gate: newOutGate(outGlobal, outPerDomain)},
 		hub:      newHub(),
 		nonces:   newNonceCache(),
 		log:      cfg.Logger,
 		push:     push,
 		// Limits are far above what a person does; they stop scripts.
-		sendLimit:   newLimiter(200, 100),
+		sendLimit:   newLimiter(sendPerHour, sendBurst),
 		lookupLimit: newLimiter(300, 100),
 		fedLimit:    newLimiter(20000, 2000),
 		domainLimit: newLimiter(30, 10),
@@ -210,20 +364,43 @@ func New(cfg Config) (*Office, error) {
 		rebindLimit:    newRebindLimit(),
 		registering:    inFlight{n: map[string]int{}},
 		jitter:         randomWithin,
-		bodyTimeout:    30 * time.Second,
-		bodyRate:       4 << 10,
 		registerWrite:  registerWriteTimeout,
 		checks:         domainCheckLimits{domainCheckWorkers, domainCountingSlots, domainCheckBatch},
+		metrics:        &metrics{},
+
+		returnsDue: make(chan struct{}, 1),
+		spread:     spreadWait,
+		acks:       newAckWriter(st),
+		// A 32 MiB letter at 64 KiB a part is 512 parts; a bad link may
+		// need each several times.
+		partLimit: newLimiter(6000, 600),
 	}
+	step := defaultAnswerStep
+	switch {
+	case cfg.answerStep < 0:
+		step = 0
+	case cfg.answerStep > 0:
+		step = cfg.answerStep
+	}
+	if err := o.initSteps(context.Background(), step); err != nil {
+		o.acks.close()
+		st.Close()
+		return nil, err
+	}
+	o.sendMem, o.pickMem, o.retMem, o.unauthMem = newMemory(cfg.MemoryBytes)
+	o.fed.mem = o.sendMem
+	o.retFed = &fedClient{resolver: res, client: o.fed.client, key: key, now: cfg.Now, gate: newOutGate(returnWorkers, 2), mem: o.retMem}
 	ctx, stop := context.WithCancel(context.Background())
 	o.stop = stop
 	if err := o.loadHosted(ctx); err != nil {
 		stop()
+		o.acks.close()
 		st.Close()
 		return nil, err
 	}
 	if err := o.startSkeletonBackfill(ctx); err != nil {
 		stop()
+		o.acks.close()
 		st.Close()
 		return nil, err
 	}
@@ -349,10 +526,19 @@ func (o *Office) backfillBatch(ctx context.Context, after string) (next string, 
 	return page[len(page)-1], false, nil
 }
 
-// Close releases the office state.
+// noTimeout copies an HTTP client without its overall timeout: a call to
+// another post office carries its own deadline, as long as its body needs.
+func noTimeout(c *http.Client) *http.Client {
+	cc := *c
+	cc.Timeout = 0
+	return &cc
+}
+
+// Close releases the office state. Call Shutdown first to end streams.
 func (o *Office) Close() error {
 	o.stop()
 	o.background.Wait()
+	o.acks.close()
 	return o.store.Close()
 }
 
@@ -371,7 +557,7 @@ func loadOrCreateKey(path string) (*dearpost.SigningKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, k.Seed(), 0o600); err != nil {
+	if err := writeFileAtomic(path, k.Seed(), 0o600); err != nil {
 		return nil, err
 	}
 	return k, nil
@@ -506,233 +692,6 @@ func (o *Office) claimLocalPrekeys(ctx context.Context, address string) (dearpos
 var (
 	errNoAddress     = errors.New("no such address")
 	errNoDevices     = errors.New("no active device")
-	errCacheFull     = errors.New("cache full")
 	errAddressClosed = errors.New("address closed")
 	errStaleRecord   = errors.New("envelope sealed to devices that are not active")
 )
-
-// deliverLocal takes an envelope for one of our addresses (PROTOCOL.md,
-// section 8.2): direct pass to a connected device, otherwise the cache.
-func (o *Office) deliverLocal(ctx context.Context, env dearpost.Envelope, from string) error {
-	rec, err := o.localRecord(ctx, env.To)
-	if errors.Is(err, store.ErrNotFound) {
-		return errNoAddress
-	}
-	if err != nil {
-		return err
-	}
-	blocked, err := o.store.IsBlocked(ctx, env.To, dearpost.AddressHash(from))
-	if err != nil {
-		return err
-	}
-	if blocked {
-		return nil // discarded silently, no return
-	}
-	item := dearpost.InboxItem{Kind: dearpost.ItemEnvelope, Envelope: &env}
-	var active [][]byte
-	for _, d := range rec.ActiveDevices(o.cfg.Now()) {
-		active = append(active, d.DeviceID)
-	}
-	// With no active device there is nothing to seal for yet: the sender
-	// waits, as for missing prekeys. An envelope none of the active
-	// devices can open (sealed from an old record, for example to the
-	// devices a rebind retired) is refused, so the sender fetches the
-	// record and seals again at once.
-	if len(active) == 0 {
-		return errNoDevices
-	}
-	if !sealedForAny(env, active) {
-		return errStaleRecord
-	}
-	if o.hub.passDirect(env.To, active, item, o.cfg.DirectPassTimeout) {
-		return nil
-	}
-	return o.storeItem(ctx, rec, item, from)
-}
-
-func (o *Office) storeItem(ctx context.Context, rec dearpost.AddressRecord, item dearpost.InboxItem, from string) error {
-	now := o.cfg.Now()
-	var devices [][]byte
-	for _, d := range rec.ActiveDevices(now) {
-		devices = append(devices, d.DeviceID)
-	}
-	if len(devices) == 0 {
-		return errNoDevices
-	}
-	var data []byte
-	var err error
-	if item.Envelope != nil {
-		data, err = dearpost.Marshal(item.Envelope)
-	} else {
-		data, err = dearpost.Marshal(item.Return)
-	}
-	if err != nil {
-		return err
-	}
-	_, fromDomain := dearpost.SplitAddress(from)
-	q := store.Quota{Total: o.cfg.CacheBytes - o.alertReserve(), SenderShare: o.cfg.CacheBytes / 20}
-	if !o.isLocal(fromDomain) {
-		q.DomainShare = o.cfg.CacheBytes / 4
-		q.SenderDomain = fromDomain
-	}
-	if item.Kind == dearpost.ItemReturn {
-		q = store.Quota{Total: o.cfg.CacheBytes - o.alertReserve()/2} // tiny, never refused for fairness
-	}
-	err = o.store.PutItem(ctx, store.Item{
-		Kind:    item.Kind,
-		ID:      item.ID(),
-		Address: rec.Address,
-		Sender:  from,
-		Size:    int64(len(data)),
-		Expires: now.Add(dearpost.EnvelopeTTL).Unix(),
-		Data:    data,
-	}, devices, q)
-	if errors.Is(err, store.ErrCacheFull) {
-		return errCacheFull
-	}
-	if err != nil {
-		return err
-	}
-	// Connected devices fetch the item now. For devices with a push handle
-	// the store queued a wake-up in the same transaction; the push sender
-	// sends it, or lets the stream deliver it (push.go).
-	o.hub.wakeAddress(rec.Address)
-	o.pokePush()
-	return nil
-}
-
-// alertReserve is the part of the cache envelopes never use: returns may
-// use half of it, and rebind and domain alerts all of it, so the alert
-// that lets an owner stop a stolen address or domain never waits for
-// room. Alerts are a few hundred bytes, and rare.
-func (o *Office) alertReserve() int64 {
-	return min(max(o.cfg.CacheBytes/1000, 1<<20), o.cfg.CacheBytes/10)
-}
-
-// sealedForAny reports whether the envelope has a key for one of the
-// devices.
-func sealedForAny(env dearpost.Envelope, devices [][]byte) bool {
-	for _, k := range env.Keys {
-		for _, d := range devices {
-			if bytes.Equal(k.DeviceID, d) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// deliverReturn gives a return notice to the devices of a local sender.
-func (o *Office) deliverReturn(ctx context.Context, sender string, rn dearpost.ReturnNotice) error {
-	rec, err := o.localRecord(ctx, sender)
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, errAddressClosed) {
-		return nil // sender address is gone or closed; nothing to do
-	}
-	if err != nil {
-		return err
-	}
-	return o.storeItem(ctx, rec, dearpost.InboxItem{Kind: dearpost.ItemReturn, Return: &rn}, "")
-}
-
-// Sweep deletes expired items and sends returns for envelopes nobody
-// picked up. It runs periodically; tests call it directly.
-func (o *Office) Sweep(ctx context.Context) {
-	o.finishRebinds(ctx)
-	now := o.cfg.Now()
-	unpicked, err := o.store.Expired(ctx, now)
-	if err != nil {
-		o.log.Error("sweep", "err", err)
-		return
-	}
-	for _, it := range unpicked {
-		if it.Sender == "" {
-			continue
-		}
-		rn := dearpost.ReturnNotice{EnvelopeID: it.ID, Reason: dearpost.ReturnExpired}
-		if closed, err := o.addressClosed(ctx, it.Address); err != nil {
-			o.log.Warn("return reason", "err", err)
-		} else if !closed.IsZero() {
-			rn.Reason = dearpost.ReturnClosed
-		}
-		_, domain := dearpost.SplitAddress(it.Sender)
-		if o.isLocal(domain) {
-			if err := o.deliverReturn(ctx, it.Sender, rn); err != nil {
-				o.log.Warn("local return", "err", err)
-			}
-			continue
-		}
-		if err := o.store.QueueReturn(ctx, store.OutboundReturn{EnvelopeID: it.ID, Sender: it.Sender, Reason: rn.Reason}, now, 24*time.Hour); err != nil {
-			o.log.Warn("queue return", "err", err)
-		}
-	}
-	due, err := o.store.DueReturns(ctx, now)
-	if err != nil {
-		o.log.Warn("due returns", "err", err)
-	}
-	for _, r := range due {
-		_, domain := dearpost.SplitAddress(r.Sender)
-		body := dearpost.MustMarshal(dearpost.FederatedReturn{
-			Return: dearpost.ReturnNotice{EnvelopeID: r.EnvelopeID, Reason: r.Reason},
-			To:     r.Sender,
-		})
-		resp, _, err := o.fed.do(ctx, domain, http.MethodPost, "/v0/federation/returns", o.cfg.Domains[0], body)
-		if err == nil && resp.StatusCode/100 == 2 {
-			o.store.ReturnSent(ctx, r.EnvelopeID)
-			continue
-		}
-		if errors.Is(err, ErrNoOffice) || (resp != nil && resp.StatusCode/100 == 4) {
-			o.store.ReturnSent(ctx, r.EnvelopeID) // cannot be delivered; drop
-			continue
-		}
-		o.store.ReturnFailed(ctx, r.EnvelopeID, r.Attempts, now)
-	}
-	if err := o.store.PruneHistory(ctx, now.Add(-30*24*time.Hour)); err != nil {
-		o.log.Warn("prune history", "err", err)
-	}
-	if err := o.store.PruneRegistration(ctx, now, 2*365*24*time.Hour, 30*24*time.Hour, dearpost.MovePointerKept); err != nil {
-		o.log.Warn("prune registration", "err", err)
-	}
-	o.nonces.cleanup(now)
-	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit} {
-		l.cleanup(now)
-	}
-	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit} {
-		l.cleanup(now)
-	}
-	o.logStats(now)
-}
-
-// Run sweeps, checks hosted domains and sends push signals until ctx is
-// done. Domain checks wait on DNS, so they run apart from the sweep.
-func (o *Office) Run(ctx context.Context) {
-	var wg sync.WaitGroup
-	defer wg.Wait()
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		o.pushLoop(ctx)
-	}()
-	go func() {
-		defer wg.Done()
-		t := time.NewTicker(time.Minute)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				o.CheckDueDomains(ctx)
-			}
-		}
-	}()
-	t := time.NewTicker(o.cfg.SweepEvery)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			o.Sweep(ctx)
-		}
-	}
-}

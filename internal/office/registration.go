@@ -371,19 +371,6 @@ func (o *Office) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	writeCBOR(w, http.StatusOK, dearpost.RegisterChallenge{Challenge: c, Expires: uint64(exp.Unix())})
 }
 
-// bodyDeadline is how long a request body of length n (-1 if unknown, then
-// limit) may take to arrive: bodyTimeout plus the time it takes at
-// bodyRate, at most maxBodyTime. A slow phone line still makes it; a body
-// that stalls is dropped.
-func (o *Office) bodyDeadline(n, limit int64) time.Duration {
-	if n < 0 || n > limit {
-		n = limit
-	}
-	return min(o.bodyTimeout+time.Duration(n)*time.Second/time.Duration(o.bodyRate), maxBodyTime)
-}
-
-const maxBodyTime = 10 * time.Minute
-
 // maxRegistrationsInFlight is how many registrations one network (an
 // IPv4 address or an IPv6 /64) may have in progress at once. Parallel
 // registrations of one device can read the same device count, so this
@@ -421,15 +408,14 @@ func (o *Office) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if !o.limitNetwork(w, r, o.registerLimit) {
 		return
 	}
-	// The body must arrive within a deadline, and only then does the
+	// The body must keep arriving (intake.go), and only then does the
 	// request take one of its network's in-flight slots: a client that
 	// stalls its body holds nothing that others on its network need.
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(o.bodyDeadline(r.ContentLength, maxSmallBody)))
-	body, ok := readBody(w, r, maxSmallBody)
+	body, ok := o.readBody(w, r)
 	if !ok {
 		return
 	}
-	network, _ := networkKeys(o.clientAddr(r))
+	network, _ := networkKeys(o.clientAddr(r), false)
 	if !o.registering.acquire(network, maxRegistrationsInFlight) {
 		retryAfter(w, 2*time.Second)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "another registration from this network is in progress")
@@ -798,21 +784,16 @@ func GrantName(ctx context.Context, dataDir, address string, expires time.Time) 
 	if err != nil {
 		return nil, fmt.Errorf("reading the office's registration.key: %w", err)
 	}
-	st, err := store.Open(db)
-	if err != nil {
-		return nil, err
-	}
-	defer st.Close()
-	if issued, err := st.NameIssued(ctx, dearpost.AddressHash(address)); err != nil {
-		return nil, err
-	} else if issued {
-		return nil, errors.New("the address is already issued")
-	}
 	code := make([]byte, nameGrantSize)
 	if _, err := rand.Read(code); err != nil {
 		return nil, err
 	}
-	if err := st.GrantName(ctx, sec.nameGrant(address, code), expires); err != nil {
+	// The running office holds the store; the grant goes in beside it.
+	err = store.GrantNameAt(ctx, db, dearpost.AddressHash(address), sec.nameGrant(address, code), expires)
+	if errors.Is(err, store.ErrNameTaken) {
+		return nil, errors.New("the address is already issued")
+	}
+	if err != nil {
 		return nil, err
 	}
 	return code, nil

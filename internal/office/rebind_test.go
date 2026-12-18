@@ -291,45 +291,51 @@ func TestRebindRefusedBeforeProviders(t *testing.T) {
 	}
 }
 
-// TestRebindAlertHasRoom: a cache full of envelopes still takes the alert
-// of a rebind, and when even the reserve is full the commit is retried
-// well within the ticket's lifetime.
+// TestRebindAlertHasRoom: a cache area full of envelopes still takes the
+// alert of a rebind. Alerts are inline items, outside the area and never
+// refused for room, so the owner always learns of a rebind.
 func TestRebindAlertHasRoom(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	ctx := context.Background()
 	o := w.offices["a.test"]
-	if _, err := w.register("alice@a.test", p.ios(w.clk, "alice-apple"), nil); err != nil {
+	alice, err := w.register("alice@a.test", p.ios(w.clk, "alice-apple"), nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	bob, err := w.register("bob@a.test", p.ios(w.clk, "bob-apple"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	o.cfg.CacheBytes = 64 << 20
-	fill := func(upTo int64) {
-		t.Helper()
-		used, _ := o.store.CacheUsed(ctx)
-		err := o.store.PutItem(ctx, store.Item{
-			Kind: store.KindEnvelope, ID: dearpost.RandomBytes(16), Address: "bob@a.test", Sender: "filler@x.test",
-			Size: upTo - used, Expires: w.clk.Now().Add(time.Hour).Unix(), Data: []byte("x"),
-		}, [][]byte{bob.Device.ID}, store.Quota{Total: o.cfg.CacheBytes})
-		if err != nil {
-			t.Fatal(err)
+	for _, size := range []int{1 << 20, 64 << 10, 4 << 10} {
+		for {
+			err := o.store.PutItem(ctx, store.Item{
+				Kind: store.KindEnvelope, ID: dearpost.RandomBytes(16), Address: "bob@a.test", Sender: "filler@x.test",
+				Expires: w.clk.Now().Add(time.Hour).Unix(), Data: dearpost.RandomBytes(size),
+			}, [][]byte{bob.Device.ID}, store.Quota{Exempt: true})
+			if errors.Is(err, store.ErrCacheFull) || errors.Is(err, store.ErrTooLarge) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	fill(o.cfg.CacheBytes - o.alertReserve())
 	if _, err := bob.Send(ctx, "alice@a.test", "hi", client.SendOptions{}); errCode(err) != dearpost.ErrCodeCacheFull {
-		t.Fatalf("envelope into the reserve: %v", err)
+		t.Fatalf("envelope into a full cache: %v", err)
 	}
 	if _, err := w.newClient("alice@a.test").Rebind(ctx, p.ios(w.clk, "alice-apple"), 5); err != nil {
 		t.Fatalf("rebind with a cache full of envelopes: %v", err)
 	}
-	fill(o.cfg.CacheBytes)
-	_, err = w.newClient("bob@a.test").Rebind(ctx, p.ios(w.clk, "bob-apple"), 5)
-	var ae *client.APIError
-	if !errors.As(err, &ae) || ae.Code != dearpost.ErrCodeCacheFull || ae.RetryAfter <= 0 || ae.RetryAfter >= ticketTTL {
-		t.Fatalf("rebind with no room at all: %v", err)
+	items, err := alice.Inbox(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
+	for _, it := range items {
+		if it.Rebind != nil {
+			return
+		}
+	}
+	t.Fatal("no rebind alert for the old device")
 }
 
 // TestRebindNoAddressOracle: rebinds tell nobody but the account an
@@ -665,7 +671,7 @@ func TestNoActiveDevice(t *testing.T) {
 }
 
 func TestRebindNeedsAttestedOffice(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test")
+	w := newWorld(t, 64<<20, "a.test")
 	ctx := context.Background()
 	w.user("alice@a.test")
 	c := w.newClient("alice@a.test")

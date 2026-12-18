@@ -84,7 +84,9 @@ func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var lr dearpost.LookupResponse
-	if !o.remote(w, r.Context(), domain, http.MethodGet, "/v0/federation/address/"+url.PathEscape(address), o.cfg.Domains[0], nil, &lr) {
+	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
+	defer cancel()
+	if !o.remote(w, r, ctx, domain, outbound{method: http.MethodGet, path: "/v0/federation/address/" + url.PathEscape(address), signer: o.cfg.Domains[0], limit: maxLookupAnswer}, &lr) {
 		return
 	}
 	if err := lr.Record.Verify(); err != nil || lr.Record.Address != address {
@@ -110,15 +112,20 @@ func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	_, domain := dearpost.SplitAddress(address)
 	if o.isLocal(domain) {
+		anchor(r)
 		b, err := o.claimLocalPrekeys(r.Context(), address)
 		o.writeBundle(w, r, address, b, err)
 		return
 	}
 	var b dearpost.PrekeyBundle
-	if !o.remote(w, r.Context(), domain, http.MethodPost, "/v0/federation/address/"+url.PathEscape(address)+"/prekeys", o.cfg.Domains[0], nil, &b) {
+	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
+	defer cancel()
+	if !o.remote(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + "/prekeys", signer: o.cfg.Domains[0], limit: maxLookupAnswer}, &b) {
 		return
 	}
-	if err := b.Record.Verify(); err != nil || b.Record.Address != address {
+	err := b.Record.Verify() // as long as the other post office makes it
+	anchor(r)
+	if err != nil || b.Record.Address != address {
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "remote record does not verify")
 		return
 	}
@@ -143,192 +150,111 @@ func (o *Office) writeBundle(w http.ResponseWriter, r *http.Request, address str
 
 // remote calls another post office for a client and translates failures
 // into the answers of PROTOCOL.md section 5.2.
-func (o *Office) remote(w http.ResponseWriter, ctx context.Context, domain, method, path, signer string, body []byte, out any) bool {
-	resp, data, err := o.fed.do(ctx, domain, method, path, signer, body)
+func (o *Office) remote(w http.ResponseWriter, r *http.Request, ctx context.Context, domain string, out outbound, v any) bool {
+	ans, err := o.fed.call(ctx, domain, out)
+	// The other post office answers when it likes, and the sender may run
+	// it: the step counts from its answer (step.go).
+	anchor(r)
 	switch {
 	case errors.Is(err, ErrNoOffice):
 		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoPostOffice, "")
+		return false
+	case errors.Is(err, errOutBusy):
+		o.metrics.refusedOutbound.Add(1)
+		retryAfter(w, outWait)
+		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeOfficeDown, "")
+		return false
+	case errors.Is(err, errAnswerLarge):
+		o.metrics.refusedOutbound.Add(1)
+		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "answer too large")
 		return false
 	case err != nil:
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "")
 		return false
 	}
-	if resp.StatusCode/100 != 2 {
+	defer ans.release()
+	if ans.status/100 != 2 {
 		// Pass the remote answer through, keeping Retry-After.
-		if ra := resp.Header.Get("Retry-After"); ra != "" {
-			w.Header().Set("Retry-After", ra)
+		if ans.retryAfter > 0 {
+			retryAfter(w, ans.retryAfter-time.Second)
 		}
-		status := resp.StatusCode
+		status := ans.status
 		if status >= 500 && status != http.StatusServiceUnavailable {
 			status = http.StatusBadGateway
 		}
 		var e dearpost.ErrorResponse
-		if dearpost.Unmarshal(data, &e) != nil || e.Error == "" {
+		if dearpost.Unmarshal(ans.data, &e) != nil || e.Error == "" {
 			e = dearpost.ErrorResponse{Error: dearpost.ErrCodeOfficeDown}
 		}
 		writeCBOR(w, status, e)
 		return false
 	}
-	if out == nil {
+	if v == nil {
 		return true
 	}
-	if err := dearpost.Unmarshal(data, out); err != nil {
+	if err := dearpost.Unmarshal(ans.data, v); err != nil {
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "bad answer from the remote post office")
 		return false
 	}
 	return true
 }
 
-// ----- sending -----
-
-func (o *Office) handleSend(w http.ResponseWriter, r *http.Request) {
-	body, ok := readBody(w, r, dearpost.MaxEnvelopeSize)
-	if !ok {
-		return
-	}
-	a := o.requireDevice(w, r, body)
-	if a == nil {
-		return
-	}
-	if ok, wait := o.sendLimit.allow(a.address, o.cfg.Now()); !ok {
-		retryAfter(w, wait)
-		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
-		return
-	}
-	var env dearpost.Envelope
-	if !decode(w, body, &env) {
-		return
-	}
-	if err := env.CheckShape(); err != nil {
-		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
-		return
-	}
-	_, fromDomain := dearpost.SplitAddress(a.address)
-	if !o.isLocal(fromDomain) {
-		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "the domain of your address is not served here now")
-		return
-	}
-	_, domain := dearpost.SplitAddress(env.To)
-	if o.isLocal(domain) {
-		o.writeDeliveryResult(w, r, env.To, o.deliverLocal(r.Context(), env, a.address))
-		return
-	}
-	payload := dearpost.MustMarshal(dearpost.Delivery{Envelope: env, From: a.address})
-	if o.remote(w, r.Context(), domain, http.MethodPost, "/v0/federation/envelopes", fromDomain, payload, nil) {
-		w.WriteHeader(http.StatusAccepted)
-	}
-}
-
-func (o *Office) writeDeliveryResult(w http.ResponseWriter, r *http.Request, to string, err error) {
-	switch {
-	case err == nil:
-		w.WriteHeader(http.StatusAccepted)
-	case errors.Is(err, errNoAddress):
-		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoSuchAddress, "")
-	case errors.Is(err, errAddressClosed):
-		o.writeClosed(w, r.Context(), to)
-	case errors.Is(err, errNoDevices):
-		retryAfter(w, time.Hour)
-		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeNoPrekeys, "the recipient has no active device yet")
-	case errors.Is(err, errStaleRecord):
-		writeErr(w, http.StatusConflict, dearpost.ErrCodeStaleRecord, "fetch the address record and seal again")
-	case errors.Is(err, errCacheFull):
-		retryAfter(w, 15*time.Minute)
-		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeCacheFull, "")
-	default:
-		o.internal(w, err)
-	}
-}
-
-// ----- receiving -----
-
-func (o *Office) pendingItems(ctx context.Context, deviceID []byte) ([]dearpost.InboxItem, error) {
-	stored, err := o.store.PendingFor(ctx, deviceID, 100)
-	if err != nil {
-		return nil, err
-	}
-	items := make([]dearpost.InboxItem, 0, len(stored))
-	for _, s := range stored {
-		it := dearpost.InboxItem{Kind: s.Kind}
-		switch s.Kind {
-		case store.KindEnvelope:
-			var e dearpost.Envelope
-			if err := dearpost.Unmarshal(s.Data, &e); err != nil {
-				return nil, err
-			}
-			it.Envelope = &e
-		case store.KindReturn:
-			var rn dearpost.ReturnNotice
-			if err := dearpost.Unmarshal(s.Data, &rn); err != nil {
-				return nil, err
-			}
-			it.Return = &rn
-		case store.KindRebind:
-			var ra dearpost.RebindAlert
-			if err := dearpost.Unmarshal(s.Data, &ra); err != nil {
-				return nil, err
-			}
-			it.Rebind = &ra
-		case store.KindDomain:
-			var da dearpost.DomainAlert
-			if err := dearpost.Unmarshal(s.Data, &da); err != nil {
-				return nil, err
-			}
-			it.Domain = &da
-		default:
-			continue
-		}
-		items = append(items, it)
-	}
-	return items, nil
-}
-
-func (o *Office) handleInbox(w http.ResponseWriter, r *http.Request) {
-	a := o.requireDevice(w, r, nil)
-	if a == nil {
-		return
-	}
-	items, err := o.pendingItems(r.Context(), a.deviceID)
-	if err != nil {
-		o.internal(w, err)
-		return
-	}
-	writeCBOR(w, http.StatusOK, dearpost.InboxResponse{Items: items})
-}
-
 func (o *Office) handleAck(w http.ResponseWriter, r *http.Request) {
-	body, ok := readBody(w, r, maxSmallBody)
+	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
 	if !ok {
-		return
-	}
-	a := o.requireDevice(w, r, body)
-	if a == nil {
 		return
 	}
 	var req dearpost.AckRequest
 	if !decode(w, body, &req) {
 		return
 	}
-	for _, ack := range req.Acks {
-		if err := o.ack(r.Context(), a, ack); err != nil {
-			o.internal(w, err)
-			return
-		}
+	// Only items that wait for the device are affected.
+	o.metrics.acked.Add(int64(len(req.Acks)))
+	anchor(r)
+	if err := o.acks.write(r.Context(), ackRefs(a, req.Acks)); err != nil {
+		o.internal(w, err)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (o *Office) ack(ctx context.Context, a *deviceAuth, ack dearpost.Ack) error {
-	o.hub.acked(ack.Kind, ack.ID, a.deviceID)
-	return o.store.Ack(ctx, ack.Kind, ack.ID, a.deviceID)
-}
-
 // ----- device management -----
+
+// knownDevice reports whether a request is signed by a device this office
+// knows.
+func (o *Office) knownDevice(ctx context.Context, signer string) bool {
+	id, err := dearpost.FromB64(signer)
+	if err != nil || len(id) != dearpost.DeviceIDSize {
+		return false
+	}
+	_, err = o.store.DeviceAddress(ctx, id)
+	return err == nil
+}
 
 func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	now := o.cfg.Now()
-	body, ok := readBody(w, r, maxSmallBody)
-	if !ok {
+	p, err := dearpost.ParseRequestHeaders(r, dearpost.HeaderDevice, now)
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
+		return
+	}
+	var a *deviceAuth
+	var body []byte
+	var ok bool
+	if p.BodyHashed() && o.knownDevice(r.Context(), p.Signer) {
+		// A device of the address (adding, revoking or replacing
+		// devices): authenticated from the headers, its body read
+		// within its own cap, so revoking a stolen device never waits
+		// for the pool of unauthenticated bodies.
+		if a = o.deviceFromHead(w, r, p); a == nil {
+			return
+		}
+		if body, ok = o.readSigned(w, r, p, o.pickMem, a.address, maxSmallBody, minDeviceRate); !ok {
+			return
+		}
+	} else if body, ok = o.readBody(w, r); !ok {
+		// A device adding itself: the record holds its key, so the body
+		// comes before the signature can be checked.
 		return
 	}
 	var rec dearpost.AddressRecord
@@ -343,9 +269,16 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "rebinds go through /v0/rebind")
 		return
 	}
-	a, err := o.authDevice(r, body, &rec)
-	if err != nil {
-		o.writeAuthError(w, err)
+	if a == nil {
+		if p.Body(body) != nil {
+			writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
+			return
+		}
+		if a = o.verifyDeviceOrFail(w, r, p, &rec); a == nil {
+			return
+		}
+	}
+	if !o.refuseClosed(w, r, a) {
 		return
 	}
 	old := a.record
@@ -396,6 +329,7 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 			ids = append(ids, d.DeviceID)
 		}
 	}
+	anchor(r) // checking the record took as long as its devices
 	err = o.store.UpdateRecord(r.Context(), rec.Address, old.Version, rec.Version, dearpost.MustMarshal(rec), ids, now)
 	if errors.Is(err, store.ErrConflict) {
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "")
@@ -417,12 +351,8 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 }
 
 func (o *Office) handleUploadPrekeys(w http.ResponseWriter, r *http.Request) {
-	body, ok := readBody(w, r, maxSmallBody)
+	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
 	if !ok {
-		return
-	}
-	a := o.requireDevice(w, r, body)
-	if a == nil {
 		return
 	}
 	var req dearpost.PrekeysUpload
@@ -434,6 +364,7 @@ func (o *Office) handleUploadPrekeys(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
 		return
 	}
+	anchor(r) // checking the prekeys took as long as their number
 	if err := o.store.AddPrekeys(r.Context(), keys, maxOneTimePrekeys); err != nil {
 		o.internal(w, err)
 		return
@@ -450,12 +381,8 @@ func (o *Office) handleBlock(w http.ResponseWriter, r *http.Request)   { o.block
 func (o *Office) handleUnblock(w http.ResponseWriter, r *http.Request) { o.blockOp(w, r, false) }
 
 func (o *Office) blockOp(w http.ResponseWriter, r *http.Request, block bool) {
-	body, ok := readBody(w, r, maxSmallBody)
+	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
 	if !ok {
-		return
-	}
-	a := o.requireDevice(w, r, body)
-	if a == nil {
 		return
 	}
 	var req dearpost.BlockRequest
@@ -467,6 +394,7 @@ func (o *Office) blockOp(w http.ResponseWriter, r *http.Request, block bool) {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "invalid address")
 		return
 	}
+	anchor(r)
 	if block {
 		err = o.store.Block(r.Context(), a.address, dearpost.AddressHash(sender))
 	} else {

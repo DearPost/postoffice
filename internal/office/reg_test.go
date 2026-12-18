@@ -43,13 +43,14 @@ const (
 // what they need on the copy.
 func testConfig(t *testing.T, domain string) Config {
 	return Config{
-		Domains:           []string{domain},
-		APIBase:           "https://post." + domain,
-		DataDir:           t.TempDir(),
-		CacheBytes:        1 << 30,
-		Registration:      RegistrationOpen,
-		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-		DirectPassTimeout: 2 * time.Second,
+		Domains:      []string{domain},
+		APIBase:      "https://post." + domain,
+		DataDir:      t.TempDir(),
+		CacheBytes:   64 << 20,
+		Registration: RegistrationOpen,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		noFullFsync:  true,
+		answerStep:   -1,
 	}
 }
 
@@ -203,7 +204,7 @@ func newAttestedWorld(t *testing.T, deviceLimit int, domains ...string) (*world,
 	p := &providers{dns: newFakeDNS()}
 	cert := sha256.Sum256([]byte("app signing certificate"))
 	p.cert = cert[:]
-	w := newWorldWith(t, 1<<30, func(w *world, c *Config) {
+	w := newWorldWith(t, 64<<20, func(w *world, c *Config) {
 		if p.apple == nil {
 			p.apple = attesttest.NewOIDC(attest.AppleIssuer)
 			p.google = attesttest.NewOIDC(googleIssuer)
@@ -347,11 +348,13 @@ func errCode(err error) string {
 }
 
 // TestRegistrationBodyStall: requests whose body never arrives hold no
-// in-flight slot of their network and are dropped after a deadline.
+// in-flight slot of their network and are dropped after the read floor.
 func TestRegistrationBodyStall(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	o := w.offices["a.test"]
-	o.bodyTimeout = 500 * time.Millisecond
+	oldIdle := readIdle
+	readIdle = 500 * time.Millisecond
+	defer func() { readIdle = oldIdle }()
 	host := strings.TrimPrefix(o.base, "http://")
 	var conns []net.Conn
 	for range maxRegistrationsInFlight + 1 {
@@ -382,18 +385,11 @@ func TestRegistrationBodyStall(t *testing.T) {
 func TestRegistrationSlowBody(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	o := w.offices["a.test"]
-	if d := o.bodyDeadline(64<<10, maxSmallBody); d != 30*time.Second+16*time.Second {
-		t.Fatalf("deadline for 64 KB: %v", d)
-	}
-	if d := o.bodyDeadline(-1, maxSmallBody); d != 30*time.Second+256*time.Second {
-		t.Fatalf("deadline without a length: %v", d)
-	}
-	if d := o.bodyDeadline(1<<30, 1<<30); d != maxBodyTime {
-		t.Fatalf("deadline for 1 GB: %v", d)
-	}
 	// Scaled down: 0.5 s plus 100 KB a second; 300 KB sent at 200 KB a
 	// second arrive in time, and are then read as the bad request they are.
-	o.bodyTimeout, o.bodyRate = 500*time.Millisecond, 100<<10
+	oldIdle, oldRate := readIdle, minDeviceRate
+	readIdle, minDeviceRate = 500*time.Millisecond, 100<<10
+	defer func() { readIdle, minDeviceRate = oldIdle, oldRate }()
 	c, err := net.Dial("tcp", strings.TrimPrefix(o.base, "http://"))
 	if err != nil {
 		t.Fatal(err)
@@ -1108,7 +1104,7 @@ func TestRegistrationRefusedBeforeProviders(t *testing.T) {
 }
 
 func TestNameRulesAtRegistration(t *testing.T) {
-	w := newWorld(t, 1<<30, "a.test")
+	w := newWorld(t, 64<<20, "a.test")
 	ctx := context.Background()
 	// Order matters for the look-alike rule, so register in sequence.
 	for _, c := range []struct{ name, want string }{
@@ -1138,7 +1134,7 @@ func TestNameRulesAtRegistration(t *testing.T) {
 }
 
 func TestRegistrationModes(t *testing.T) {
-	w := newWorldWith(t, 1<<30, func(w *world, c *Config) { c.Registration = RegistrationClosed }, "a.test")
+	w := newWorldWith(t, 64<<20, func(w *world, c *Config) { c.Registration = RegistrationClosed }, "a.test")
 	if _, err := w.newClient("anna@a.test").Register(context.Background(), 2); errCode(err) != dearpost.ErrCodeForbidden {
 		t.Fatalf("closed office: %v", err)
 	}

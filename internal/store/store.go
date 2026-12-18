@@ -7,10 +7,16 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -28,11 +34,72 @@ var (
 	ErrCacheFull = errors.New("store: cache full")
 	ErrNameTaken = errors.New("store: name was issued before")
 	ErrConflict  = errors.New("store: version conflict")
+	// ErrTooLarge means an item can never fit: it is larger than the
+	// whole cache or than the share its sender may hold.
+	ErrTooLarge = errors.New("store: item larger than the cache allows")
+	// ErrAreaBroken means a write to the cache area could not be made
+	// durable; the post office must restart before it stores envelopes.
+	ErrAreaBroken = errors.New("store: cache area broken, restart required")
 )
 
 // Store is the SQLite-backed state of a post office.
+//
+// All writes go through one connection, so writers never wait on SQLite
+// locks; reads use a pool of read-only connections that WAL lets run next
+// to the writer. Hot queries are prepared once per pool (queries.go).
 type Store struct {
-	db *sql.DB
+	db   *sql.DB  // the single writer connection
+	rdb  *sql.DB  // read-only pool
+	lock *os.File // held for the life of the store; see Open
+	ws   writerStmts
+	rs   readerStmts
+	opt  Options
+	now  func() time.Time
+
+	wmu      sync.Mutex // serialises writer transactions; guards the fields below
+	area     *area
+	target   int64 // configured area size
+	size     int64 // area file size; above target while a shrink drains
+	lastSeq  int64
+	limbo    []limboEntry
+	writing  map[int64]struct{} // reservations whose bodies this process is writing
+	testHook func(stage string) bool
+
+	walTruncated time.Time // last time the write-ahead log was emptied
+
+	guard          readGuard
+	hashKey        []byte       // key of the keyed names (keys.go); set at open
+	repaired       atomic.Int64 // rows written around the store, repaired or removed
+	repeatsEvicted atomic.Int64 // repeat tags pushed out over their bound (repeats.go)
+	repeatCap      int64        // bound of the repeat tags in tests; 0: from the cache size
+	liveCap        int64        // bound of the live parties in tests; 0: from the cache size
+
+	refs      atomic.Int64 // the last ref handed out (newRef)
+	persisted atomic.Int64 // persist number of the last commit that persisted reservations
+	res       reservations // uploads in memory (reserve.go)
+	lat       latency      // writer times of the last hour (latency.go)
+	backgroundState
+}
+
+// Options configures a store.
+type Options struct {
+	AreaPath  string           // file of the envelope cache area; default cache.area next to the database
+	AreaBytes int64            // size of the area, at least MinAreaBytes; default MinAreaBytes
+	ReadConns int              // read pool size; default 2 per CPU, at least 4
+	Now       func() time.Time // clock of the charges, the hourly credit and Retry-After
+	// KeyPath is the file of the key that names what the store must
+	// recognise again without keeping it (keys.go); default hash.key next
+	// to the database. Backups should leave it out.
+	KeyPath string
+	// NoFullFsync, on macOS only, lets commits stop at the drive's cache
+	// instead of forcing them to the disk (F_FULLFSYNC). It is much
+	// faster, and a power loss may lose envelopes that were acknowledged:
+	// for tests and development, never for a post office in use. Linux
+	// always flushes to the disk.
+	NoFullFsync bool
+	// ChunkDelay, for tests only, makes every chunk read from the area
+	// take at least this long, as on a slow machine.
+	ChunkDelay time.Duration
 }
 
 func init() { register("0001_initial", schemaInitial) }
@@ -112,36 +179,151 @@ CREATE TABLE IF NOT EXISTS push_handles (
 );
 `
 
-// Open opens or creates the database at path.
-func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)")
+// Open opens or creates the database at path and the envelope cache area,
+// reconciling them after an unclean stop. Without options the area is the
+// smallest allowed, next to the database.
+func Open(path string, opts ...Options) (*Store, error) {
+	var opt Options
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if opt.AreaBytes == 0 {
+		opt.AreaBytes = MinAreaBytes
+	}
+	if opt.AreaPath == "" {
+		opt.AreaPath = filepath.Join(filepath.Dir(path), "cache.area")
+	}
+	if opt.KeyPath == "" {
+		opt.KeyPath = filepath.Join(filepath.Dir(path), HashKeyFile)
+	}
+	if opt.ReadConns <= 0 {
+		opt.ReadConns = max(4, 2*runtime.GOMAXPROCS(0))
+	}
+	if opt.Now == nil {
+		opt.Now = time.Now
+	}
+	ctx := context.Background()
+	// Lock the database first, then the area: a second post office on the
+	// same data stops here, before it touches either, even when it was
+	// given another area file.
+	lock, err := lockDatabase(path)
 	if err != nil {
 		return nil, err
 	}
+	a, err := openArea(opt.AreaPath)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	a.chunkDelay = opt.ChunkDelay
+	// Durable commits (an accepted envelope survives power loss), deleted
+	// rows overwritten, the WAL kept small.
+	db, err := sql.Open("sqlite", "file:"+path+"?_txlock=immediate"+
+		"&_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)"+
+		"&_pragma=synchronous(FULL)&_pragma=secure_delete(1)&_pragma=journal_size_limit(67108864)"+
+		fullFsyncPragmas(opt.NoFullFsync))
+	if err != nil {
+		a.close()
+		lock.Close()
+		return nil, err
+	}
 	db.SetMaxOpenConns(1)
-	if err := migrate(context.Background(), db); err != nil {
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	if err := migrate(ctx, db); err != nil {
 		db.Close()
+		a.close()
+		lock.Close()
 		return nil, err
 	}
 	for _, f := range []string{path, path + "-wal", path + "-shm"} {
 		os.Chmod(f, 0o600) // best effort; the data directory is 0700 as well
 	}
-	return &Store{db: db}, nil
+	rdb, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(10000)&_pragma=query_only(1)")
+	if err != nil {
+		db.Close()
+		a.close()
+		lock.Close()
+		return nil, err
+	}
+	rdb.SetMaxOpenConns(opt.ReadConns)
+	rdb.SetMaxIdleConns(opt.ReadConns)
+	s := &Store{db: db, rdb: rdb, lock: lock, opt: opt, now: opt.Now, area: a}
+	s.res.init()
+	s.pins = map[string]pendingPin{}
+	s.lost = map[int64]struct{}{}
+	s.initJobs()
+	if err := prepareAll(ctx, db, s.ws.defs()); err != nil {
+		s.closeDB()
+		return nil, err
+	}
+	if err := prepareAll(ctx, rdb, s.rs.defs()); err != nil {
+		s.closeDB()
+		return nil, err
+	}
+	if err := s.openCache(ctx); err != nil {
+		s.closeDB()
+		return nil, err
+	}
+	return s, nil
 }
 
-// Close closes the database.
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) closeDB() {
+	closeAll(s.ws.defs())
+	closeAll(s.rs.defs())
+	s.rdb.Close()
+	s.db.Close()
+	if s.area != nil {
+		s.area.close()
+	}
+	s.lock.Close()
+}
+
+// Close waits for running writes and background jobs, writes what they
+// left pending, checkpoints the database and closes it.
+func (s *Store) Close() error {
+	s.stopJobs()
+	ctx := context.Background()
+	perr := s.flushPins(ctx)
+	lerr := s.flushLost(ctx)
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, cerr := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	closeAll(s.ws.defs())
+	closeAll(s.rs.defs())
+	return errors.Join(perr, lerr, cerr, s.rdb.Close(), s.db.Close(), s.area.close(), s.lock.Close())
+}
+
+// lockDatabase takes an exclusive lock on a file next to the database for
+// the life of the process.
+func lockDatabase(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := lockFile(f); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("store: %s is in use by another post office: %w", path, err)
+	}
+	return f, nil
+}
 
 func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	return s.wtx(ctx, func(w *wtx) error { return fn(w.tx) })
+}
+
+// execW runs one statement in a writer transaction of its own.
+func (s *Store) execW(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	var res sql.Result
+	err := s.wtx(ctx, func(w *wtx) error {
+		var err error
+		res, err = w.tx.ExecContext(ctx, query, args...)
 		return err
-	}
-	if err := fn(tx); err != nil {
-		tx.Rollback()
-		return err
-	}
-	return tx.Commit()
+	})
+	return res, err
 }
 
 // ----- Addresses -----
@@ -150,7 +332,7 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 func (s *Store) Record(ctx context.Context, address string) ([]byte, uint64, error) {
 	var rec []byte
 	var v uint64
-	err := s.db.QueryRowContext(ctx, `SELECT record, version FROM addresses WHERE address = ?`, address).Scan(&rec, &v)
+	err := s.rs.record.QueryRowContext(ctx, address).Scan(&rec, &v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, ErrNotFound
 	}
@@ -182,7 +364,7 @@ func (s *Store) CreateAddress(ctx context.Context, address string, nameHash, rec
 // NameIssued reports whether a name hash was ever issued.
 func (s *Store) NameIssued(ctx context.Context, nameHash []byte) (bool, error) {
 	var x int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM issued_names WHERE hash = ?`, nameHash).Scan(&x)
+	err := s.rdb.QueryRowContext(ctx, `SELECT 1 FROM issued_names WHERE hash = ?`, nameHash).Scan(&x)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -193,7 +375,8 @@ func (s *Store) NameIssued(ctx context.Context, nameHash []byte) (bool, error) {
 // prevVersion. devices is the full list of device ids in the new record;
 // removed devices lose their prekeys and pending items.
 func (s *Store) UpdateRecord(ctx context.Context, address string, prevVersion, newVersion uint64, record []byte, devices [][]byte, now time.Time) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+	return s.wtx(ctx, func(w *wtx) error {
+		tx := w.tx
 		res, err := tx.ExecContext(ctx, `UPDATE addresses SET version = ?, record = ? WHERE address = ? AND version = ?`, newVersion, record, address, prevVersion)
 		if err != nil {
 			return err
@@ -231,22 +414,24 @@ func (s *Store) UpdateRecord(ctx context.Context, address string, prevVersion, n
 			for _, q := range []string{
 				`DELETE FROM devices WHERE device_id = ?`,
 				`DELETE FROM prekeys WHERE device_id = ?`,
-				`DELETE FROM item_pending WHERE device_id = ?`,
 				`DELETE FROM push_handles WHERE device_id = ?`,
 			} {
 				if _, err := tx.ExecContext(ctx, q, id); err != nil {
 					return err
 				}
 			}
+			if err := w.dropDevice(id); err != nil {
+				return err
+			}
 		}
-		return deleteFinishedItems(ctx, tx)
+		return nil
 	})
 }
 
 // DeviceAddress returns the address a device belongs to.
 func (s *Store) DeviceAddress(ctx context.Context, deviceID []byte) (string, error) {
 	var a string
-	err := s.db.QueryRowContext(ctx, `SELECT address FROM devices WHERE device_id = ?`, deviceID).Scan(&a)
+	err := s.rs.deviceAddress.QueryRowContext(ctx, deviceID).Scan(&a)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}
@@ -256,8 +441,10 @@ func (s *Store) DeviceAddress(ctx context.Context, deviceID []byte) (string, err
 // PruneHistory deletes record versions older than the cutoff, keeping the
 // current version.
 func (s *Store) PruneHistory(ctx context.Context, cutoff time.Time) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM record_history WHERE stored < ? AND version < (SELECT version FROM addresses a WHERE a.address = record_history.address)`, cutoff.Unix())
-	return err
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM record_history WHERE stored < ? AND version < (SELECT version FROM addresses a WHERE a.address = record_history.address)`, cutoff.Unix())
+		return err
+	})
 }
 
 // ----- Prekeys -----
@@ -329,161 +516,7 @@ func (s *Store) ClaimPrekey(ctx context.Context, deviceID []byte, now time.Time)
 // OneTimeCount returns the number of one-time prekeys left for a device.
 func (s *Store) OneTimeCount(ctx context.Context, deviceID []byte) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM prekeys WHERE device_id = ? AND kind = 'one-time'`, deviceID).Scan(&n)
-	return n, err
-}
-
-// ----- Items (envelopes and returns waiting for devices) -----
-
-// Item is an envelope or a return notice waiting for devices.
-type Item struct {
-	Kind    string
-	ID      []byte
-	Address string
-	Sender  string
-	Size    int64
-	Expires int64
-	Data    []byte
-}
-
-// Quota limits what one item may take from the cache.
-type Quota struct {
-	Total        int64 // whole cache
-	SenderShare  int64 // max bytes for one sender address
-	DomainShare  int64 // max bytes for one sending domain (0 = no limit)
-	SenderDomain string
-}
-
-// PutItem stores an item for the given devices, within the quota.
-func (s *Store) PutItem(ctx context.Context, it Item, devices [][]byte, q Quota) error {
-	return s.tx(ctx, func(tx *sql.Tx) error { return putItemTx(ctx, tx, it, devices, q) })
-}
-
-// putItemTx is the one path that writes items, so every item is counted
-// against the cache the same way.
-func putItemTx(ctx context.Context, tx *sql.Tx, it Item, devices [][]byte, q Quota) error {
-	var used, bySender, byDomain int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM items`).Scan(&used); err != nil {
-		return err
-	}
-	if used+it.Size > q.Total {
-		return ErrCacheFull
-	}
-	if q.SenderShare > 0 {
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM items WHERE sender = ?`, it.Sender).Scan(&bySender); err != nil {
-			return err
-		}
-		if bySender+it.Size > q.SenderShare {
-			return ErrCacheFull
-		}
-	}
-	if q.DomainShare > 0 && q.SenderDomain != "" {
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM items WHERE sender LIKE ?`, "%@"+q.SenderDomain).Scan(&byDomain); err != nil {
-			return err
-		}
-		if byDomain+it.Size > q.DomainShare {
-			return ErrCacheFull
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO items(kind, id, address, sender, size, expires, data) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		it.Kind, it.ID, it.Address, it.Sender, it.Size, it.Expires, it.Data); err != nil {
-		return err
-	}
-	for _, d := range devices {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO item_pending(kind, id, device_id) VALUES (?, ?, ?)`, it.Kind, it.ID, d); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// PendingFor returns the items a device has not acknowledged yet.
-func (s *Store) PendingFor(ctx context.Context, deviceID []byte, limit int) ([]Item, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT i.kind, i.id, i.address, i.sender, i.size, i.expires, i.data
-		FROM item_pending p JOIN items i ON i.kind = p.kind AND i.id = p.id
-		WHERE p.device_id = ? ORDER BY i.expires LIMIT ?`, deviceID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Item
-	for rows.Next() {
-		var it Item
-		if err := rows.Scan(&it.Kind, &it.ID, &it.Address, &it.Sender, &it.Size, &it.Expires, &it.Data); err != nil {
-			return nil, err
-		}
-		out = append(out, it)
-	}
-	return out, rows.Err()
-}
-
-// Ack records that a device has stored an item. The item is deleted once no
-// device is waiting for it.
-func (s *Store) Ack(ctx context.Context, kind string, id, deviceID []byte) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `DELETE FROM item_pending WHERE kind = ? AND id = ? AND device_id = ?`, kind, id, deviceID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			if _, err := tx.ExecContext(ctx, `UPDATE items SET acked_any = 1 WHERE kind = ? AND id = ?`, kind, id); err != nil {
-				return err
-			}
-		}
-		return deleteFinishedItems(ctx, tx)
-	})
-}
-
-func deleteFinishedItems(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, `DELETE FROM items WHERE NOT EXISTS
-		(SELECT 1 FROM item_pending p WHERE p.kind = items.kind AND p.id = items.id)`)
-	return err
-}
-
-// Expired removes items past their expiry and returns the envelopes that no
-// device picked up, so the caller can send returns.
-func (s *Store) Expired(ctx context.Context, now time.Time) ([]Item, error) {
-	var unpicked []Item
-	err := s.tx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT kind, id, address, sender, acked_any FROM items WHERE expires <= ?`, now.Unix())
-		if err != nil {
-			return err
-		}
-		type key struct {
-			kind string
-			id   []byte
-		}
-		var all []key
-		for rows.Next() {
-			var it Item
-			var acked int
-			if err := rows.Scan(&it.Kind, &it.ID, &it.Address, &it.Sender, &acked); err != nil {
-				rows.Close()
-				return err
-			}
-			all = append(all, key{it.Kind, it.ID})
-			if it.Kind == KindEnvelope && acked == 0 {
-				unpicked = append(unpicked, it)
-			}
-		}
-		rows.Close()
-		for _, k := range all {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM item_pending WHERE kind = ? AND id = ?`, k.kind, k.id); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM items WHERE kind = ? AND id = ?`, k.kind, k.id); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	return unpicked, err
-}
-
-// CacheUsed returns the bytes held in the cache.
-func (s *Store) CacheUsed(ctx context.Context) (int64, error) {
-	var n int64
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM items`).Scan(&n)
+	err := s.rs.oneTimeCount.QueryRowContext(ctx, deviceID).Scan(&n)
 	return n, err
 }
 
@@ -491,20 +524,24 @@ func (s *Store) CacheUsed(ctx context.Context) (int64, error) {
 
 // Block adds a sender hash to an address's block list.
 func (s *Store) Block(ctx context.Context, address string, senderHash []byte) error {
-	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO blocks(address, sender_hash) VALUES (?, ?)`, address, senderHash)
-	return err
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blocks(address, sender_hash) VALUES (?, ?)`, address, senderHash)
+		return err
+	})
 }
 
 // Unblock removes a sender hash from an address's block list.
 func (s *Store) Unblock(ctx context.Context, address string, senderHash []byte) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM blocks WHERE address = ? AND sender_hash = ?`, address, senderHash)
-	return err
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM blocks WHERE address = ? AND sender_hash = ?`, address, senderHash)
+		return err
+	})
 }
 
 // IsBlocked reports whether address blocked the sender.
 func (s *Store) IsBlocked(ctx context.Context, address string, senderHash []byte) (bool, error) {
 	var x int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM blocks WHERE address = ? AND sender_hash = ?`, address, senderHash).Scan(&x)
+	err := s.rs.isBlocked.QueryRowContext(ctx, address, senderHash).Scan(&x)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -515,47 +552,137 @@ func (s *Store) IsBlocked(ctx context.Context, address string, senderHash []byte
 
 // PinDomainKey remembers a domain key on first contact (trust on first use).
 // It returns false if a different key was pinned before.
+//
+// It runs before the request's body is read, so it does not wait for the
+// database writer: a key seen for the first time is pinned in memory at
+// once, where every later contact finds it, and written in the
+// background. A crash before that write loses only the pin of a domain
+// that was first seen in the moment before. While maxPendingPins keys
+// wait, a new one gets ErrPinsBusy.
 func (s *Store) PinDomainKey(ctx context.Context, domain string, fingerprint []byte, now time.Time) (bool, error) {
-	var fp []byte
-	err := s.db.QueryRowContext(ctx, `SELECT fingerprint FROM domain_keys WHERE domain = ?`, domain).Scan(&fp)
-	if errors.Is(err, sql.ErrNoRows) {
-		_, err = s.db.ExecContext(ctx, `INSERT INTO domain_keys(domain, fingerprint, first_seen) VALUES (?, ?, ?)`, domain, fingerprint, now.Unix())
-		return err == nil, err
+	pinned := func() ([]byte, error) {
+		var fp []byte
+		err := s.rdb.QueryRowContext(ctx, `SELECT fingerprint FROM domain_keys WHERE domain = ?`, domain).Scan(&fp)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return fp, err
 	}
-	if err != nil {
-		return false, err
+	fp, err := pinned()
+	if err != nil || fp != nil {
+		return err == nil && string(fp) == string(fingerprint), err
 	}
-	return string(fp) == string(fingerprint), nil
+	s.pinMu.Lock()
+	defer s.pinMu.Unlock()
+	if p, ok := s.pins[domain]; ok {
+		return string(p.fingerprint) == string(fingerprint), nil
+	}
+	// A pin written and taken out of memory since the first look.
+	if fp, err := pinned(); err != nil || fp != nil {
+		return err == nil && string(fp) == string(fingerprint), err
+	}
+	if len(s.pins) >= maxPendingPins {
+		s.kick(&s.pinJob)
+		return false, ErrPinsBusy
+	}
+	s.pins[domain] = pendingPin{fingerprint: bytes.Clone(fingerprint), firstSeen: now.Unix()}
+	s.pinsWaiting.Store(int32(len(s.pins)))
+	s.kick(&s.pinJob)
+	return true, nil
 }
 
 // ForgetDomainKey removes a pinned domain key (operator action after a
 // confirmed key change).
 func (s *Store) ForgetDomainKey(ctx context.Context, domain string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM domain_keys WHERE domain = ?`, domain)
-	return err
+	s.pinMu.Lock()
+	delete(s.pins, domain)
+	s.pinsWaiting.Store(int32(len(s.pins)))
+	s.pinMu.Unlock()
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM domain_keys WHERE domain = ?`, domain)
+		return err
+	})
 }
 
-// OutboundReturn is a return notice waiting to be sent to another office.
+// OutboundReturn is a return notice waiting in the outbox. It does not
+// name the envelope's recipient: the notice carries only the envelope id
+// and the reason (PROTOCOL.md, sections 8.4 and 14).
 type OutboundReturn struct {
 	EnvelopeID []byte
-	Sender     string
+	Sender     string // who gets the return
+	Domain     string // the sender's domain: the queue the return is in
 	Reason     string
 	Attempts   int
+	ref        int64 // the row in the outbox
 }
 
-// QueueReturn queues a return notice for a sender on another office.
+// ReturnKeep is how long a return waits in the outbox for delivery, from
+// when it became due.
+const ReturnKeep = 7 * 24 * time.Hour
+
+// The outbox is one queue per sender domain: outbox_domains says when each
+// queue is due, so a post office that is slow or down holds up only its
+// own returns. A queue that failed is put off as a whole (DeferDomain); a
+// worker that ends its turn settles the queue (SettleDomain).
+
+// QueueReturn queues a return notice for a sender. ExpireBatch queues the
+// returns of the envelopes it removes itself.
 func (s *Store) QueueReturn(ctx context.Context, r OutboundReturn, now time.Time, keep time.Duration) error {
-	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO outbox_returns(envelope_id, sender, reason, next_try, expires) VALUES (?, ?, ?, ?, ?)`,
-		r.EnvelopeID, r.Sender, r.Reason, now.Unix(), now.Add(keep).Unix())
+	return s.wtx(ctx, func(w *wtx) error {
+		domain := r.Domain
+		if domain == "" {
+			domain = domainOf(r.Sender)
+		}
+		_, err := w.exec(s.ws.outboxInsert, r.EnvelopeID, r.Sender, domain, r.Reason, now.Unix(), now.Add(keep).Unix())
+		if err != nil {
+			return err
+		}
+		return w.queueDomain(domain, now)
+	})
+}
+
+// queueDomain makes a sender domain's queue due by now, unless it is put
+// off after failures.
+func (w *wtx) queueDomain(domain string, now time.Time) error {
+	_, err := w.exec(w.s.ws.outboxDomainQueue, domain, now.Unix())
 	return err
 }
 
-// DueReturns returns queued returns ready to send and drops expired ones.
-func (s *Store) DueReturns(ctx context.Context, now time.Time) ([]OutboundReturn, error) {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM outbox_returns WHERE expires <= ?`, now.Unix()); err != nil {
+// ReturnDomains returns at most limit sender domains whose queues are due,
+// longest due first, leaving out those in skip.
+func (s *Store) ReturnDomains(ctx context.Context, now time.Time, limit int, skip map[string]bool) ([]string, error) {
+	rows, err := s.rs.outboxDomainsDue.QueryContext(ctx, now.Unix(), limit+len(skip))
+	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT envelope_id, sender, reason, attempts FROM outbox_returns WHERE next_try <= ? LIMIT 100`, now.Unix())
+	defer rows.Close()
+	var out []string
+	for rows.Next() && len(out) < limit {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			return nil, err
+		}
+		if !skip[d] {
+			out = append(out, d)
+		}
+	}
+	return out, rows.Err()
+}
+
+// DueReturnsFor returns at most limit due returns of one sender domain,
+// longest due first.
+func (s *Store) DueReturnsFor(ctx context.Context, domain string, now time.Time, limit int) ([]OutboundReturn, error) {
+	return s.scanReturns(s.rs.outboxDueOfDomain.QueryContext(ctx, domain, now.Unix(), limit))
+}
+
+// DueReturns returns at most limit due returns of any domain, longest due
+// first, for tests and tools; the office works queue by queue.
+func (s *Store) DueReturns(ctx context.Context, now time.Time, limit int) ([]OutboundReturn, error) {
+	return s.scanReturns(s.rdb.QueryContext(ctx, `SELECT ref, envelope_id, sender, domain, reason, attempts FROM outbox_returns
+		WHERE next_try <= ? AND expires > ? ORDER BY next_try LIMIT ?`, now.Unix(), now.Unix(), limit))
+}
+
+func (s *Store) scanReturns(rows *sql.Rows, err error) ([]OutboundReturn, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -563,7 +690,7 @@ func (s *Store) DueReturns(ctx context.Context, now time.Time) ([]OutboundReturn
 	var out []OutboundReturn
 	for rows.Next() {
 		var r OutboundReturn
-		if err := rows.Scan(&r.EnvelopeID, &r.Sender, &r.Reason, &r.Attempts); err != nil {
+		if err := rows.Scan(&r.ref, &r.EnvelopeID, &r.Sender, &r.Domain, &r.Reason, &r.Attempts); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -571,15 +698,117 @@ func (s *Store) DueReturns(ctx context.Context, now time.Time) ([]OutboundReturn
 	return out, rows.Err()
 }
 
-// ReturnSent removes a delivered return from the outbox.
-func (s *Store) ReturnSent(ctx context.Context, envelopeID []byte) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM outbox_returns WHERE envelope_id = ?`, envelopeID)
-	return err
+// ExpireReturns drops at most limit returns kept for ReturnKeep without
+// being delivered and returns how many it dropped.
+func (s *Store) ExpireReturns(ctx context.Context, now time.Time, limit int) (int64, error) {
+	var n int64
+	err := s.wtx(ctx, func(w *wtx) error {
+		res, err := w.exec(s.ws.outboxExpire, now.Unix(), limit)
+		if err != nil {
+			return err
+		}
+		n, _ = res.RowsAffected()
+		return nil
+	})
+	return n, err
 }
 
-// ReturnFailed schedules another attempt with exponential backoff.
-func (s *Store) ReturnFailed(ctx context.Context, envelopeID []byte, attempts int, now time.Time) error {
-	delay := time.Minute << min(attempts, 10)
-	_, err := s.db.ExecContext(ctx, `UPDATE outbox_returns SET attempts = ?, next_try = ? WHERE envelope_id = ?`, attempts+1, now.Add(delay).Unix(), envelopeID)
-	return err
+// OutboxStats describes the outbox, for metrics.
+type OutboxStats struct {
+	Queued int64         // returns waiting
+	Oldest time.Duration // how long the oldest has waited since it became due
+}
+
+// OutboxStats returns figures of the outbox. It counts the whole outbox,
+// so it is for metrics, not for hot paths.
+func (s *Store) OutboxStats(ctx context.Context, now time.Time) (OutboxStats, error) {
+	var st OutboxStats
+	var minExp sql.NullInt64
+	if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(*), MIN(expires) FROM outbox_returns`).Scan(&st.Queued, &minExp); err != nil {
+		return st, err
+	}
+	if minExp.Valid {
+		st.Oldest = max(0, now.Sub(time.Unix(minExp.Int64, 0).Add(-ReturnKeep)))
+	}
+	return st, nil
+}
+
+// ReturnSent removes a delivered (or definitely refused) return.
+func (s *Store) ReturnSent(ctx context.Context, r OutboundReturn) error {
+	return s.wtx(ctx, func(w *wtx) error {
+		_, err := w.exec(s.ws.outboxDelete, r.ref)
+		return err
+	})
+}
+
+// ReturnLater schedules the next attempt at a return: its attempt count,
+// its reason if set, and when.
+func (s *Store) ReturnLater(ctx context.Context, r OutboundReturn, next time.Time) error {
+	return s.wtx(ctx, func(w *wtx) error {
+		_, err := w.tx.ExecContext(w.ctx, `UPDATE outbox_returns SET attempts = ?, reason = COALESCE(NULLIF(?, ''), reason), next_try = ? WHERE ref = ?`,
+			r.Attempts, r.Reason, next.Unix(), r.ref)
+		return err
+	})
+}
+
+// DeferDomain puts off a sender domain's whole queue until the given time,
+// after its post office did not answer or asked to wait. It returns how
+// often in a row the queue was put off.
+func (s *Store) DeferDomain(ctx context.Context, domain string, until time.Time) (int, error) {
+	var failures int
+	err := s.wtx(ctx, func(w *wtx) error {
+		return w.tx.QueryRowContext(w.ctx, `INSERT INTO outbox_domains(domain, next_try, failures) VALUES (?, ?, 1)
+			ON CONFLICT(domain) DO UPDATE SET next_try = excluded.next_try, failures = failures + 1
+			RETURNING failures`, domain, until.Unix()).Scan(&failures)
+	})
+	return failures, err
+}
+
+// DomainFailures returns how often in a row a sender domain's queue was put
+// off.
+func (s *Store) DomainFailures(ctx context.Context, domain string) (int, error) {
+	var n int
+	err := s.rdb.QueryRowContext(ctx, `SELECT failures FROM outbox_domains WHERE domain = ?`, domain).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return n, err
+}
+
+// SettleDomain ends a worker's turn on a sender domain whose post office
+// answered: the queue is due again when its next return is, and not
+// before now, so queues that waited longer come first; a queue with no
+// return left is removed.
+func (s *Store) SettleDomain(ctx context.Context, domain string, now time.Time) error {
+	return s.wtx(ctx, func(w *wtx) error {
+		var next sql.NullInt64
+		if err := w.row(s.ws.outboxNextOfDomain, domain).Scan(&next); err != nil {
+			return err
+		}
+		if !next.Valid {
+			_, err := w.tx.ExecContext(w.ctx, `DELETE FROM outbox_domains WHERE domain = ?`, domain)
+			return err
+		}
+		_, err := w.tx.ExecContext(w.ctx, `INSERT INTO outbox_domains(domain, next_try, failures) VALUES (?, ?, 0)
+			ON CONFLICT(domain) DO UPDATE SET next_try = excluded.next_try, failures = 0`, domain, max(next.Int64, now.Unix()))
+		return err
+	})
+}
+
+// DeliverReturn gives a queued return to the devices of a sender on this
+// post office: it stores the return notice and takes the return out of
+// the outbox in one transaction. Such returns have no cap: each follows an
+// envelope that just left. With none of the devices left, the return is
+// only taken out of the outbox.
+func (s *Store) DeliverReturn(ctx context.Context, r OutboundReturn, it Item, devices [][]byte) error {
+	return s.wtx(ctx, func(w *wtx) error {
+		if len(devices) > 0 {
+			err := w.putInline(it, devices, InlineQuota{})
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return err
+			}
+		}
+		_, err := w.exec(s.ws.outboxDelete, r.ref)
+		return err
+	})
 }

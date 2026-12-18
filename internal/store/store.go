@@ -583,28 +583,3 @@ func (s *Store) ReturnFailed(ctx context.Context, envelopeID []byte, attempts in
 	_, err := s.db.ExecContext(ctx, `UPDATE outbox_returns SET attempts = ?, next_try = ? WHERE envelope_id = ?`, attempts+1, now.Add(delay).Unix(), envelopeID)
 	return err
 }
-
-// ----- Push handles -----
-
-// SetPushHandle stores an opaque push handle for a device.
-func (s *Store) SetPushHandle(ctx context.Context, deviceID, handle []byte) error {
-	_, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO push_handles(device_id, handle) VALUES (?, ?)`, deviceID, handle)
-	return err
-}
-
-// PushHandles returns the push handles of the given devices.
-func (s *Store) PushHandles(ctx context.Context, deviceIDs [][]byte) ([][]byte, error) {
-	var out [][]byte
-	for _, id := range deviceIDs {
-		var h []byte
-		err := s.db.QueryRowContext(ctx, `SELECT handle FROM push_handles WHERE device_id = ?`, id).Scan(&h)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, h)
-	}
-	return out, nil
-}

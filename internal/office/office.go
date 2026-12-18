@@ -39,7 +39,10 @@ type Config struct {
 	CacheBytes   int64
 	Registration string
 	ReservedFile string
-	PushGateway  string
+	// PushGateways are the push gateways (PROTOCOL.md, section 11) this
+	// office signals through, by origin URL. Devices register only with
+	// these. Empty: no push signals.
+	PushGateways []string
 	Peers        map[string]string // domain -> base URL overrides for discovery
 	HTTPClient   *http.Client
 	Logger       *slog.Logger
@@ -87,7 +90,7 @@ type Office struct {
 	hub      *hub
 	nonces   *nonceCache
 	log      *slog.Logger
-	pusher   Pusher
+	push     *pushState
 
 	sendLimit      *limiter
 	lookupLimit    *limiter
@@ -112,15 +115,6 @@ type Office struct {
 	stop           context.CancelFunc
 	background     sync.WaitGroup
 }
-
-// Pusher wakes devices with an empty signal through the push gateway.
-type Pusher interface {
-	Wake(ctx context.Context, handles [][]byte)
-}
-
-type noPush struct{}
-
-func (noPush) Wake(context.Context, [][]byte) {}
 
 // New opens the office state in cfg.DataDir, creating the domain key on
 // first start.
@@ -157,6 +151,10 @@ func New(cfg Config) (*Office, error) {
 	}
 	if cfg.LookupDNS == nil {
 		cfg.LookupDNS = net.DefaultResolver
+	}
+	push, err := newPushState(cfg.PushGateways)
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, err
@@ -195,7 +193,7 @@ func New(cfg Config) (*Office, error) {
 		hub:      newHub(),
 		nonces:   newNonceCache(),
 		log:      cfg.Logger,
-		pusher:   noPush{},
+		push:     push,
 		// Limits are far above what a person does; they stop scripts.
 		sendLimit:   newLimiter(200, 100),
 		lookupLimit: newLimiter(300, 100),
@@ -395,12 +393,14 @@ func (o *Office) Descriptor(domain string) (dearpost.OfficeDescriptor, error) {
 		return dearpost.OfficeDescriptor{}, fmt.Errorf("office: %s is not served here", domain)
 	}
 	d := dearpost.OfficeDescriptor{
-		V:           dearpost.Version,
-		Domain:      domain,
-		API:         o.cfg.APIBase,
-		PushGateway: o.cfg.PushGateway,
-		KT:          false,
-		ValidUntil:  uint64(o.cfg.Now().Add(30 * 24 * time.Hour).Unix()),
+		V:          dearpost.Version,
+		Domain:     domain,
+		API:        o.cfg.APIBase,
+		KT:         false,
+		ValidUntil: uint64(o.cfg.Now().Add(30 * 24 * time.Hour).Unix()),
+	}
+	if len(o.push.gateways) > 0 {
+		d.PushGateway = o.push.gateways[0] // informative; devices ask GET /v0/push/gateways
 	}
 	err := d.Sign(o.key)
 	return d, err
@@ -466,7 +466,7 @@ func (o *Office) claimLocalPrekeys(ctx context.Context, address string) (dearpos
 	}
 	b := dearpost.PrekeyBundle{Record: rec}
 	now := o.cfg.Now()
-	var low []string
+	var low [][]byte
 	for _, d := range rec.ActiveDevices(now) {
 		raw, err := o.store.ClaimPrekey(ctx, d.DeviceID, now)
 		if errors.Is(err, store.ErrNotFound) {
@@ -480,12 +480,19 @@ func (o *Office) claimLocalPrekeys(ctx context.Context, address string) (dearpos
 			return dearpost.PrekeyBundle{}, err
 		}
 		b.Prekeys = append(b.Prekeys, p)
-		if n, _ := o.store.OneTimeCount(ctx, d.DeviceID); n < 20 {
-			low = append(low, string(d.DeviceID))
+		if n, _ := o.store.OneTimeCount(ctx, d.DeviceID); n < lowPrekeys {
+			low = append(low, d.DeviceID)
 		}
 	}
 	if len(low) > 0 {
-		o.hub.wakeAddress(address) // connected devices check their stock
+		// Connected devices check their stock now; the others are woken
+		// by a push signal so they upload more (PROTOCOL.md, section 13.5).
+		o.hub.wakeAddress(address)
+		if err := o.store.QueueRefill(ctx, low); err != nil {
+			o.log.Warn("queue prekey refill", "err", err)
+		} else {
+			o.pokePush()
+		}
 	}
 	if len(b.Prekeys) == 0 {
 		return b, store.ErrNotFound
@@ -586,10 +593,11 @@ func (o *Office) storeItem(ctx context.Context, rec dearpost.AddressRecord, item
 	if err != nil {
 		return err
 	}
+	// Connected devices fetch the item now. For devices with a push handle
+	// the store queued a wake-up in the same transaction; the push sender
+	// sends it, or lets the stream deliver it (push.go).
 	o.hub.wakeAddress(rec.Address)
-	if handles, err := o.store.PushHandles(ctx, devices); err == nil && len(handles) > 0 {
-		go o.pusher.Wake(context.WithoutCancel(ctx), handles)
-	}
+	o.pokePush()
 	return nil
 }
 
@@ -694,10 +702,18 @@ func (o *Office) Sweep(ctx context.Context) {
 	o.logStats(now)
 }
 
-// Run sweeps and checks hosted domains until ctx is done. Domain checks
-// wait on DNS, so they run apart from the sweep.
+// Run sweeps, checks hosted domains and sends push signals until ctx is
+// done. Domain checks wait on DNS, so they run apart from the sweep.
 func (o *Office) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Add(2)
 	go func() {
+		defer wg.Done()
+		o.pushLoop(ctx)
+	}()
+	go func() {
+		defer wg.Done()
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()
 		for {

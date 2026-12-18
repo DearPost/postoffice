@@ -42,7 +42,9 @@ func (o *Office) Handler() http.Handler {
 	mux.HandleFunc("POST /v0/prekeys", o.handleUploadPrekeys)
 	mux.HandleFunc("POST /v0/blocks", o.handleBlock)
 	mux.HandleFunc("POST /v0/blocks/remove", o.handleUnblock)
-	mux.HandleFunc("POST /v0/push", o.handlePush)
+	mux.HandleFunc("GET /v0/push/gateways", o.handlePushGateways)
+	mux.HandleFunc("POST /v0/push", o.handlePushRegister)
+	mux.HandleFunc("POST /v0/push/remove", o.handlePushRemove)
 	mux.HandleFunc("POST /v0/move", o.handleMove)
 
 	mux.HandleFunc("GET /v0/federation/address/{address}", o.handleFedLookup)

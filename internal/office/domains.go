@@ -1032,9 +1032,9 @@ func (o *Office) checkAndSave(ctx context.Context, hd store.HostedDomain, schedu
 	}
 	for _, a := range save.Alerts {
 		o.hub.wakeAddress(a.Item.Address)
-		if handles, err := o.store.PushHandles(ctx, a.Devices); err == nil && len(handles) > 0 {
-			go o.pusher.Wake(context.WithoutCancel(ctx), handles)
-		}
+	}
+	if len(save.Alerts) > 0 {
+		o.pokePush() // the store queued their wake-ups with the alerts
 	}
 	for _, a := range ch.Closed {
 		o.hub.dropAddress(a)

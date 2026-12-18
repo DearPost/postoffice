@@ -478,27 +478,3 @@ func (o *Office) blockOp(w http.ResponseWriter, r *http.Request, block bool) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
-
-func (o *Office) handlePush(w http.ResponseWriter, r *http.Request) {
-	body, ok := readBody(w, r, maxSmallBody)
-	if !ok {
-		return
-	}
-	a := o.requireDevice(w, r, body)
-	if a == nil {
-		return
-	}
-	var req dearpost.PushRegistration
-	if !decode(w, body, &req) {
-		return
-	}
-	if len(req.Handle) == 0 || len(req.Handle) > 512 {
-		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "bad handle")
-		return
-	}
-	if err := o.store.SetPushHandle(r.Context(), a.deviceID, req.Handle); err != nil {
-		o.internal(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}

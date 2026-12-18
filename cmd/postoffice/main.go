@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -52,6 +53,9 @@ func main() {
 		os.Exit(2)
 	}
 	opts.log = log
+	if _, deprecated := pushGateways(opts.push, opts.pushOld); deprecated {
+		log.Warn("-push-gateway and DEARPOST_PUSH_GATEWAY are deprecated; use -push-gateways or DEARPOST_PUSH_GATEWAYS")
+	}
 	cfg, err := opts.config()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "postoffice:", err)
@@ -92,7 +96,11 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	go o.Run(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		o.Run(ctx)
+	}()
 
 	// No access log: the office does not record IP addresses.
 	srv := &http.Server{
@@ -100,7 +108,9 @@ func main() {
 		Handler:           o.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
-		ErrorLog:          nil,
+		// The server's own error log names client addresses (TLS
+		// handshake errors); the office records none.
+		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError),
 	}
 	errc := make(chan error, 2)
 	if acme {
@@ -129,9 +139,24 @@ func main() {
 			log.Error("serve", "err", err)
 		}
 	}
+	stop()
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	srv.Shutdown(shutdown)
+	<-runDone // the database is closed after the background work stopped
+}
+
+// pushGateways merges -push-gateways with the deprecated -push-gateway, so
+// an existing deployment keeps its push signals.
+func pushGateways(list, deprecated string) ([]string, bool) {
+	out := splitList(list)
+	old := splitList(deprecated)
+	for _, g := range old {
+		if !slices.Contains(out, g) {
+			out = append(out, g)
+		}
+	}
+	return out, len(old) > 0
 }
 
 func apiHost(api string) string {

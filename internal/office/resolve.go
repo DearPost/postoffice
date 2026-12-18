@@ -29,6 +29,9 @@ type Resolver struct {
 	Overrides map[string]string // domain -> base URL, for tests and private networks
 	CacheFor  time.Duration
 	Now       func() time.Time
+	// MaxEntries bounds the cache; 0 means 10000. Requests naming many
+	// domains cannot grow memory beyond it.
+	MaxEntries int
 
 	mu    sync.Mutex
 	cache map[string]cachedDescriptor
@@ -93,9 +96,32 @@ func (r *Resolver) Descriptor(ctx context.Context, domain string) (dearpost.Offi
 		d.API = base // tests run without TLS on loopback
 	}
 	r.mu.Lock()
-	r.cache[domain] = cachedDescriptor{d: d, fetched: now}
+	r.store(domain, cachedDescriptor{d: d, fetched: now}, now)
 	r.mu.Unlock()
 	return d, nil
+}
+
+// store caches a descriptor; r.mu is held. When the cache is full, stale
+// entries go first, then arbitrary ones.
+func (r *Resolver) store(domain string, c cachedDescriptor, now time.Time) {
+	limit := r.MaxEntries
+	if limit <= 0 {
+		limit = 10000
+	}
+	if _, ok := r.cache[domain]; !ok && len(r.cache) >= limit {
+		for k, v := range r.cache {
+			if now.Sub(v.fetched) >= r.CacheFor || v.d.ValidUntil <= uint64(now.Unix()) {
+				delete(r.cache, k)
+			}
+		}
+		for k := range r.cache {
+			if len(r.cache) < limit {
+				break
+			}
+			delete(r.cache, k)
+		}
+	}
+	r.cache[domain] = c
 }
 
 // Forget drops a cached descriptor, for example after a signature failure.

@@ -1,0 +1,18 @@
+# Build from the directory that holds both repositories:
+#   docker build -f postoffice/Dockerfile.pushgateway -t dearpost/pushgateway .
+# Until github.com/DearPost/protocol is published, go.mod points to ../protocol/go.
+FROM golang:1.26-alpine AS build
+WORKDIR /src
+COPY protocol/go ./protocol/go
+COPY postoffice ./postoffice
+WORKDIR /src/postoffice
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/pushgateway ./cmd/pushgateway && mkdir -p /out/keys
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/pushgateway /pushgateway
+# Mount a named volume here (see README): the secrets must outlive the
+# container. A new, empty named volume takes this directory's owner.
+COPY --from=build --chown=65532:65532 --chmod=700 /out/keys /var/lib/dearpost-push
+EXPOSE 8080
+USER nonroot:nonroot
+ENTRYPOINT ["/pushgateway"]

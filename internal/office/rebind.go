@@ -246,9 +246,7 @@ func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *ap
 	}
 	// The old devices hear about it now, not at their delivery hour.
 	o.hub.wakeAddress(rec.Address)
-	if handles, err := o.store.PushHandles(ctx, old); err == nil && len(handles) > 0 {
-		go o.pusher.Wake(context.WithoutCancel(ctx), handles)
-	}
+	o.pokePush() // the store queued their wake-ups with the alert
 	return nil
 }
 

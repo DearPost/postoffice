@@ -29,7 +29,8 @@ type options struct {
 	log *slog.Logger // for the counting resolver's probe; nothing if nil
 
 	domains, api, listen, data, cache string
-	registration, reserved, push      string
+	registration, reserved            string
+	push, pushOld                     string
 	acme                              bool
 	peers                             peerFlag
 
@@ -95,7 +96,8 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.StringVar(&o.registration, "registration", env("DEARPOST_REGISTRATION", office.RegistrationAttested),
 		"attested (the office's app on a real device, signed in with Apple or Google), closed, or open (tests and private offices only)")
 	fs.StringVar(&o.reserved, "reserved-file", env("DEARPOST_RESERVED_FILE", ""), "local file with extra reserved names and people's names, read at start (see the README)")
-	fs.StringVar(&o.push, "push-gateway", env("DEARPOST_PUSH_GATEWAY", ""), "push gateway URL announced to clients")
+	fs.StringVar(&o.push, "push-gateways", env("DEARPOST_PUSH_GATEWAYS", ""), "comma-separated origins of the push gateways this office signals through, e.g. https://push.dearpost.app")
+	fs.StringVar(&o.pushOld, "push-gateway", env("DEARPOST_PUSH_GATEWAY", ""), "deprecated name of -push-gateways")
 	fs.BoolVar(&o.acme, "acme", envBool("DEARPOST_ACME"), "serve HTTPS on :443 with Let's Encrypt certificates for -domains and the -api host")
 	fs.Var(o.peers, "peer", "domain=url: reach the post office of domain at url (private networks and tests); repeatable")
 
@@ -169,6 +171,7 @@ func (o *options) config() (office.Config, error) {
 	if err != nil {
 		return office.Config{}, fmt.Errorf("-cache: %w", err)
 	}
+	gateways, _ := pushGateways(o.push, o.pushOld)
 	cfg := office.Config{
 		Domains:                splitList(o.domains),
 		APIBase:                strings.TrimRight(o.api, "/"),
@@ -176,7 +179,7 @@ func (o *options) config() (office.Config, error) {
 		CacheBytes:             cacheBytes,
 		Registration:           o.registration,
 		ReservedFile:           o.reserved,
-		PushGateway:            o.push,
+		PushGateways:           gateways,
 		Peers:                  o.peers,
 		MaxAddressesPerAccount: o.maxPerAccount,
 		DeviceLimit:            o.deviceLimit,

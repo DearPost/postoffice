@@ -22,6 +22,8 @@ func TestNamesReserved(t *testing.T) {
 		// Mail operations, service names, look-alikes of them.
 		"postmaster": true, "p0stmaster": true, "abuse": true, "admin": true, "adm1n": true,
 		"no-reply": true, "no_reply": true, "noreply": true, "mailer-daemon": true, "support": true,
+		// The example address of the sites and apps.
+		"yourname": true, "your.name": true, "your_name": true, "y0urname": true,
 		// Project names, inside names and made to look like them: folded
 		// characters and separators, doubled letters, swapped neighbours,
 		// "vv" and "cl" for "w" and "d".

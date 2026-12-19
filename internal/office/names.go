@@ -42,11 +42,13 @@ import (
 // rfcNames must reach the operator on every domain (RFC 2142, RFC 5321).
 var rfcNames = []string{"postmaster", "abuse", "hostmaster", "webmaster", "security", "noc"}
 
-// serviceNames are reserved on the office's own domains.
+// serviceNames are reserved on the office's own domains. "yourname" is
+// the example of a person's own address on the sites and in the apps
+// (yourname@writeme.here), so nobody may ever have it.
 var serviceNames = []string{
 	"admin", "administrator", "root", "system", "support", "help", "info",
 	"contact", "team", "staff", "official", "noreply", "no-reply",
-	"mailer-daemon", "bounce", "test",
+	"mailer-daemon", "bounce", "test", "yourname",
 }
 
 // projectNames are reserved on the office's own domains, with variants.

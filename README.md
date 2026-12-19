@@ -30,20 +30,35 @@ This repository also has the push gateway, a separate program (see below).
 
 Not yet: counting reports against every address of one registration account.
 
-## Run
+## Deploy
+
+A post office is one program with one data directory. To run one:
+
+1. Start it with its domains, its public URL and its data directory ([Start](#start)), and run it behind a reverse proxy named with `-trusted-proxy` ([Behind Apache](#behind-apache)), or alone with `-acme`.
+2. Back up its keys and database, and upgrade and restore it as [Data, upgrades and restores](#data-upgrades-and-restores) says.
+3. Reserve the names of the mail server's own mailboxes and of people who should get their own name ([Reserved names file](#reserved-names-file)).
+4. For old email, let the domain's Postfix pass it to the office over LMTP ([Old email over LMTP behind Postfix](#old-email-over-lmtp-behind-postfix)), or make the office the MX with `-smtp-listen`.
+5. For domains hosted for their owners, run the counting resolver ([Resolver for domain checks](#resolver-for-domain-checks)).
+
+### Start
 
 ```bash
 go build ./cmd/postoffice
-./postoffice -domains example.org -api https://post.example.org -data ./data -cache 5GiB
+./postoffice -domains example.org -api https://post.example.org -data ./data -cache 5GiB \
+  -listen 127.0.0.1:8080 -trusted-proxy 127.0.0.1
 ```
+
+Every flag except `-restored`, `-peer` and `-print-header-checks` can also be set with an environment variable: `DEARPOST_` and the flag's name in upper case with `_` for `-`, for example `DEARPOST_DOMAINS`, `DEARPOST_TRUSTED_PROXY` or `DEARPOST_LMTP_LISTEN`. Every answer of the office carries its time in the `Date` and `DearPost-Time` headers, which apps correct their clocks by, so keep the host's clock synchronised.
+
+### Flags
 
 | Flag | Meaning |
 |---|---|
 | `-domains` | Served domains, comma-separated. The first one is primary. |
 | `-api` | Public base URL of this office. |
-| `-listen` | HTTP address behind a reverse proxy (default `:8080`). |
+| `-listen` | HTTP address (default `:8080`). Behind a reverse proxy on the same host, listen on loopback, for example `127.0.0.1:8080`. |
 | `-acme` | Serve HTTPS on :443 with Let's Encrypt instead. |
-| `-data` | Data directory: `domain.key`, `registration.key`, `vrf.key`, `office.secret`, `kt-head`, `postoffice.db`, `hash.key` and `cache.area`. Back up `domain.key`, `registration.key`, `vrf.key`, `office.secret` and `postoffice.db`; never back up the cache or `hash.key`, and never restore `kt-head` from a backup. Without `registration.key` the office no longer recognises the accounts addresses were registered with. |
+| `-data` | Data directory: keys, database and cache. See [Data, upgrades and restores](#data-upgrades-and-restores) for what to back up. |
 | `-cache` | Size of the envelope cache (default `5GiB`, at least `64MiB`). Reserved on disk at start; the office never stores more. It can be raised or lowered between restarts. See [Sizing the cache](#sizing-the-cache). |
 | `-cache-path` | Where the cache file lives, if not in the data directory. |
 | `-sender-share` | Most of the cache one sender address may send in any 7 days (default `0.05`). |
@@ -80,11 +95,13 @@ go build ./cmd/postoffice
 | `-dns-resolver-insecure` | Allow a `-dns-resolver` reached in plaintext over the network. Anyone on that path can then make a hosted domain be suspended or pass to another owner; the office warns at start. |
 | `-dns-resolver-broken-name` | A name whose DNSSEC signatures are deliberately broken, for the probe of the counting resolver (default `dnssec-failed.org`). If it ever stops being broken, no check counts until another such name is set. |
 | `-dns-lookup-resolver` | The lookup resolver: `host[:port]` or `tls://host[:port]`, and it may be reached in plaintext. By default the system resolver. It must not be the same server as `-dns-resolver` (compared after normalising the host and the port); the office also warns at start if `/etc/resolv.conf` names the counting resolver. |
-| `-restored` | Start with this once after any restore, snapshot rollback or copy of `postoffice.db`: it deletes all one-time prekeys, which the office would otherwise hand out a second time. |
+| `-restored` | Start with this once after any restore of `postoffice.db`; see [Data, upgrades and restores](#data-upgrades-and-restores). |
 
-The office creates and migrates `postoffice.db` when it starts, and refuses to start on a database that a newer version migrated: to roll back, restore the database from before the upgrade.
+App Attest keys are judged by what Apple signs into the attestation, not by the app identifier the client names. The key policy of a Mac with System Integrity Protection and full security passes under both identifiers. Under the iPhone app's identifier the office also accepts the key policy of iPhone keys (as in Apple's sample attestation) or none (older systems), and refuses any other policy and any key whose attestation names macOS without the Mac policy, so a Mac without System Integrity Protection cannot register as the iPhone or iPad app (an iPad app on a Mac, a Catalyst build, a decrypted copy). Before launch, check real attestations of iPhone, iPad, the iPad app on a Mac, the Mac app and a Catalyst build against this rule, and of Macs on older macOS versions with System Integrity Protection turned off: if such a Mac attests with neither a key policy nor an OS name, it passes as an older iPhone. The office counts the policies it does not recognise (`unknown_key_policies` in the hourly `registration` log line, `Office.RegistrationStats`) and, separately, keys with neither a policy nor an OS name (`bare_app_attest_keys`); if real devices show up among the unknown ones, `-app-attest-allow-unknown-key-policies` switches the extra rule off while it is fixed.
 
-Old email:
+For a domain to point at this office, publish either `_dearpost._tcp.<domain>` SRV to the office host, or serve `/.well-known/dearpost` on the domain itself (the office answers it at `/.well-known/dearpost?domain=<domain>`). A domain hosted for someone with an address here is added from the app (`/v0/domains`, PROTOCOL.md section 5.3), which shows the TXT and SRV records to publish.
+
+### Old email flags
 
 | Flag | Meaning |
 |---|---|
@@ -108,11 +125,15 @@ Old email:
 | `-oldmail-authserv-id` | Authserv-id of the `Authentication-Results` field the front mail server adds, usually its host name. With it, old email the front server could not hand over for 3 days is bounced to a sender that field shows genuine (SPF passed for the domain of the envelope sender); without it such mail is never bounced. The recipient gets a notice either way. |
 | `-print-header-checks` | Print Postfix `header_checks` that refuse mass mail, and exit. |
 
-Every flag except `-restored` and `-print-header-checks` can also be set with an environment variable, for example `DEARPOST_DOMAINS` or `DEARPOST_LMTP_LISTEN`.
+### Data, upgrades and restores
 
-App Attest keys are judged by what Apple signs into the attestation, not by the app identifier the client names. The key policy of a Mac with System Integrity Protection and full security passes under both identifiers. Under the iPhone app's identifier the office also accepts the key policy of iPhone keys (as in Apple's sample attestation) or none (older systems), and refuses any other policy and any key whose attestation names macOS without the Mac policy, so a Mac without System Integrity Protection cannot register as the iPhone or iPad app (an iPad app on a Mac, a Catalyst build, a decrypted copy). Before launch, check real attestations of iPhone, iPad, the iPad app on a Mac, the Mac app and a Catalyst build against this rule, and of Macs on older macOS versions with System Integrity Protection turned off: if such a Mac attests with neither a key policy nor an OS name, it passes as an older iPhone. The office counts the policies it does not recognise (`unknown_key_policies` in the hourly `registration` log line, `Office.RegistrationStats`) and, separately, keys with neither a policy nor an OS name (`bare_app_attest_keys`); if real devices show up among the unknown ones, `-app-attest-allow-unknown-key-policies` switches the extra rule off while it is fixed.
+The data directory (`-data`) holds `domain.key`, `registration.key`, `vrf.key`, `office.secret`, `kt-head`, `postoffice.db`, `hash.key` and `cache.area` (or `-cache-path`). Back up `domain.key`, `registration.key`, `vrf.key`, `office.secret` and `postoffice.db`. Never back up the cache or `hash.key`, and never restore `kt-head` from a backup. Without `registration.key` the office no longer recognises the accounts addresses were registered with, and a new `vrf.key` needs a new generation of the key transparency log ([Key transparency](#key-transparency)).
 
-For a domain to point at this office, publish either `_dearpost._tcp.<domain>` SRV to the office host, or serve `/.well-known/dearpost` on the domain itself (the office answers it at `/.well-known/dearpost?domain=<domain>`). A domain hosted for someone with an address here is added from the app (`/v0/domains`, PROTOCOL.md section 5.3), which shows the TXT and SRV records to publish.
+The office creates `postoffice.db` at its first start and migrates it at every start. Migrations are named (`0001_initial`, then a block of a hundred per feature: `0200` key transparency, `0300` registration, `0400` push, `0501` to `0507` the envelope cache, `0600` old email, `0700` prekey order), each runs once in its own transaction, and the database keeps the SHA-256 of every migration it applied. The office refuses to start on a database with a migration it does not know, which a newer version wrote, or with one that differs from its own: it never reads tables it does not understand. Upgrades change the database in place, and the cache migrations cannot be undone: to go back to an older release, restore `postoffice.db` from a backup taken before the upgrade and delete `cache.area`. The envelopes the backup knows are then returned to their senders as `lost`, and their apps send them again. Take that backup before upgrading.
+
+After any restore, snapshot rollback or copy of `postoffice.db`, start the office once with `-restored`. It deletes all one-time prekeys, which the restored database would otherwise hand out a second time, and devices upload new ones as they connect. A restore of a database older than the log's last published head also needs a new generation of the key transparency log (`-kt-new-generation`, see [Key transparency](#key-transparency)).
+
+An office upgraded from a version without look-alike skeletons stores them in the background at the first start (about 40 seconds per million addresses on a laptop); until then registration answers `503 unavailable` with `Retry-After`.
 
 ### Behind Apache
 
@@ -146,6 +167,179 @@ With the office listening on loopback (`-listen 127.0.0.1:8080 -trusted-proxy 12
 
 When the office runs in Docker with its port published on loopback (`-p 127.0.0.1:8080:8080`), it sees Apache's connections coming from the gateway of its Docker network: `-trusted-proxy 172.17.0.1` on the default bridge, `127.0.0.1` with `--network host`. Any other proxy is set up the same way: pass `/.well-known/dearpost` and `/v0/` through, allow WebSocket upgrades on `/v0/stream`, append the client's address to `X-Forwarded-For`, allow request bodies of 34 MiB (for nginx, `client_max_body_size 34m`), keep `Content-Length` and turn off its access log for the office.
 
+### Reserved names file
+
+`-reserved-file` adds names the office's own domains never give out, on top of the built-in ones: the role names mail needs (`postmaster`, `abuse`, `hostmaster`, `webmaster`, `security`, `noc`), service names (`admin`, `administrator`, `root`, `system`, `support`, `help`, `info`, `contact`, `team`, `staff`, `official`, `noreply`, `no-reply`, `mailer-daemon`, `bounce`, `test`, and `yourname`, the example address of the sites and apps), the project's names `dearpost`, `writeme` and `fruity` with their look-alikes, and a short list of slurs. It never applies to domains the office hosts for their owners. A name it reserves is refused only to a signed-in, attested request, exactly as an issued name is (`409 name-taken`, see Attested registration above), so nothing tells that a name is listed.
+
+The file is local configuration of the operator: it may hold the names of real people, so keep it out of repositories, images and backups shared with others. The office reads it once at start, so a restart picks up changes. A line it cannot read stops the office with the file's name and the line's number; it never runs on part of the file.
+
+Each line is one of:
+
+- empty, or a comment starting with `#`;
+- `name` or `name@domain`: one name, for example a mailbox on a mail server in front of the office. The domain is ignored;
+- `person: GIVEN1 GIVEN2 ... | FAMILY1 FAMILY2 ...`: one person, with the spellings of their given names before `|` and of their family names after it (transliterations, diminutives, feminine forms). An office with `-registration open` refuses to start with person lines: it has no account to limit refused names by, so anyone could learn the people listed by trying names. List people only with `attested` or `closed` registration.
+
+Names and spellings use letters `a-z`, digits, `.`, `-` and `_`, and have 1 to 32 characters once folded. Upper case is read as lower case. A byte order mark at the start of the file is ignored.
+
+A person line reserves only the main forms of the person's name: each given name G and each family name F alone, G+F and F+G, and I+F and F+I, where I is the first letter of a given name. `person: ivan | sidorov` reserves `ivan`, `sidorov`, `ivan.sidorov`, `sidorov_ivan`, `isidorov`, `i.sidorov` and `sidorov.i`. Names are compared after the folding every reserved name gets: separators dropped, `0`, `1`, `3`, `4`, `5`, `7` read as `o`, `l`, `e`, `a`, `s`, `t`, `i` as `l` and `rn` as `m`, so `iv4n.sidorov` is reserved too.
+
+A form with an initial counts only when the name is written with one. I+F needs a letter first: `isidorov` and `i.sidorov` are reserved, `1sidorov` is not. F+I needs a separator and then a letter at the end: `sidorov.i`, `sidorov_i` and `sidorov-i` are reserved, but `sidorovi`, `sidorov1` and `sidorov.1` are not. A family name with one more letter is often a name of its own (`volkova`, `belovs`), and a digit is how a namesake makes a name their own. The initial is compared as written: `i` and `l` look alike, but for Igor Zubov `i.zubov` is reserved and `l.zubov`, `lzubov` and `zubov.l` stay free for a namesake whose name starts with L. Only `rn` counts as `m`: for Maria Novak, `rn.novak` and `novak.rn` are reserved as well as `m.novak` and `novak.m`. To keep such a form, list it as a name line.
+
+Every other name stays free, so namesakes and strangers keep theirs: `ivan.sidorov2`, `real.ivan.sidorov`, `iv.sidorov`, `ivan.s`, `siddorov`, `anna.sidorova`. List any other form you want to keep as a name line.
+
+A person with G given names, I different initials and F family names makes 2·G·F + 2·I·F + G + F forms; the office refuses a file whose people make more than 1,000,000 together. Forms are kept as 8-byte hashes, and a check is a few lookups however many people are listed: 2 people with 15 given and 10 family spellings each make under 800 forms, about 6 KB.
+
+#### How a listed person gets their own address
+
+The file refuses a listed person their own name as well. To let them register it, run on the office's host when the person is ready to register, with the app at hand:
+
+```bash
+postoffice grant-name marta.kolar@writeme.here
+```
+
+The command prints until when the grant lasts, a one-time code, and a registration link that carries the address and the code:
+
+```
+Code: 3q2-7wAAAAAAAAAAAAAAAA
+Link: https://dearpost.app/register#name=marta.kolar%40writeme.here&grant=3q2-7wAAAAAAAAAAAAAAAA
+```
+
+Give the link to the person, privately. It opens the DearPost app, which registers the address with the code in the request's `grant` (PROTOCOL.md, section 9.1). The address and the code are in the link's fragment, after `#`, which a browser never sends to a web server, so they appear in no server's log.
+
+Only a registration of exactly that address that carries the code passes the reserved file, once, within the time given: 10 minutes unless `-for` says otherwise, at most 7 days. Keep the window short: a grant made only when it is about to be used leaves nothing waiting. Anyone else who asks for the name meanwhile is refused it as before. The public name rules and the account, device and refusal limits still apply. Running the command again for the same address makes a new code and voids the one before. A name without `@domain` is on the first of `-domains`. The command writes the grant to the office's database in `-data` (`DEARPOST_DATA`) and needs the office's `registration.key` there; the office may be running. In Docker, run it in the office's container: `docker exec CONTAINER /postoffice grant-name ...`. The registration uses the grant up, and an unused grant expires. The office keeps only keyed hashes of the address and of the code, and its log says only that a grant was used, never the name or the code.
+
+### Old email over LMTP behind Postfix
+
+When a Postfix server already receives mail for the domain, it stays in front: it keeps its own mailboxes and passes mail for DearPost addresses to the office over LMTP. Its spam filter checks the mail first. The office never stores it in plain text, but Postfix writes every message to its queue on disk before delivering it, and a message for a DearPost address it could not hand over stays there, in plain text, until the office takes it or it ends: up to 3 days while the office defers it, and up to `maximal_queue_lifetime` while the office is down. Keep the Postfix queue (`/var/spool/postfix`) on an encrypted disk, and watch that the office is up. The server's own mailboxes must never depend on the office: if the office is down, mail for them is delivered as usual, and only mail for DearPost addresses waits. Run the office with, for example, `-lmtp-listen 127.0.0.1:2424 -policy-listen 127.0.0.1:2526 -socketmap-listen 127.0.0.1:2527 -milter-listen 127.0.0.1:2528`, and add to Postfix `main.cf`:
+
+```
+# Every domain with DearPost addresses is a virtual mailbox domain,
+# domains with DearPost addresses only included.
+virtual_mailbox_domains = <existing domains>, example.org
+# DearPost addresses are mailboxes of the post office. The office is asked
+# only about recipients the existing maps do not know; while it is down,
+# such recipients get a temporary error.
+virtual_mailbox_maps = <existing maps>, socketmap:inet:127.0.0.1:2527:recipient
+# Mail for the DearPost domains goes to the office over LMTP, but for the
+# server's own mailboxes there. A static map: the transport of a recipient
+# never depends on the office being up.
+transport_maps = <existing maps>, hash:/etc/postfix/dearpost_transport
+# Ask the post office about every recipient while the sender is connected:
+# unknown addresses, old email turned off, forged and automatic senders,
+# the declared size and temporary limits are refused in the SMTP session,
+# by the sender's own server, never by a bounce from this one. If the
+# office does not answer within 3 seconds, the check is skipped at once.
+smtpd_recipient_restrictions = <existing restrictions>, check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
+# Admit the message at the end of data, with its real size, and reserve
+# its room until Postfix hands it over. Keep any existing entries.
+smtpd_end_of_data_restrictions = <existing restrictions>, check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
+# Refuse in the session, before the message is queued, what only the
+# message itself shows (mass mail, a header too large, a header line longer
+# than 998 characters, the real size), when every recipient is a DearPost
+# address. After any existing milter,
+# such as Rspamd; if the office is down or does not answer in time, mail
+# goes on and is judged at LMTP time.
+smtpd_milters = <existing milters>, { inet:127.0.0.1:2528, protocol=6, connect_timeout=5s, command_timeout=5s, content_timeout=15s, default_action=accept }
+# Mail for DearPost addresses waits in the queue while the office is down.
+# The office ends a message Postfix has held for 3 days (see below), so
+# Postfix must keep it longer: never less than 3 days, 5 days is the
+# default. A message still there when this time runs out, because the
+# office was down longer, makes Postfix write a notice of non-delivery to
+# its sender, who may be forged: raise the lifetime, or watch the office.
+maximal_queue_lifetime = 5d
+# Queue ids that are not reused, by which the office knows a message it
+# admitted at the end of data.
+enable_long_queue_ids = yes
+# Pass lines on over LMTP as they came, unfolded. The office refuses a
+# message with a header line longer than 998 characters (RFC 5322); folded
+# by Postfix, such a line could end the header section for the office
+# before fields Postfix and its filters saw.
+lmtp_line_length_limit = 0
+```
+
+`/etc/postfix/dearpost_transport` (run `postmap` on it after every change) names the DearPost domains, and the server's own mailboxes on them with the null entry `:`, which keeps their usual transport:
+
+```
+example.org          lmtp:inet:127.0.0.1:2424
+owner@example.org    :
+```
+
+With `-oldmail-postmaster` set, the socketmap also knows `postmaster@`, `abuse@` and the other role addresses on these domains, and the office passes their mail to that DearPost address. If the front server keeps role addresses on these domains as mailboxes of its own, list them in its existing maps and with `:` in `dearpost_transport`, like its other mailboxes; the existing maps answer first.
+
+Do not put the socketmap into `transport_maps`, not even after the existing maps. Postfix looks up the full address of every recipient in each map before it tries the domain, and defers the message when a map cannot answer: while the office is down, mail for the server's own mailboxes, and for every other domain on the server, would wait too.
+
+Place the policy check after `reject_unauth_destination` and before any `permit` that could match mail from the internet. With these time limits an office that accepts connections but does not answer delays mail for the server's own mailboxes by about 8 seconds a session (the milter's and the policy check's time limits; measured with Postfix 3.7), not by minutes. A session for a DearPost address then waits for Postfix's fixed socketmap time limit of 100 seconds and gets a temporary error; the sender's server retries. A message for a DearPost address and one of the server's own mailboxes together waits as long, about 105 seconds in all, before Postfix accepts it for its own mailbox. Put the names of the front server's own mailboxes on these domains into `-reserved-file`: nobody can register them as DearPost addresses, and the office leaves mail for them to Postfix. The settings in braces need Postfix 3.0 or later. An older Postfix has no default action for a policy service that does not answer: while the office is down it would defer mail for the server's own mailboxes too, so do not use it in front of an office. When smtpd runs chrooted, a unix socket for the milter goes under the chroot: `-milter-listen unix:/var/spool/postfix/dearpost/milter` and `smtpd_milters = unix:/dearpost/milter`, with Postfix in the socket's group.
+
+Check once, and after every change of the configuration, that the office is not in the way of the server's own mail. Stop the office, then send a test message (with `swaks` or any mail client) to one of the server's own mailboxes and one to a DearPost address. The first is delivered at once and `postqueue -p` does not list it; the second is refused with a temporary error during the session, or waits in the queue. Start the office again: the waiting message is delivered within the next queue run (`postqueue -f` delivers it at once).
+
+Over LMTP the office never refuses: Postfix has accepted the message already, and a refusal would make it send a notice of non-delivery, often to a forged sender. It takes every recipient and every sender Postfix accepted, decides at the end of data, and drops what it refuses for good, with the reason in its reply. Mail for an address that was a DearPost address once and is gone is dropped like other refused mail, never bounced, whether or not its sender is authenticated. A recipient that was never a DearPost address, such as one of the server's own mailboxes missing from `dearpost_transport`, gets `451 4.3.0` instead, however long Postfix has held the message: the mail stays in the queue (`postqueue -p` shows the reason) until the route is fixed, or until `maximal_queue_lifetime` ends, when Postfix returns it to its sender. A recipient the policy check admitted at the end of data is not held to the hourly and network limits again; only a full cache can still defer it. A message deferred for a temporary reason waits in the Postfix queue, but once Postfix has held it for 3 days (by the date of the `Received` field Postfix added) it ends: the recipient gets a short notice that an ordinary email could not be delivered, naming the sender's domain only when SPF authenticated it as below and an unknown sender otherwise, and Postfix writes a notice to the sender only if `-oldmail-authserv-id` is set and Postfix's own `Authentication-Results` field shows SPF passing for the domain of the envelope sender. DMARC or DKIM alone never makes it write a notice: they vouch for the `From` field, and a signed message can be sent again with any envelope sender. Configure the front server to add exactly one such field (with Rspamd, the `authentication-results` routine of its `milter_headers` module), and to remove fields that claim its authserv-id from incoming mail; a message with two of them is never bounced. With the milter, a message for DearPost addresses only is refused during the session instead, by the sender's own server. A message for DearPost addresses and ordinary mailboxes together goes on: one reply cannot refuse it for some recipients only. If Postfix serves only DearPost domains, also add the output of `postoffice -print-header-checks` to its `header_checks`; on a server that also has ordinary mailboxes these rules would refuse mass mail for those mailboxes too, so leave them out. Keep Postfix's `message_size_limit` at or below `-oldmail-max-size`.
+
+A domain that hosts only DearPost addresses publishes SPF `v=spf1 -all` and DMARC `p=reject`. A domain that also has ordinary mailboxes publishes SPF for its mail server, DMARC `p=reject`, and is listed in `-oldmail-own-senders`.
+
+### Resolver for domain checks
+
+Hosted domains (PROTOCOL.md section 5.3) are checked through two resolvers.
+
+The **counting resolver** (`-dns-resolver`) answers the only checks that can suspend a domain, bring it back or pass it to another owner: the office's own scheduled checks of a domain it serves or has suspended, and of the claims that wait for a suspended domain. Each of these answers must come from the domain's name servers at the moment of the check. It must never come from a cache that someone else's lookup could have filled: whoever makes a resolver look up a name picks the moment it fetches the record, and can keep a record of theirs in the zone for just that moment. A claimant can do that by pointing the TXT name of a domain of their own at the victim's through a chain of CNAMEs and asking for a check of it, or by answering slowly so that the office gives up while the resolver goes on; a mail server's spam filter looks up names from any mail it receives. So the counting resolver validates DNSSEC and keeps nothing in its cache, and every answer it gives has a TTL of 0. It recurses from the root itself: no `forwarders`, no `forward` or `static-stub` zones, never the host's resolver. It serves the office alone, on the office's loopback, and must not be the resolver of the host, of the container or of a mail server.
+
+**Fresh answers.** A resolver that forwards to another resolver with a cache answers from that cache with a TTL of 0; nothing in its answer shows it. So the office does not take a TTL of 0 as proof: an answer counts only if it is fresh, that is, record for record what the zone's authoritative name servers serve right then. The office asks them itself, after the resolver answers: it walks from the root servers down the referrals to the zone (over TCP, with no cache, following only referrals that go down toward the name, at most 12 referrals and 40 queries a lookup and 3 seconds a query; a server that has not answered within a second does not hold the walk up, as the next one is asked meanwhile, and when none of the name servers given with addresses answers, those given without are looked up and asked) and compares the resolver's answer with theirs: the same chain of CNAMEs and the same records. Two answers that both find no records are the same, NXDOMAIN and NODATA alike, as a zone signed with compact denial of existence (Cloudflare's, for one) answers BIND, which sets the DO bit, NODATA where it answers the walk NXDOMAIN. BIND still does the DNSSEC validation; the walk only shows that what it validated is still what the zone serves. So a record someone kept in a zone for a minute, while they had a cache somewhere on the resolver's path fetch it, counts for nothing once it is gone from the zone, and an answer that differs from the zone's, or that the zone's servers do not confirm, neither passes a claimant nor fails an owner. A check that brings a suspended domain back needs fresh answers but not validated ones: it takes the domain from no one. The walk asks over TCP only, so the office needs outbound TCP to port 53 of the root servers and of the zones' name servers. A zone whose name servers do not answer over TCP (RFC 7766 requires them to) never counts: its domain is never suspended, brought back by the office's own checks or passed to another owner, and its checks are put off and back off (below).
+
+The **lookup resolver** (`-dns-lookup-resolver`, by default the system resolver) answers every lookup that someone with an address here can cause: the checks the app asks for, and the scheduled checks of claims on a domain that nobody holds or that another owner holds. Its answers show what the records look like and activate a domain nobody holds. They never suspend a domain, never count as a failure and never move a claim toward a takeover. A check the owner asks for may bring her suspended domain back at once, but only while nobody else claims the domain: while any other claim of it exists, her check does not bring it back, it only brings the office's own check forward, which decides. Otherwise the office's own check follows within about 20 minutes and decides, and suspends the domain again if her records are not there.
+
+**Runtime proof.** The office believes the counting resolver only while it shows both properties: it answers the root zone's SOA record with the AD bit and a TTL of 0, answers a random name under the root (`dearpost-probe-<random>.`) with NXDOMAIN, the AD bit and an SOA record whose own TTL is 0, and answers SERVFAIL for `-dns-resolver-broken-name`; the office's own walk must also reach the root servers. It probes at start, again every hour while the probe passes and every minute while it fails; a probe that gets no answer, or whose walk fails, keeps the last result, but once the walk has failed in 3 probes in a row the office cannot show any answer fresh, so the result is bad until a walk succeeds again. Each failed walk of a probe logs an error, and so do the change to a bad result and, at info, the walk working again. Each answer that counts must also have a TTL of 0 on every record it used: each CNAME, the records found, or the SOA record of a negative answer (its own TTL, whatever its MINIMUM field says; a negative answer without one never counts), and it must be fresh (above).
+
+**Checks put off.** A check whose answers cannot count changes nothing: the claim keeps its state, its failures and its run of checks toward a takeover, and shows the same problem. It neither passes a claimant nor fails an owner, so it can never suspend anyone. This happens when the counting resolver is not proven, when an answer has a TTL above 0 or is not shown fresh, and when the counting resolver does not answer at all: a lookup that fails is the zone's failure only if the resolver still answers a query for the root zone's SOA record and did not refuse the connection, so a restart of the resolver does not start a claimant's 72 hours again. When the office is the cause (no proof, an answer from a cache, the resolver down, the round out of time), the check is made again in about 15 minutes (a claim in a run, within its slot). When the zone is (its servers serve something else or do not answer the walk, or a lookup fails for now), the claim's checks back off: 15 minutes, then 30, doubling up to the usual wait (a day for a served domain, 6 hours for a suspended one, a slot for a claim waiting for one), and a claim in a run is checked again within its slot at most 3 times in a row; the first check that decides ends it. Every check round that puts checks off logs their number, and `Office.DomainCheckStats` counts them: `Unproven` without the proof, `Cached` for answers with a TTL above 0, `Unfresh` for answers that differ from what the zone's servers serve (a warning: a zone may simply have changed between the two lookups), `WalkFailed` for walks that the zone's servers did not answer over TCP in time, and `Unreachable` when the counting resolver does not answer. All but `Unfresh` log an error, as the operator must act on them: `WalkFailed` for many zones at once means that the office cannot reach name servers over TCP.
+
+**Time and turns.** A check takes at most 30 seconds in all, both lookups, the walks and asking whether the resolver still answers included; an answer not shown fresh ends it at once. Lookups through the lookup resolver, which count for nothing, get 10 seconds. 16 checks run at a time, in rounds of at most 45 seconds a minute. The checks that may count go first, by kind: an owner's check that may bring a suspended domain back while another owner's claim is in a run toward a takeover, so a takeover never beats the owner's restore; the checks of such runs; the claims waiting for a suspended domain to start one; then the checks of the other served and suspended domains. 4 of the 16 workers are kept for them: the scheduled checks of other claims, which anyone with an address can cause, never keep them from their time. Within each kind the checks due are shared out between registration accounts (an address without one counts on its own): the accounts whose last check started longest ago go first, one claim each. The checks of an unverified claim whose zone's servers do not answer back off as above, however young the claim, and an account adds at most 10 claims a day, or `-max-hosted-domains` if that is more (`429 rate-limited` beyond), so removing claims and adding them again does not keep them checked every 15 minutes. `TestFairWithManyAccounts` loads the checks in several ways for 13 hours: accounts each holding 6 claims on zones that never answer the lookups and adding claims as often as allowed, with and without the claimant's own account among them; accounts each holding 9 suspended domains on zones whose name servers never answer the walk, whose checks may count and each hold a worker for the whole check; and that load again on an office with 4 workers, 1 kept, and 64 due claims loaded at a time, where 300 accounts weigh as several thousand do on the real limits. In each, a claimant waiting for a suspended domain gets each of her checks within about a minute of its time, and her run toward the takeover never starts again. Those lookups do take turns: with thousands of such accounts, the first check of a new claim on a domain nobody holds may come some minutes late.
+
+**What a claimant learns.** The walk asks the zone's own name servers, so a claimant who runs them sees when the office checks the claim. A check of a run falls at a random time in the first 5 hours of its 6-hour slot, so each check seen places its slot's start within the 5 hours before it, and after a few the claimant knows the slots, though never the time of the next check within its 5 hours. To pass, the records must therefore be in place at least 5 of every 6 hours for 72 hours. This is accepted. A claimant who does not run the zone's name servers learns less: the app shows a failed check's problem at once, but a check that passes after it, the first of a run, changes nothing the app shows; the failure gives way to the waiting problem at a random time within the following 6 hours, unless a check fails meanwhile. While the counting resolver is not proven, the office's own checks bring no suspended domain back: an owner whose domain someone else claims stays suspended until the operator fixes the resolver (and the domain passes to no one meanwhile); without another claim, a check she asks for brings it back.
+
+The counting resolver is BIND 9.18 or later (start `named -4` on a host without IPv6):
+
+```
+options {
+    directory "/var/cache/bind";
+    listen-on port 5300 { 127.0.0.1; };
+    listen-on-v6 { none; };
+    allow-query { localhost; };
+    recursion yes;
+    dnssec-validation auto;
+    max-cache-ttl 0;
+    max-ncache-ttl 0;
+    stale-answer-enable no;
+    stale-cache-enable no;
+    prefetch 0;
+    synth-from-dnssec no;
+};
+```
+
+Then start the office with `-dns-resolver 127.0.0.1:5300`. With Docker, run the resolver in the office container's network namespace (`docker run --network container:<office> ...`), so that it is on the office's loopback. With these settings BIND 9.18.49 answered all of 84 queries for 28 names (3 rounds, 20 seconds each at most): every positive and negative answer with a TTL of 0 and, in signed zones, the AD bit, and `dnssec-failed.org` with SERVFAIL in 0.5 to 3 seconds. The same queries through BIND with a 5-minute cache gave the same answers, so working without a cache costs nothing in reliability.
+
+Unbound is not supported as the counting resolver. With `cache-max-ttl: 0` and `cache-max-negative-ttl: 0` it keeps nothing, but it does not resolve reliably without its cache: in the same test Unbound 1.17.1 and 1.22.0 left 7 to 17 of the 84 queries unanswered, among them half of those for `dnssec-failed.org`, against 2 with a 5-minute cache. The office notices: its probe fails and no check counts. Unbound, or any other resolver, serves well as the lookup resolver.
+
+`go test ./internal/resolver -run TestRealResolvers` runs BIND and Unbound in Docker, with and without a cache, against a test name server, and checks that without a cache no other lookup leaves anything a later one is answered from (chains of 1, 9 and 12 CNAMEs, and a chain answered too slowly for the office), and that every answer has a TTL of 0. It also runs two setups with a cache that a TTL alone did not show: BIND without a cache forwarding to BIND with one, which answers from that cache with a TTL of 0, and BIND keeping negative answers for at least 90 seconds (`min-ncache-ttl 90`) from a zone whose SOA MINIMUM is 0, which a negative TTL taken as the lower of the SOA record's TTL and its MINIMUM would show as 0. After the zone changes, the answers of these two are not shown fresh, while those of BIND and Unbound without a cache are, with the new records. With `DEARPOST_DOCKER_INTERNET=1` it also runs the probe, with a walk from the real root servers: it passes for BIND without a cache and fails for BIND and Unbound with a cache and for BIND with a negative cache. BIND forwarding to a cache may pass it, which is why answers must also be shown fresh. Lookups of real names through BIND without a cache are shown fresh.
+
+### Docker
+
+The image is built from the directory that holds both this repository and `protocol`:
+
+```bash
+docker build -f postoffice/Dockerfile -t dearpost/postoffice .
+docker run -v dearpost:/var/lib/dearpost -p 127.0.0.1:8080:8080 dearpost/postoffice \
+  -domains example.org -api https://post.example.org -trusted-proxy 172.17.0.1
+
+docker build -f postoffice/Dockerfile.pushgateway -t dearpost/pushgateway .
+docker volume create dearpost-push
+docker run --rm -v dearpost-push:/var/lib/dearpost-push dearpost/pushgateway -init
+docker run -v dearpost-push:/var/lib/dearpost-push -v ./secrets:/secrets:ro -p 127.0.0.1:8080:8080 dearpost/pushgateway \
+  -url https://push.example.org -client-ip-header X-Real-IP -trusted-proxies 172.17.0.1 \
+  -apns-key /secrets/AuthKey.p8 -apns-key-id ABC123DEFG -apns-team-id TEAM123456 -apns-topics app.example.ios
+```
+
+Both ports are published on the loopback address only, for a reverse proxy on the same host; clients must not reach the office or the gateway around the proxy. A container sees the proxy's requests coming from the gateway address of its Docker network, 172.17.0.1 on the default bridge, which `-trusted-proxy` names; with `--network host` it is 127.0.0.1. The office's data lives in the named volume `dearpost`; back up what [Data, upgrades and restores](#data-upgrades-and-restores) lists. The gateway's secrets live in the named volume `dearpost-push`; back it up. The image declares no anonymous volume, so a container started without the volume fails at once instead of running with keys that vanish with it.
+
+The image runs without root, so mail services listen on high ports inside the container (by convention LMTP 2424, SMTP 2525, policy 2526, socketmap 2527, milter 2528); map port 25 of the host to 2525 when the office itself is the MX. A front Postfix on the host reaches the container's published ports on loopback; list the Docker bridge network in `-trusted` if the office sees its requests from there.
+
 ### Sizing the cache
 
 Make the cache about 4 times what your busiest peer post office sends you in a week. A share counts every letter for its 7 days, even one picked up at once, so one other post office may send 1/4 of the cache per week; a smaller cache slows down a busy peer whose letters are read at once. The space letters leave counts as free again at the next full hour, so leave about an hour of all inbound traffic on top. The share flags (`-sender-share`, `-domain-share`, `-remote-share`) stay as they are unless you know your peers. A large cache also makes the one remaining signal costly: a group of senders that keeps a quiet office's cache full learns, to the hour, when letters leave it (PROTOCOL.md, section 13.4).
@@ -158,15 +352,13 @@ The charges of the shares take one database row per party and per hour in which 
 
 - `/healthz` answers 200 while the process can serve; `/readyz` answers 503 while the office shuts down or when the cache can no longer be written safely. Both are also on the public listener.
 - `/metrics` (only on `-metrics-listen`) has aggregate counters in Prometheus format: envelopes received, forwarded, refused (by the limit that was hit) and answered as repeats of letters accepted before, uploads, returns, cache usage (held, charged to shares, and freed since the top of the hour), memory by pool (`dearpost_memory_in_use_bytes{pool="senders"|"pickups"|"returns"|"unauthenticated"}`), the database writer (`dearpost_writer_p999_seconds`, the answer step it sets in `dearpost_answer_step_seconds`, and `dearpost_ack_batches_total`), requests by route and status class. No addresses, no IP addresses, no per-sender or per-domain figures, nothing per user. Alert on `dearpost_returns_oldest_pending_seconds` above a day or two: another post office has not taken returns for that long, and they are given up after 7 days (`dearpost_returns_given_up_total`).
+- The office logs no client IP addresses, and keeps none. Its HTTP servers drop the lines the standard library would write with a client's address (TLS handshake errors, handler panics), and the office logs a panic itself with its route and stack only. Keep the reverse proxy's logs free of them too ([Behind Apache](#behind-apache)).
 - On `SIGTERM` the office stops accepting, closes open streams so devices reconnect elsewhere or later, finishes the writes in flight and closes the database.
 - The cache file holds only sealed bodies, each under its own key that lives in the database. If the file is lost, the office starts with an empty cache and the senders of the lost letters get a return and send again.
 - Two offices cannot share one database: the second refuses to start, even with another `-cache-path`.
 - Accepted envelopes survive a power cut: commits reach the disk before the office answers. On macOS this takes `F_FULLFSYNC`, which the office uses; macOS is still meant for development, Linux for production. Other systems are refused at start, because the cache cannot be reserved there.
 - `hash.key` (mode 0600, next to the database) keys the hashes under which the office keeps charges, repeat tags and finished uploads, so that a copy of the database alone cannot test them against addresses. Leave it out of backups. If it is lost, the office makes a new one: shares start empty, letters sent before are no longer recognised as repeats, and nothing else changes.
-- Upgrades change the database in place, and the cache migrations (`0501` to `0507`) cannot be undone. To go back to an older release, restore `postoffice.db` from a backup taken before the upgrade and delete `cache.area`: the envelopes the backup knows are returned to their senders as `lost`, and their apps send them again. Take that backup before upgrading.
 - The protocol is at v0 and not deployed. Inbox pages and streams list envelopes over 64 KiB by id and size, to be fetched in ranges; clients from before that change do not understand such items. A delivery between post offices names the SHA-256 of its envelope and may carry meta of up to 4 KiB beside it; a post office from before these changes gets 400 from this one, and answers 400 to a delivery with meta.
-
-An office upgraded from a version without look-alike skeletons stores them in the background at the first start (about 40 seconds per million addresses on a laptop); until then registration answers `503 unavailable` with `Retry-After`.
 
 ### Push signals
 
@@ -334,178 +526,6 @@ What the bounds leave:
 - A key a post office stopped using stays accepted for up to 7 days (see above); whoever holds it can spend only that post office's limits.
 - A post office that changes its key a third time within 7 days, or whose domain someone took over for two changes it has not undone, waits for its new key to be accepted until 7 days after the first change; its past keys keep working meanwhile. Changes undone by taking a past key back do not count, so an office that takes its own key back after a takeover may change its key again at once, and whoever holds the domain may change its key without limit as long as each change is undone. Going back to a key also drops the keys made after it, including one the office moved to after a takeover: whoever holds the domain and a key of its own from before that move can have the office's new key refused at once; the office's key from before the takeover stays accepted for its 7 days.
 - On a new instance, anyone who sends 100 handles of another master secret before any of the instance's own arrive raises the warning about `handles.key`; it is a log line, and changes nothing.
-
-## Reserved names file
-
-`-reserved-file` adds names the office's own domains never give out, on top of the built-in ones. It never applies to domains the office hosts for their owners. A name it reserves is refused only to a signed-in, attested request, exactly as an issued name is (`409 name-taken`, see Attested registration above), so nothing tells that a name is listed.
-
-The file is local configuration of the operator: it may hold the names of real people, so keep it out of repositories, images and backups shared with others. The office reads it once at start, so a restart picks up changes. A line it cannot read stops the office with the file's name and the line's number; it never runs on part of the file.
-
-Each line is one of:
-
-- empty, or a comment starting with `#`;
-- `name` or `name@domain`: one name, for example a mailbox on a mail server in front of the office. The domain is ignored;
-- `person: GIVEN1 GIVEN2 ... | FAMILY1 FAMILY2 ...`: one person, with the spellings of their given names before `|` and of their family names after it (transliterations, diminutives, feminine forms). An office with `-registration open` refuses to start with person lines: it has no account to limit refused names by, so anyone could learn the people listed by trying names. List people only with `attested` or `closed` registration.
-
-Names and spellings use letters `a-z`, digits, `.`, `-` and `_`, and have 1 to 32 characters once folded. Upper case is read as lower case. A byte order mark at the start of the file is ignored.
-
-A person line reserves only the main forms of the person's name: each given name G and each family name F alone, G+F and F+G, and I+F and F+I, where I is the first letter of a given name. `person: ivan | sidorov` reserves `ivan`, `sidorov`, `ivan.sidorov`, `sidorov_ivan`, `isidorov`, `i.sidorov` and `sidorov.i`. Names are compared after the folding every reserved name gets: separators dropped, `0`, `1`, `3`, `4`, `5`, `7` read as `o`, `l`, `e`, `a`, `s`, `t`, `i` as `l` and `rn` as `m`, so `iv4n.sidorov` is reserved too.
-
-A form with an initial counts only when the name is written with one. I+F needs a letter first: `isidorov` and `i.sidorov` are reserved, `1sidorov` is not. F+I needs a separator and then a letter at the end: `sidorov.i`, `sidorov_i` and `sidorov-i` are reserved, but `sidorovi`, `sidorov1` and `sidorov.1` are not. A family name with one more letter is often a name of its own (`volkova`, `belovs`), and a digit is how a namesake makes a name their own. The initial is compared as written: `i` and `l` look alike, but for Igor Zubov `i.zubov` is reserved and `l.zubov`, `lzubov` and `zubov.l` stay free for a namesake whose name starts with L. Only `rn` counts as `m`: for Maria Novak, `rn.novak` and `novak.rn` are reserved as well as `m.novak` and `novak.m`. To keep such a form, list it as a name line.
-
-Every other name stays free, so namesakes and strangers keep theirs: `ivan.sidorov2`, `real.ivan.sidorov`, `iv.sidorov`, `ivan.s`, `siddorov`, `anna.sidorova`. List any other form you want to keep as a name line.
-
-A person with G given names, I different initials and F family names makes 2·G·F + 2·I·F + G + F forms; the office refuses a file whose people make more than 1,000,000 together. Forms are kept as 8-byte hashes, and a check is a few lookups however many people are listed: 2 people with 15 given and 10 family spellings each make under 800 forms, about 6 KB.
-
-### How a listed person gets their own address
-
-The file refuses a listed person their own name as well. To let them register it, run on the office's host when the person is ready to register, with the app at hand:
-
-```bash
-postoffice grant-name marta.kolar@writeme.here
-```
-
-The command prints until when the grant lasts, a one-time code, and a registration link that carries the address and the code:
-
-```
-Code: 3q2-7wAAAAAAAAAAAAAAAA
-Link: https://dearpost.app/register#name=marta.kolar%40writeme.here&grant=3q2-7wAAAAAAAAAAAAAAAA
-```
-
-Give the link to the person, privately. It opens the DearPost app, which registers the address with the code in the request's `grant` (PROTOCOL.md, section 9.1). The address and the code are in the link's fragment, after `#`, which a browser never sends to a web server, so they appear in no server's log.
-
-Only a registration of exactly that address that carries the code passes the reserved file, once, within the time given: 10 minutes unless `-for` says otherwise, at most 7 days. Keep the window short: a grant made only when it is about to be used leaves nothing waiting. Anyone else who asks for the name meanwhile is refused it as before. The public name rules and the account, device and refusal limits still apply. Running the command again for the same address makes a new code and voids the one before. A name without `@domain` is on the first of `-domains`. The command writes the grant to the office's database in `-data` (`DEARPOST_DATA`) and needs the office's `registration.key` there; the office may be running. In Docker, run it in the office's container: `docker exec CONTAINER /postoffice grant-name ...`. The registration uses the grant up, and an unused grant expires. The office keeps only keyed hashes of the address and of the code, and its log says only that a grant was used, never the name or the code.
-
-## Resolver for domain checks
-
-Hosted domains (PROTOCOL.md section 5.3) are checked through two resolvers.
-
-The **counting resolver** (`-dns-resolver`) answers the only checks that can suspend a domain, bring it back or pass it to another owner: the office's own scheduled checks of a domain it serves or has suspended, and of the claims that wait for a suspended domain. Each of these answers must come from the domain's name servers at the moment of the check. It must never come from a cache that someone else's lookup could have filled: whoever makes a resolver look up a name picks the moment it fetches the record, and can keep a record of theirs in the zone for just that moment. A claimant can do that by pointing the TXT name of a domain of their own at the victim's through a chain of CNAMEs and asking for a check of it, or by answering slowly so that the office gives up while the resolver goes on; a mail server's spam filter looks up names from any mail it receives. So the counting resolver validates DNSSEC and keeps nothing in its cache, and every answer it gives has a TTL of 0. It recurses from the root itself: no `forwarders`, no `forward` or `static-stub` zones, never the host's resolver. It serves the office alone, on the office's loopback, and must not be the resolver of the host, of the container or of a mail server.
-
-**Fresh answers.** A resolver that forwards to another resolver with a cache answers from that cache with a TTL of 0; nothing in its answer shows it. So the office does not take a TTL of 0 as proof: an answer counts only if it is fresh, that is, record for record what the zone's authoritative name servers serve right then. The office asks them itself, after the resolver answers: it walks from the root servers down the referrals to the zone (over TCP, with no cache, following only referrals that go down toward the name, at most 12 referrals and 40 queries a lookup and 3 seconds a query; a server that has not answered within a second does not hold the walk up, as the next one is asked meanwhile, and when none of the name servers given with addresses answers, those given without are looked up and asked) and compares the resolver's answer with theirs: the same chain of CNAMEs and the same records. Two answers that both find no records are the same, NXDOMAIN and NODATA alike, as a zone signed with compact denial of existence (Cloudflare's, for one) answers BIND, which sets the DO bit, NODATA where it answers the walk NXDOMAIN. BIND still does the DNSSEC validation; the walk only shows that what it validated is still what the zone serves. So a record someone kept in a zone for a minute, while they had a cache somewhere on the resolver's path fetch it, counts for nothing once it is gone from the zone, and an answer that differs from the zone's, or that the zone's servers do not confirm, neither passes a claimant nor fails an owner. A check that brings a suspended domain back needs fresh answers but not validated ones: it takes the domain from no one. The walk asks over TCP only, so the office needs outbound TCP to port 53 of the root servers and of the zones' name servers. A zone whose name servers do not answer over TCP (RFC 7766 requires them to) never counts: its domain is never suspended, brought back by the office's own checks or passed to another owner, and its checks are put off and back off (below).
-
-The **lookup resolver** (`-dns-lookup-resolver`, by default the system resolver) answers every lookup that someone with an address here can cause: the checks the app asks for, and the scheduled checks of claims on a domain that nobody holds or that another owner holds. Its answers show what the records look like and activate a domain nobody holds. They never suspend a domain, never count as a failure and never move a claim toward a takeover. A check the owner asks for may bring her suspended domain back at once, but only while nobody else claims the domain: while any other claim of it exists, her check does not bring it back, it only brings the office's own check forward, which decides. Otherwise the office's own check follows within about 20 minutes and decides, and suspends the domain again if her records are not there.
-
-**Runtime proof.** The office believes the counting resolver only while it shows both properties: it answers the root zone's SOA record with the AD bit and a TTL of 0, answers a random name under the root (`dearpost-probe-<random>.`) with NXDOMAIN, the AD bit and an SOA record whose own TTL is 0, and answers SERVFAIL for `-dns-resolver-broken-name`; the office's own walk must also reach the root servers. It probes at start, again every hour while the probe passes and every minute while it fails; a probe that gets no answer, or whose walk fails, keeps the last result, but once the walk has failed in 3 probes in a row the office cannot show any answer fresh, so the result is bad until a walk succeeds again. Each failed walk of a probe logs an error, and so do the change to a bad result and, at info, the walk working again. Each answer that counts must also have a TTL of 0 on every record it used: each CNAME, the records found, or the SOA record of a negative answer (its own TTL, whatever its MINIMUM field says; a negative answer without one never counts), and it must be fresh (above).
-
-**Checks put off.** A check whose answers cannot count changes nothing: the claim keeps its state, its failures and its run of checks toward a takeover, and shows the same problem. It neither passes a claimant nor fails an owner, so it can never suspend anyone. This happens when the counting resolver is not proven, when an answer has a TTL above 0 or is not shown fresh, and when the counting resolver does not answer at all: a lookup that fails is the zone's failure only if the resolver still answers a query for the root zone's SOA record and did not refuse the connection, so a restart of the resolver does not start a claimant's 72 hours again. When the office is the cause (no proof, an answer from a cache, the resolver down, the round out of time), the check is made again in about 15 minutes (a claim in a run, within its slot). When the zone is (its servers serve something else or do not answer the walk, or a lookup fails for now), the claim's checks back off: 15 minutes, then 30, doubling up to the usual wait (a day for a served domain, 6 hours for a suspended one, a slot for a claim waiting for one), and a claim in a run is checked again within its slot at most 3 times in a row; the first check that decides ends it. Every check round that puts checks off logs their number, and `Office.DomainCheckStats` counts them: `Unproven` without the proof, `Cached` for answers with a TTL above 0, `Unfresh` for answers that differ from what the zone's servers serve (a warning: a zone may simply have changed between the two lookups), `WalkFailed` for walks that the zone's servers did not answer over TCP in time, and `Unreachable` when the counting resolver does not answer. All but `Unfresh` log an error, as the operator must act on them: `WalkFailed` for many zones at once means that the office cannot reach name servers over TCP.
-
-**Time and turns.** A check takes at most 30 seconds in all, both lookups, the walks and asking whether the resolver still answers included; an answer not shown fresh ends it at once. Lookups through the lookup resolver, which count for nothing, get 10 seconds. 16 checks run at a time, in rounds of at most 45 seconds a minute. The checks that may count go first, by kind: an owner's check that may bring a suspended domain back while another owner's claim is in a run toward a takeover, so a takeover never beats the owner's restore; the checks of such runs; the claims waiting for a suspended domain to start one; then the checks of the other served and suspended domains. 4 of the 16 workers are kept for them: the scheduled checks of other claims, which anyone with an address can cause, never keep them from their time. Within each kind the checks due are shared out between registration accounts (an address without one counts on its own): the accounts whose last check started longest ago go first, one claim each. The checks of an unverified claim whose zone's servers do not answer back off as above, however young the claim, and an account adds at most 10 claims a day, or `-max-hosted-domains` if that is more (`429 rate-limited` beyond), so removing claims and adding them again does not keep them checked every 15 minutes. `TestFairWithManyAccounts` loads the checks in several ways for 13 hours: accounts each holding 6 claims on zones that never answer the lookups and adding claims as often as allowed, with and without the claimant's own account among them; accounts each holding 9 suspended domains on zones whose name servers never answer the walk, whose checks may count and each hold a worker for the whole check; and that load again on an office with 4 workers, 1 kept, and 64 due claims loaded at a time, where 300 accounts weigh as several thousand do on the real limits. In each, a claimant waiting for a suspended domain gets each of her checks within about a minute of its time, and her run toward the takeover never starts again. Those lookups do take turns: with thousands of such accounts, the first check of a new claim on a domain nobody holds may come some minutes late.
-
-**What a claimant learns.** The walk asks the zone's own name servers, so a claimant who runs them sees when the office checks the claim. A check of a run falls at a random time in the first 5 hours of its 6-hour slot, so each check seen places its slot's start within the 5 hours before it, and after a few the claimant knows the slots, though never the time of the next check within its 5 hours. To pass, the records must therefore be in place at least 5 of every 6 hours for 72 hours. This is accepted. A claimant who does not run the zone's name servers learns less: the app shows a failed check's problem at once, but a check that passes after it, the first of a run, changes nothing the app shows; the failure gives way to the waiting problem at a random time within the following 6 hours, unless a check fails meanwhile. While the counting resolver is not proven, the office's own checks bring no suspended domain back: an owner whose domain someone else claims stays suspended until the operator fixes the resolver (and the domain passes to no one meanwhile); without another claim, a check she asks for brings it back.
-
-The counting resolver is BIND 9.18 or later (start `named -4` on a host without IPv6):
-
-```
-options {
-    directory "/var/cache/bind";
-    listen-on port 5300 { 127.0.0.1; };
-    listen-on-v6 { none; };
-    allow-query { localhost; };
-    recursion yes;
-    dnssec-validation auto;
-    max-cache-ttl 0;
-    max-ncache-ttl 0;
-    stale-answer-enable no;
-    stale-cache-enable no;
-    prefetch 0;
-    synth-from-dnssec no;
-};
-```
-
-Then start the office with `-dns-resolver 127.0.0.1:5300`. With Docker, run the resolver in the office container's network namespace (`docker run --network container:<office> ...`), so that it is on the office's loopback. With these settings BIND 9.18.49 answered all of 84 queries for 28 names (3 rounds, 20 seconds each at most): every positive and negative answer with a TTL of 0 and, in signed zones, the AD bit, and `dnssec-failed.org` with SERVFAIL in 0.5 to 3 seconds. The same queries through BIND with a 5-minute cache gave the same answers, so working without a cache costs nothing in reliability.
-
-Unbound is not supported as the counting resolver. With `cache-max-ttl: 0` and `cache-max-negative-ttl: 0` it keeps nothing, but it does not resolve reliably without its cache: in the same test Unbound 1.17.1 and 1.22.0 left 7 to 17 of the 84 queries unanswered, among them half of those for `dnssec-failed.org`, against 2 with a 5-minute cache. The office notices: its probe fails and no check counts. Unbound, or any other resolver, serves well as the lookup resolver.
-
-`go test ./internal/resolver -run TestRealResolvers` runs BIND and Unbound in Docker, with and without a cache, against a test name server, and checks that without a cache no other lookup leaves anything a later one is answered from (chains of 1, 9 and 12 CNAMEs, and a chain answered too slowly for the office), and that every answer has a TTL of 0. It also runs two setups with a cache that a TTL alone did not show: BIND without a cache forwarding to BIND with one, which answers from that cache with a TTL of 0, and BIND keeping negative answers for at least 90 seconds (`min-ncache-ttl 90`) from a zone whose SOA MINIMUM is 0, which a negative TTL taken as the lower of the SOA record's TTL and its MINIMUM would show as 0. After the zone changes, the answers of these two are not shown fresh, while those of BIND and Unbound without a cache are, with the new records. With `DEARPOST_DOCKER_INTERNET=1` it also runs the probe, with a walk from the real root servers: it passes for BIND without a cache and fails for BIND and Unbound with a cache and for BIND with a negative cache. BIND forwarding to a cache may pass it, which is why answers must also be shown fresh. Lookups of real names through BIND without a cache are shown fresh.
-
-## Old email behind Postfix
-
-When a Postfix server already receives mail for the domain, it stays in front: it keeps its own mailboxes and passes mail for DearPost addresses to the office over LMTP. Its spam filter checks the mail first. The office never stores it in plain text, but Postfix writes every message to its queue on disk before delivering it, and a message for a DearPost address it could not hand over stays there, in plain text, until the office takes it or it ends: up to 3 days while the office defers it, and up to `maximal_queue_lifetime` while the office is down. Keep the Postfix queue (`/var/spool/postfix`) on an encrypted disk, and watch that the office is up. The server's own mailboxes must never depend on the office: if the office is down, mail for them is delivered as usual, and only mail for DearPost addresses waits. Run the office with, for example, `-lmtp-listen 127.0.0.1:2424 -policy-listen 127.0.0.1:2526 -socketmap-listen 127.0.0.1:2527 -milter-listen 127.0.0.1:2528`, and add to Postfix `main.cf`:
-
-```
-# Every domain with DearPost addresses is a virtual mailbox domain,
-# domains with DearPost addresses only included.
-virtual_mailbox_domains = <existing domains>, example.org
-# DearPost addresses are mailboxes of the post office. The office is asked
-# only about recipients the existing maps do not know; while it is down,
-# such recipients get a temporary error.
-virtual_mailbox_maps = <existing maps>, socketmap:inet:127.0.0.1:2527:recipient
-# Mail for the DearPost domains goes to the office over LMTP, but for the
-# server's own mailboxes there. A static map: the transport of a recipient
-# never depends on the office being up.
-transport_maps = <existing maps>, hash:/etc/postfix/dearpost_transport
-# Ask the post office about every recipient while the sender is connected:
-# unknown addresses, old email turned off, forged and automatic senders,
-# the declared size and temporary limits are refused in the SMTP session,
-# by the sender's own server, never by a bounce from this one. If the
-# office does not answer within 3 seconds, the check is skipped at once.
-smtpd_recipient_restrictions = <existing restrictions>, check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
-# Admit the message at the end of data, with its real size, and reserve
-# its room until Postfix hands it over. Keep any existing entries.
-smtpd_end_of_data_restrictions = <existing restrictions>, check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
-# Refuse in the session, before the message is queued, what only the
-# message itself shows (mass mail, a header too large, a header line longer
-# than 998 characters, the real size), when every recipient is a DearPost
-# address. After any existing milter,
-# such as Rspamd; if the office is down or does not answer in time, mail
-# goes on and is judged at LMTP time.
-smtpd_milters = <existing milters>, { inet:127.0.0.1:2528, protocol=6, connect_timeout=5s, command_timeout=5s, content_timeout=15s, default_action=accept }
-# Mail for DearPost addresses waits in the queue while the office is down.
-# The office ends a message Postfix has held for 3 days (see below), so
-# Postfix must keep it longer: never less than 3 days, 5 days is the
-# default. A message still there when this time runs out, because the
-# office was down longer, makes Postfix write a notice of non-delivery to
-# its sender, who may be forged: raise the lifetime, or watch the office.
-maximal_queue_lifetime = 5d
-# Queue ids that are not reused, by which the office knows a message it
-# admitted at the end of data.
-enable_long_queue_ids = yes
-# Pass lines on over LMTP as they came, unfolded. The office refuses a
-# message with a header line longer than 998 characters (RFC 5322); folded
-# by Postfix, such a line could end the header section for the office
-# before fields Postfix and its filters saw.
-lmtp_line_length_limit = 0
-```
-
-`/etc/postfix/dearpost_transport` (run `postmap` on it after every change) names the DearPost domains, and the server's own mailboxes on them with the null entry `:`, which keeps their usual transport:
-
-```
-example.org          lmtp:inet:127.0.0.1:2424
-owner@example.org    :
-```
-
-With `-oldmail-postmaster` set, the socketmap also knows `postmaster@`, `abuse@` and the other role addresses on these domains, and the office passes their mail to that DearPost address. If the front server keeps role addresses on these domains as mailboxes of its own, list them in its existing maps and with `:` in `dearpost_transport`, like its other mailboxes; the existing maps answer first.
-
-Do not put the socketmap into `transport_maps`, not even after the existing maps. Postfix looks up the full address of every recipient in each map before it tries the domain, and defers the message when a map cannot answer: while the office is down, mail for the server's own mailboxes, and for every other domain on the server, would wait too.
-
-Place the policy check after `reject_unauth_destination` and before any `permit` that could match mail from the internet. With these time limits an office that accepts connections but does not answer delays mail for the server's own mailboxes by about 8 seconds a session (the milter's and the policy check's time limits; measured with Postfix 3.7), not by minutes. A session for a DearPost address then waits for Postfix's fixed socketmap time limit of 100 seconds and gets a temporary error; the sender's server retries. A message for a DearPost address and one of the server's own mailboxes together waits as long, about 105 seconds in all, before Postfix accepts it for its own mailbox. Put the names of the front server's own mailboxes on these domains into `-reserved-file`: nobody can register them as DearPost addresses, and the office leaves mail for them to Postfix. The settings in braces need Postfix 3.0 or later. An older Postfix has no default action for a policy service that does not answer: while the office is down it would defer mail for the server's own mailboxes too, so do not use it in front of an office. When smtpd runs chrooted, a unix socket for the milter goes under the chroot: `-milter-listen unix:/var/spool/postfix/dearpost/milter` and `smtpd_milters = unix:/dearpost/milter`, with Postfix in the socket's group.
-
-Check once, and after every change of the configuration, that the office is not in the way of the server's own mail. Stop the office, then send a test message (with `swaks` or any mail client) to one of the server's own mailboxes and one to a DearPost address. The first is delivered at once and `postqueue -p` does not list it; the second is refused with a temporary error during the session, or waits in the queue. Start the office again: the waiting message is delivered within the next queue run (`postqueue -f` delivers it at once).
-
-Over LMTP the office never refuses: Postfix has accepted the message already, and a refusal would make it send a notice of non-delivery, often to a forged sender. It takes every recipient and every sender Postfix accepted, decides at the end of data, and drops what it refuses for good, with the reason in its reply. Mail for an address that was a DearPost address once and is gone is dropped like other refused mail, never bounced, whether or not its sender is authenticated. A recipient that was never a DearPost address, such as one of the server's own mailboxes missing from `dearpost_transport`, gets `451 4.3.0` instead, however long Postfix has held the message: the mail stays in the queue (`postqueue -p` shows the reason) until the route is fixed, or until `maximal_queue_lifetime` ends, when Postfix returns it to its sender. A recipient the policy check admitted at the end of data is not held to the hourly and network limits again; only a full cache can still defer it. A message deferred for a temporary reason waits in the Postfix queue, but once Postfix has held it for 3 days (by the date of the `Received` field Postfix added) it ends: the recipient gets a short notice that an ordinary email could not be delivered, naming the sender's domain only when SPF authenticated it as below and an unknown sender otherwise, and Postfix writes a notice to the sender only if `-oldmail-authserv-id` is set and Postfix's own `Authentication-Results` field shows SPF passing for the domain of the envelope sender. DMARC or DKIM alone never makes it write a notice: they vouch for the `From` field, and a signed message can be sent again with any envelope sender. Configure the front server to add exactly one such field (with Rspamd, the `authentication-results` routine of its `milter_headers` module), and to remove fields that claim its authserv-id from incoming mail; a message with two of them is never bounced. With the milter, a message for DearPost addresses only is refused during the session instead, by the sender's own server. A message for DearPost addresses and ordinary mailboxes together goes on: one reply cannot refuse it for some recipients only. If Postfix serves only DearPost domains, also add the output of `postoffice -print-header-checks` to its `header_checks`; on a server that also has ordinary mailboxes these rules would refuse mass mail for those mailboxes too, so leave them out. Keep Postfix's `message_size_limit` at or below `-oldmail-max-size`.
-
-A domain that hosts only DearPost addresses publishes SPF `v=spf1 -all` and DMARC `p=reject`. A domain that also has ordinary mailboxes publishes SPF for its mail server, DMARC `p=reject`, and is listed in `-oldmail-own-senders`.
-
-## Docker
-
-The image is built from the directory that holds both this repository and `protocol`:
-
-```bash
-docker build -f postoffice/Dockerfile -t dearpost/postoffice .
-docker run -v dearpost:/var/lib/dearpost -p 8080:8080 dearpost/postoffice -domains example.org -api https://post.example.org
-
-docker build -f postoffice/Dockerfile.pushgateway -t dearpost/pushgateway .
-docker volume create dearpost-push
-docker run --rm -v dearpost-push:/var/lib/dearpost-push dearpost/pushgateway -init
-docker run -v dearpost-push:/var/lib/dearpost-push -v ./secrets:/secrets:ro -p 127.0.0.1:8080:8080 dearpost/pushgateway \
-  -url https://push.example.org -client-ip-header X-Real-IP -trusted-proxies 172.17.0.1 \
-  -apns-key /secrets/AuthKey.p8 -apns-key-id ABC123DEFG -apns-team-id TEAM123456 -apns-topics app.example.ios
-```
-
-The port is published on the loopback address only, for a reverse proxy on the same host; clients must not reach the gateway around the proxy. The container sees the proxy's requests coming from the gateway address of its Docker network, 172.17.0.1 on the default bridge; with `--network host` it is 127.0.0.1. The gateway's secrets live in the named volume `dearpost-push`; back it up. The image declares no anonymous volume, so a container started without the volume fails at once instead of running with keys that vanish with it.
-
-The image runs without root, so mail services listen on high ports inside the container (by convention LMTP 2424, SMTP 2525, policy 2526, socketmap 2527, milter 2528); map port 25 of the host to 2525 when the office itself is the MX. A front Postfix on the host reaches the container's published ports on loopback; list the Docker bridge network in `-trusted` if the office sees its requests from there.
 
 ## Test
 

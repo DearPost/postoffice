@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -256,4 +257,66 @@ func TestStepCountsFromBodyEnd(t *testing.T) {
 	if status != http.StatusAccepted || took < step || took > step+step/2 {
 		t.Fatalf("answered %d %s %v after the body's end, want one step", status, code, took)
 	}
+}
+
+// headerTransport keeps the status and headers of the last answer.
+type headerTransport struct {
+	mu     sync.Mutex
+	status int
+	header http.Header
+}
+
+func (h *headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil {
+		h.mu.Lock()
+		h.status, h.header = resp.StatusCode, resp.Header.Clone()
+		h.mu.Unlock()
+	}
+	return resp, err
+}
+
+// Every answer carries the office's time in Date and DearPost-Time, from
+// the clock it checks requests with, also an error and a refusal before
+// the request reaches a handler (PROTOCOL.md, section 9.2).
+func TestEveryAnswerCarriesTheOfficeTime(t *testing.T) {
+	ctx := context.Background()
+	w := newWorld(t, 64<<20, "a.test")
+	a := w.offices["a.test"]
+	bob := w.user("bob@a.test")
+	w.clk.Advance(36*time.Hour + 1500*time.Millisecond) // away from the wall clock
+	last := &headerTransport{}
+	bob.HTTP = &http.Client{Transport: last}
+	check := func(what string, status int) {
+		t.Helper()
+		last.mu.Lock()
+		defer last.mu.Unlock()
+		if last.status != status {
+			t.Fatalf("%s: status %d, want %d", what, last.status, status)
+		}
+		now := w.clk.Now()
+		if got := last.header.Get(dearpost.HeaderTime); got != strconv.FormatInt(now.Unix(), 10) {
+			t.Errorf("%s: %s %q, the office's time is %d", what, dearpost.HeaderTime, got, now.Unix())
+		}
+		if date, err := http.ParseTime(last.header.Get("Date")); err != nil || !date.Equal(now.Truncate(time.Second)) {
+			t.Errorf("%s: Date %q, the office's time is %v", what, last.header.Get("Date"), now)
+		}
+	}
+	if _, _, err := bob.InboxPage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check("an answer", http.StatusOK)
+	if _, err := bob.Lookup(ctx, "nobody@a.test"); !isCode(err, dearpost.ErrCodeNoSuchAddress) {
+		t.Fatalf("lookup of nobody: %v", err)
+	}
+	check("an error", http.StatusNotFound)
+	id := string(bob.Device.ID)
+	if !takeAll(deviceRequests, capKey{&a.requests, "d:" + id, deviceRequests}) {
+		t.Fatal("device slots taken")
+	}
+	defer giveAll(deviceRequests, capKey{&a.requests, "d:" + id, deviceRequests})
+	if _, _, err := bob.InboxPage(ctx); err == nil {
+		t.Fatal("a device past its cap was answered")
+	}
+	check("a refusal before any handler", http.StatusTooManyRequests)
 }

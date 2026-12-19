@@ -66,8 +66,55 @@ func (o *Office) Handler() http.Handler {
 
 	mux.HandleFunc("GET /healthz", o.handleHealth)
 	mux.HandleFunc("GET /readyz", o.handleReady)
-	return o.guardConn(o.stepAnswers(o.securityHeaders(o.withRequestMem(o.countRequests(mux))), mux))
+	return o.officeTime(o.guardConn(o.stepAnswers(o.securityHeaders(o.withRequestMem(o.countRequests(mux))), mux)))
 }
+
+// officeTime stamps every answer, refusals included, with the office's
+// clock, the one it checks signed requests and signs heads with, when the
+// answer is written: in Date and, as a Unix time, in DearPost-Time
+// (PROTOCOL.md, section 9.2). Apps on an office with open registration
+// take the time for a new device from it (section 9.1), clients correct
+// their request times and the stamps of device sync with it (SYNC.md,
+// section 5.1) and compare it with theirs to tell a wrong device clock
+// (section 16.8).
+func (o *Office) officeTime(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(&timeWriter{ResponseWriter: w, now: o.cfg.Now}, r)
+	})
+}
+
+type timeWriter struct {
+	http.ResponseWriter
+	now     func() time.Time
+	stamped bool
+}
+
+func (t *timeWriter) stamp() {
+	if t.stamped {
+		return
+	}
+	t.stamped = true
+	now := t.now()
+	h := t.ResponseWriter.Header()
+	h.Set("Date", now.UTC().Format(http.TimeFormat))
+	h.Set(dearpost.HeaderTime, strconv.FormatInt(now.Unix(), 10))
+}
+
+func (t *timeWriter) WriteHeader(code int) {
+	// Not an informational answer such as 103 Early Hints; the answer
+	// that opens a device stream is one.
+	if code >= 200 || code == http.StatusSwitchingProtocols {
+		t.stamp()
+	}
+	t.ResponseWriter.WriteHeader(code)
+}
+
+func (t *timeWriter) Write(p []byte) (int, error) {
+	t.stamp()
+	return t.ResponseWriter.Write(p)
+}
+
+func (t *timeWriter) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 
 // guardConn bounds the requests in flight, and keeps a client from holding
 // its connection with a body it announced but does not send: when a
@@ -311,12 +358,6 @@ func (g *guardWriter) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 
 func (o *Office) securityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The office's clock, the one it checks signed requests and signs
-		// heads with: apps on an office with open registration take the
-		// time for a new device from it (PROTOCOL.md, section 9.1), and
-		// clients compare it with theirs to tell a wrong device clock
-		// (section 16.8).
-		w.Header().Set("Date", o.cfg.Now().UTC().Format(http.TimeFormat))
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		h.ServeHTTP(w, r)

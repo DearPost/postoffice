@@ -3,9 +3,11 @@ package office
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -66,7 +68,29 @@ func (o *Office) Handler() http.Handler {
 
 	mux.HandleFunc("GET /healthz", o.handleHealth)
 	mux.HandleFunc("GET /readyz", o.handleReady)
-	return o.officeTime(o.guardConn(o.stepAnswers(o.securityHeaders(o.withRequestMem(o.countRequests(mux))), mux)))
+	return o.logPanics(o.officeTime(o.guardConn(o.stepAnswers(o.securityHeaders(o.withRequestMem(o.countRequests(mux))), mux))), mux)
+}
+
+// logPanics logs a handler's panic with its route and stack, never the
+// client's address or the path, which may name an address, and aborts the
+// answer. The HTTP server's own error log, which would name the client
+// ("http: panic serving 203.0.113.5:4711"), drops everything.
+func (o *Office) logPanics(h http.Handler, mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			v := recover()
+			if v == nil || v == http.ErrAbortHandler {
+				if v != nil {
+					panic(v)
+				}
+				return
+			}
+			_, route := mux.Handler(r)
+			o.log.Error("request handler panicked", "method", r.Method, "route", route, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+			panic(http.ErrAbortHandler) // the server closes the connection and logs nothing
+		}()
+		h.ServeHTTP(w, r)
+	})
 }
 
 // officeTime stamps every answer, refusals included, with the office's

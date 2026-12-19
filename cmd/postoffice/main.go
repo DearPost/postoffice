@@ -45,6 +45,7 @@ func main() {
 		return
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	quietLogs(log)
 	opts, err := parseFlags(os.Args[1:], os.Getenv)
 	if errors.Is(err, flag.ErrHelp) {
 		os.Exit(0)
@@ -152,16 +153,13 @@ func run(opts *options, log *slog.Logger) error {
 	// Bodies are read under deadlines of their own (minimum rates), and
 	// streams and large responses would not fit one ReadTimeout or
 	// WriteTimeout, so the server bounds only headers and idle time.
-	srv := &http.Server{
+	srv := quietServer(&http.Server{
 		Addr:              addr,
 		Handler:           o.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
-		// The server's own error log names client addresses (TLS
-		// handshake errors); the office records none.
-		ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError),
-	}
+	})
 	srv.RegisterOnShutdown(o.Drain)
 	servers := []*http.Server{srv}
 	errc := make(chan error, 4)
@@ -176,9 +174,8 @@ func run(opts *options, log *slog.Logger) error {
 			Cache:      autocert.DirCache(opts.data + "/acme"),
 		}
 		srv.TLSConfig = &tls.Config{GetCertificate: m.GetCertificate, MinVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1", "acme-tls/1"}}
-		redirect := &http.Server{Addr: ":80", Handler: m.HTTPHandler(nil), ReadHeaderTimeout: 10 * time.Second,
-			ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10,
-			ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)}
+		redirect := quietServer(&http.Server{Addr: ":80", Handler: m.HTTPHandler(nil), ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10})
 		servers = append(servers, redirect)
 		go func() { errc <- redirect.ListenAndServe() }()
 		go func() { errc <- srv.ServeTLS(l, "", "") }()
@@ -190,9 +187,8 @@ func run(opts *options, log *slog.Logger) error {
 		mux.Handle("GET /metrics", o.MetricsHandler())
 		mux.Handle("GET /healthz", o.Handler())
 		mux.Handle("GET /readyz", o.Handler())
-		ms := &http.Server{Addr: opts.metricsListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
-			ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10,
-			ErrorLog: slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)}
+		ms := quietServer(&http.Server{Addr: opts.metricsListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10})
 		servers = append(servers, ms)
 		go func() { errc <- ms.ListenAndServe() }()
 	}

@@ -595,8 +595,17 @@ func (b oldMailBackend) Data(ctx context.Context, t *smtpd.Transaction, m smtpd.
 	if lmtp {
 		tr := readFrontTrace(h)
 		final = tr.age(now) > queuedTooLong
-		if tr.id != "" {
-			queue = keyedName(o.sec.memory, "queue", tr.id)
+		for i, id := range frontQueueIDs(h) {
+			// Admitted under this id, before a filter of the front
+			// server queued the message again; else the newest counts.
+			key := keyedName(o.sec.memory, "queue", id)
+			if i == 0 {
+				queue = key
+			}
+			if o.om.admitted.knows(key, now) {
+				queue = key
+				break
+			}
 		}
 	}
 	done := map[string]smtpd.Reply{}

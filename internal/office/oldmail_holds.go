@@ -173,6 +173,14 @@ func (a *admissions) has(key, address string, now time.Time) bool {
 	return ok
 }
 
+// knows reports whether the message was admitted for any address.
+func (a *admissions) knows(key string, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ad := a.m[key]
+	return ad != nil && ad.expires.After(now)
+}
+
 // done forgets an address of a message once it is delivered or refused
 // for good.
 func (a *admissions) done(key, address string) {

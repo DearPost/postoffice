@@ -276,6 +276,34 @@ Do not put the socketmap into `transport_maps`, not even after the existing maps
 
 Place the policy check after `reject_unauth_destination` and before any `permit` that could match mail from the internet. With these time limits an office that accepts connections but does not answer delays mail for the server's own mailboxes by about 8 seconds a session (the milter's and the policy check's time limits; measured with Postfix 3.7), not by minutes. A session for a DearPost address then waits for Postfix's fixed socketmap time limit of 100 seconds and gets a temporary error; the sender's server retries. A message for a DearPost address and one of the server's own mailboxes together waits as long, about 105 seconds in all, before Postfix accepts it for its own mailbox. Put the names of the front server's own mailboxes on these domains into `-reserved-file`: nobody can register them as DearPost addresses, and the office leaves mail for them to Postfix. The settings in braces need Postfix 3.0 or later. An older Postfix has no default action for a policy service that does not answer: while the office is down it would defer mail for the server's own mailboxes too, so do not use it in front of an office. When smtpd runs chrooted, a unix socket for the milter goes under the chroot: `-milter-listen unix:/var/spool/postfix/dearpost/milter` and `smtpd_milters = unix:/dearpost/milter`, with Postfix in the socket's group.
 
+#### A server that also keeps other mail
+
+With the settings above the policy server sees the envelope of every message on the server, and the milter sees its content. On a server that also keeps mailboxes the office has no business with, ask it about the DearPost domains only, and leave the milter out:
+
+```
+smtpd_restriction_classes = <existing classes>, dearpost
+dearpost = check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
+smtpd_recipient_restrictions = <existing restrictions>, check_recipient_access hash:/etc/postfix/dearpost_policy
+smtpd_end_of_data_restrictions = <existing restrictions>, check_recipient_access hash:/etc/postfix/dearpost_policy
+```
+
+`/etc/postfix/dearpost_policy` names the DearPost domains, and with `DUNNO` the server's own mailboxes on them:
+
+```
+example.org          dearpost
+owner@example.org    DUNNO
+```
+
+The office then learns nothing about other mail but the recipients none of the server's maps know, and other mail never waits for it. What the milter would have refused during the session, such as mass mail, is dropped at LMTP time instead, without a word to its sender. A message to several recipients is not admitted at the end of data: the limits apply to it at LMTP time, and it may wait in the queue.
+
+If people with a mailbox on the server may write to DearPost addresses, place the check before `permit_sasl_authenticated`, so that they too are told when an address takes no old email.
+
+#### A content filter behind Postfix
+
+Postfix may hand queued messages to a filter such as Amavis (`content_filter`) and queue them again when they come back. The office knows a message it admitted by the queue id Postfix gave it first. The filter must keep the `Received` fields and give messages back from a loopback address. If you use the milter, keep it off the port on which the filter gives messages back (`no_milters` in its `receive_override_options`): a refusal there would make Postfix write a notice of non-delivery.
+
+#### Checking the setup
+
 Check once, and after every change of the configuration, that the office is not in the way of the server's own mail. Stop the office, then send a test message (with `swaks` or any mail client) to one of the server's own mailboxes and one to a DearPost address. The first is delivered at once and `postqueue -p` does not list it; the second is refused with a temporary error during the session, or waits in the queue. Start the office again: the waiting message is delivered within the next queue run (`postqueue -f` delivers it at once).
 
 Over LMTP the office never refuses: Postfix has accepted the message already, and a refusal would make it send a notice of non-delivery, often to a forged sender. It takes every recipient and every sender Postfix accepted, decides at the end of data, and drops what it refuses for good, with the reason in its reply. Mail for an address that was a DearPost address once and is gone is dropped like other refused mail, never bounced, whether or not its sender is authenticated. A recipient that was never a DearPost address, such as one of the server's own mailboxes missing from `dearpost_transport`, gets `451 4.3.0` instead, however long Postfix has held the message: the mail stays in the queue (`postqueue -p` shows the reason) until the route is fixed, or until `maximal_queue_lifetime` ends, when Postfix returns it to its sender. A recipient the policy check admitted at the end of data is not held to the hourly and network limits again; only a full cache can still defer it. A message deferred for a temporary reason waits in the Postfix queue, but once Postfix has held it for 3 days (by the date of the `Received` field Postfix added) it ends: the recipient gets a short notice that an ordinary email could not be delivered, naming the sender's domain only when SPF authenticated it as below and an unknown sender otherwise, and Postfix writes a notice to the sender only if `-oldmail-authserv-id` is set and Postfix's own `Authentication-Results` field shows SPF passing for the domain of the envelope sender. DMARC or DKIM alone never makes it write a notice: they vouch for the `From` field, and a signed message can be sent again with any envelope sender. Configure the front server to add exactly one such field (with Rspamd, the `authentication-results` routine of its `milter_headers` module), and to remove fields that claim its authserv-id from incoming mail; a message with two of them is never bounced. With the milter, a message for DearPost addresses only is refused during the session instead, by the sender's own server. A message for DearPost addresses and ordinary mailboxes together goes on: one reply cannot refuse it for some recipients only. If Postfix serves only DearPost domains, also add the output of `postoffice -print-header-checks` to its `header_checks`; on a server that also has ordinary mailboxes these rules would refuse mass mail for those mailboxes too, so leave them out. Keep Postfix's `message_size_limit` at or below `-oldmail-max-size`.

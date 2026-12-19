@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"net/mail"
 	"strings"
 	"time"
@@ -38,6 +39,63 @@ func readFrontTrace(h smtpd.Header) frontTrace {
 	if !ok {
 		return t
 	}
+	return parseTrace(v)
+}
+
+// maxFrontIDs bounds the Received fields frontQueueIDs reads: a filter
+// that takes a message and gives it back adds two.
+const maxFrontIDs = 4
+
+// frontQueueIDs returns the queue ids the front server gave the message,
+// the newest first. A front server that hands queued messages to a content
+// filter (Postfix content_filter, as with Amavis) queues them again
+// afterwards under a new id, while its policy check and milter saw the
+// first one. A Received field is followed to the one below it only if it
+// says that the message came from the front server itself, from a loopback
+// address; what the sender wrote lies below the first other client.
+func frontQueueIDs(h smtpd.Header) []string {
+	var ids []string
+	for i, v := range h.All("received") {
+		if i == maxFrontIDs {
+			break
+		}
+		if t := parseTrace(v); t.id != "" {
+			ids = append(ids, t.id)
+		}
+		if !fromLoopback(v) {
+			break
+		}
+	}
+	return ids
+}
+
+// fromLoopback reports whether a Received field names a loopback address
+// as the client: "from name (host [127.0.0.1]) by ...". The first comment
+// holds it; a mail server never lets the client's greeting open one.
+func fromLoopback(v []byte) bool {
+	i := bytes.IndexByte(v, '(')
+	if i < 0 {
+		return false
+	}
+	comment := v[i+1:]
+	if j := bytes.IndexByte(comment, ')'); j >= 0 {
+		comment = comment[:j]
+	}
+	open := bytes.LastIndexByte(comment, '[')
+	if open < 0 {
+		return false
+	}
+	addr, _, ok := strings.Cut(string(comment[open+1:]), "]")
+	if !ok {
+		return false
+	}
+	ip := net.ParseIP(strings.TrimPrefix(addr, "IPv6:"))
+	return ip != nil && ip.IsLoopback()
+}
+
+// parseTrace reads one Received field.
+func parseTrace(v []byte) frontTrace {
+	var t frontTrace
 	clauses := v
 	if i := bytes.LastIndexByte(v, ';'); i >= 0 {
 		clauses = v[:i]

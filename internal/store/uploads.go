@@ -475,6 +475,8 @@ type Commit struct {
 	// or its sending domain for a sender of another post office; see
 	// Quota.Tags); 0: only the bound of its class.
 	Tags int64
+	// Meta is kept with the item for its devices (Item.Meta).
+	Meta []byte
 }
 
 // Commit makes the complete body durable, then stores it for the devices
@@ -567,8 +569,12 @@ func (u *Upload) Commit(ctx context.Context, c Commit) error {
 			return w.dropAccepted(u.ref)
 		}
 		seq := s.nextSeq()
-		res, err := w.tx.ExecContext(w.ctx, `UPDATE items SET kind = ?, id = ?, address = ?, expires = ?, data = x'', written = 0, state = 1, seq = ? WHERE ref = ? AND state IN (0, 3)`,
-			c.Kind, c.ID, c.Address, c.Expires, seq, u.ref)
+		meta := c.Meta
+		if meta == nil {
+			meta = []byte{}
+		}
+		res, err := w.tx.ExecContext(w.ctx, `UPDATE items SET kind = ?, id = ?, address = ?, expires = ?, data = x'', written = 0, state = 1, seq = ?, meta = ? WHERE ref = ? AND state IN (0, 3)`,
+			c.Kind, c.ID, c.Address, c.Expires, seq, meta, u.ref)
 		if err != nil {
 			return err
 		}

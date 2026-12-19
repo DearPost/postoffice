@@ -86,7 +86,7 @@ func TestResolverBoundsFlights(t *testing.T) {
 	close(release)
 	wg.Wait()
 	r.mu.Lock()
-	flights, remembered := len(r.flights), !r.failed[last].IsZero()
+	flights, remembered := len(r.flights), !r.failed[last].at.IsZero()
 	r.mu.Unlock()
 	if flights != 0 || remembered {
 		t.Fatalf("%d flights left; the domain refused a fetch remembered as failed: %v", flights, remembered)

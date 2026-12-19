@@ -67,7 +67,11 @@ func (o *Office) loadItem(ctx context.Context, s *store.Item) (dearpost.InboxIte
 		return dearpost.InboxItem{}, false, nil
 	}
 	if listed(s) {
-		return dearpost.InboxItem{Kind: s.Kind, EnvID: s.ID, Size: uint64(s.Size)}, true, nil
+		it := dearpost.InboxItem{Kind: s.Kind, EnvID: s.ID, Size: uint64(s.Size)}
+		if err := decodeLetterMeta(s.Meta, &it); err != nil {
+			return dearpost.InboxItem{}, false, err
+		}
+		return it, true, nil
 	}
 	err := o.store.LoadBody(ctx, s)
 	if errors.Is(err, store.ErrNotFound) {
@@ -82,6 +86,9 @@ func (o *Office) loadItem(ctx context.Context, s *store.Item) (dearpost.InboxIte
 		var e dearpost.Envelope
 		e, err = dearpost.ParseEnvelope(s.Data) // points into s.Data
 		it.Envelope, it.EnvID, it.Size = &e, s.ID, uint64(s.Size)
+		if err == nil {
+			err = decodeLetterMeta(s.Meta, &it)
+		}
 	case store.KindReturn:
 		var rn dearpost.ReturnNotice
 		err = dearpost.Unmarshal(s.Data, &rn)

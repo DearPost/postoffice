@@ -486,9 +486,18 @@ func (o *Office) housekeeping(ctx context.Context) {
 	if err := o.store.PruneRegistration(ctx, now, 2*365*24*time.Hour, 30*24*time.Hour, dearpost.MovePointerKept); err != nil && ctx.Err() == nil {
 		o.log.Warn("prune registration", "err", err)
 	}
+	if err := o.store.PruneAbuse(ctx, now); err != nil && ctx.Err() == nil {
+		o.log.Warn("prune abuse", "err", err)
+	}
+	if err := o.store.Vacuum(ctx); err != nil && ctx.Err() == nil {
+		o.log.Warn("vacuum", "err", err)
+	}
 	o.finishRebinds(ctx)
 	o.expireReturns(ctx)
 	o.nonces.cleanup(now)
+	o.ab.cleanup(now)
+	o.om.cleanup(now)
+	o.acceptKeys.cleanup(now)
 	o.adjustStep(ctx, now)
 	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.partLimit, o.replaceLimit} {
 		l.cleanup(now)
@@ -521,14 +530,19 @@ const expireTickBudget = 200 * time.Millisecond
 // that slow calls to other post offices never hold up expiry: expiry and
 // cache maintenance in small bounded steps, returns as soon as they are
 // queued (and every SweepEvery for retries), housekeeping every
-// SweepEvery, checks of hosted domains, push signals, and the epochs of
-// the key transparency log.
+// SweepEvery, checks of hosted domains, push signals, reports of abuse to
+// other post offices, and the epochs of the key transparency log.
 func (o *Office) Run(ctx context.Context) {
 	var wg sync.WaitGroup
-	wg.Add(5)
+	wg.Add(6)
 	go func() {
 		defer wg.Done()
 		o.pushLoop(ctx)
+	}()
+	go func() {
+		// Reports of abuse go to the senders' post offices.
+		defer wg.Done()
+		o.runReports(ctx)
 	}()
 	go func() {
 		defer wg.Done()

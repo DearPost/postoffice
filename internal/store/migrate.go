@@ -18,7 +18,9 @@ import (
 // fixes the order: 0001 initial schema, then one hundred block per feature.
 // A migration is never edited or removed after it has been released: the
 // SHA-256 of each applied migration is kept, and the store refuses to open
-// a database where an applied migration differs from the code's. Of the
+// a database where an applied migration differs from the code's. A binary
+// also refuses a database that has a migration it does not know: a newer
+// version wrote it, and this one would read its tables wrongly. Of the
 // migrations applied before checksums were kept, only 0001_initial, the
 // one released then, gets the code's checksum on first sight; for any
 // other the store cannot tell which version was applied, so it refuses to
@@ -57,6 +59,9 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		if _, err := db.ExecContext(ctx, `ALTER TABLE schema_migrations ADD COLUMN checksum BLOB`); err != nil {
 			return fmt.Errorf("store: migrations table: %w", err)
 		}
+	}
+	if err := refuseUnknown(ctx, db); err != nil {
+		return err
 	}
 	ms := append([]migration(nil), migrations...)
 	sort.Slice(ms, func(i, j int) bool { return ms[i].name < ms[j].name })
@@ -102,4 +107,28 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+// refuseUnknown returns an error if the database lists a migration that
+// this binary does not register.
+func refuseUnknown(ctx context.Context, db *sql.DB) error {
+	known := make(map[string]bool, len(migrations))
+	for _, m := range migrations {
+		known[m.name] = true
+	}
+	rows, err := db.QueryContext(ctx, `SELECT name FROM schema_migrations ORDER BY name`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if !known[name] {
+			return fmt.Errorf("store: the database has migration %s, which this version does not know: it was written by a newer version, run that one", name)
+		}
+	}
+	return rows.Err()
 }

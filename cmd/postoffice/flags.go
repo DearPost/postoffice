@@ -60,6 +60,8 @@ type options struct {
 
 	ktWitnesses, ktWitnessFor      string
 	ktNewGeneration, ktNewPerEpoch uint64
+
+	om oldMailFlags
 }
 
 func parseFlags(args []string, getenv func(string) string) (*options, error) {
@@ -183,6 +185,8 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.Uint64Var(&o.ktNewGeneration, "kt-new-generation", envUint("DEARPOST_KT_NEW_GENERATION"), "start this generation of the key transparency log if it is the next one (README, key transparency); 0 does nothing")
 	fs.Uint64Var(&o.ktNewPerEpoch, "kt-new-per-epoch", envUint("DEARPOST_KT_NEW_PER_EPOCH"), "most new addresses one hourly epoch of the key transparency log admits, at most and by default 8192 (about 196,000 a day)")
 
+	o.om.register(fs, env, envInt)
+
 	if envErr != nil {
 		return nil, envErr
 	}
@@ -195,6 +199,9 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	}
 	if fs.NArg() > 0 {
 		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if o.om.printHeaderChecks {
+		return o, nil
 	}
 	if o.domains == "" || o.api == "" {
 		return nil, errors.New("-domains and -api are required")
@@ -251,6 +258,9 @@ func (o *options) config() (office.Config, error) {
 		KTWitnessFor:           splitList(o.ktWitnessFor),
 		KTNewGeneration:        o.ktNewGeneration,
 		KTNewPerEpoch:          int(o.ktNewPerEpoch),
+	}
+	if cfg.OldMail, err = o.om.config(o.domains); err != nil {
+		return cfg, err
 	}
 	if o.maxPerAccount < 1 || o.maxHostedDomains < 1 || o.maxHostedAddresses < 1 || o.deviceWindow <= 0 {
 		return cfg, errors.New("-max-addresses-per-account, -max-hosted-domains, -max-hosted-addresses and -device-window must be positive")

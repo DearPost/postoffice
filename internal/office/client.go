@@ -55,9 +55,30 @@ func (o *Office) checkPrekeys(prekeys []dearpost.Prekey, dev dearpost.DeviceCert
 
 // ----- lookup and prekeys -----
 
+// clientAcceptances reads the optional body of a client's lookup or claim:
+// the acceptances the person holds from the address (section 13.2).
+func (o *Office) clientAcceptances(w http.ResponseWriter, r *http.Request) (*deviceAuth, []dearpost.Acceptance, bool) {
+	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
+	if !ok {
+		return nil, nil, false
+	}
+	if len(body) == 0 {
+		return a, nil, true
+	}
+	var req dearpost.ClaimRequest // a LookupRequest has the same shape
+	if !decode(w, body, &req) {
+		return nil, nil, false
+	}
+	if err := req.CheckShape(); err != nil || req.From != "" {
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "bad acceptances")
+		return nil, nil, false
+	}
+	return a, req.Acceptances, true
+}
+
 func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
-	a := o.requireDevice(w, r, nil)
-	if a == nil {
+	a, acc, ok := o.clientAcceptances(w, r)
+	if !ok {
 		return
 	}
 	address, ok := pathAddress(w, r)
@@ -73,15 +94,31 @@ func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return
 	}
+	if !o.admitLookup(w, a.address, address) {
+		return
+	}
 	_, domain := dearpost.SplitAddress(address)
 	if o.isLocal(domain) {
 		o.writeLocalLookup(w, r, address, since)
 		return
 	}
+	// The recipient's post office limits lookups of missing addresses per
+	// writer (section 13.5), so it learns who looks up; it learns the same
+	// from the letter anyway. The acceptances it issued go with the
+	// lookup; this post office's own mean nothing there.
+	fromDomain, ok := o.writerDomain(w, a.address)
+	if !ok {
+		return
+	}
+	miss, ok := o.takeOwnMiss(r.Context(), w, a.address, domain)
+	if !ok {
+		return
+	}
+	req := dearpost.MustMarshal(dearpost.LookupRequest{From: a.address, Acceptances: o.othersAcceptances(acc)})
 	var lr dearpost.LookupResponse
 	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
 	defer cancel()
-	raw, ok := o.remoteRaw(w, r, ctx, domain, outbound{method: http.MethodGet, path: "/v0/federation/address/" + url.PathEscape(address) + ktSinceQuery(since), signer: o.cfg.Domains[0], limit: maxLookupAnswer}, &lr)
+	raw, ok := o.remoteSeen(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + ktSinceQuery(since), signer: fromDomain, small: req, limit: maxLookupAnswer}, &lr, miss.settle)
 	if !ok {
 		return
 	}
@@ -93,8 +130,8 @@ func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
-	a := o.requireDevice(w, r, nil)
-	if a == nil {
+	a, acc, ok := o.clientAcceptances(w, r)
+	if !ok {
 		return
 	}
 	address, ok := pathAddress(w, r)
@@ -110,15 +147,30 @@ func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return
 	}
-	_, domain := dearpost.SplitAddress(address)
-	if o.isLocal(domain) {
-		o.writeLocalClaim(w, r, address, since)
+	if !o.admitLookup(w, a.address, address) {
 		return
 	}
+	_, domain := dearpost.SplitAddress(address)
+	if o.isLocal(domain) {
+		c := claimant{writer: a.address, history: o.accepted(r.Context(), acc, address, a.address, o.cfg.Now())}
+		o.writeLocalClaim(w, r, address, since, c)
+		return
+	}
+	// The recipient's post office limits claims per writer (section 13.5),
+	// so it learns who claims; it learns the same from the letter anyway.
+	fromDomain, ok := o.writerDomain(w, a.address)
+	if !ok {
+		return
+	}
+	miss, ok := o.takeOwnMiss(r.Context(), w, a.address, domain)
+	if !ok {
+		return
+	}
+	req := dearpost.MustMarshal(dearpost.ClaimRequest{From: a.address, Acceptances: o.othersAcceptances(acc)})
 	var b dearpost.PrekeyBundle
 	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
 	defer cancel()
-	raw, ok := o.remoteRaw(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + "/prekeys" + ktSinceQuery(since), signer: o.cfg.Domains[0], limit: maxLookupAnswer}, &b)
+	raw, ok := o.remoteSeen(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + "/prekeys" + ktSinceQuery(since), signer: fromDomain, small: req, limit: maxLookupAnswer}, &b, miss.settle)
 	if !ok {
 		return
 	}
@@ -129,6 +181,18 @@ func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeRaw(w, http.StatusOK, raw)
+}
+
+// writerDomain returns the domain of a writer's address, which signs its
+// requests to other post offices (section 10.1), and answers 403 if this
+// post office does not serve it now, as for a hosted domain suspended.
+func (o *Office) writerDomain(w http.ResponseWriter, address string) (string, bool) {
+	_, domain := dearpost.SplitAddress(address)
+	if !o.isLocal(domain) {
+		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "the domain of your address is not served here now")
+		return "", false
+	}
+	return domain, true
 }
 
 func (o *Office) writeBundle(w http.ResponseWriter, r *http.Request, address string, b dearpost.PrekeyBundle, err error) {
@@ -159,10 +223,20 @@ func (o *Office) remote(w http.ResponseWriter, r *http.Request, ctx context.Cont
 // hashes and signatures cover them exactly (PROTOCOL.md 16.3), so the
 // office never re-encodes what it relays.
 func (o *Office) remoteRaw(w http.ResponseWriter, r *http.Request, ctx context.Context, domain string, out outbound, v any) ([]byte, bool) {
+	return o.remoteSeen(w, r, ctx, domain, out, v, nil)
+}
+
+// remoteSeen is remoteRaw that also shows seen the status and the body of
+// the other post office's answer, or status 0 if there was none, before it
+// is passed on.
+func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.Context, domain string, out outbound, v any, seen func(status int, data []byte)) ([]byte, bool) {
 	ans, err := o.fed.call(ctx, domain, out)
 	// The other post office answers when it likes, and the sender may run
 	// it: the step counts from its answer (step.go).
 	anchor(r)
+	if seen != nil {
+		seen(ans.status, ans.data)
+	}
 	switch {
 	case errors.Is(err, ErrNoOffice):
 		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoPostOffice, "")

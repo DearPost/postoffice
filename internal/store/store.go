@@ -232,7 +232,11 @@ func Open(path string, opts ...Options) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
-	if err := migrate(ctx, db); err != nil {
+	err = incrementalVacuum(ctx, db)
+	if err == nil {
+		err = migrate(ctx, db)
+	}
+	if err != nil {
 		db.Close()
 		a.close()
 		lock.Close()
@@ -311,6 +315,42 @@ func lockDatabase(path string) (*os.File, error) {
 		return nil, fmt.Errorf("store: %s is in use by another post office: %w", path, err)
 	}
 	return f, nil
+}
+
+// incrementalVacuum makes the database give pages that tables no longer
+// use back to the file system a few at a time (Vacuum), so that tables
+// that grow and shrink with traffic, like the repeat tags, do not keep
+// the file at its largest. A new database is set up so before its first
+// table; an older one is converted once, with a full VACUUM.
+func incrementalVacuum(ctx context.Context, db *sql.DB) error {
+	var mode int
+	if err := db.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+		return fmt.Errorf("store: auto_vacuum: %w", err)
+	}
+	const incremental = 2
+	if mode == incremental {
+		return nil
+	}
+	if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+		return fmt.Errorf("store: auto_vacuum: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `VACUUM`); err != nil {
+		return fmt.Errorf("store: vacuum: %w", err)
+	}
+	return nil
+}
+
+// vacuumPages is how many free pages one Vacuum gives back at most.
+const vacuumPages = 2048
+
+// Vacuum gives back to the file system at most vacuumPages pages that no
+// table uses. It runs with the periodic sweep, between writer
+// transactions.
+func (s *Store) Vacuum(ctx context.Context) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, vacuumPages))
+	return err
 }
 
 func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {

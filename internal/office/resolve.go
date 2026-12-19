@@ -48,9 +48,27 @@ type Resolver struct {
 	cache   map[string]cachedDescriptor
 	flights map[string]*descriptorFlight
 	// failed holds, for domains without a descriptor held, when a fetch
-	// last failed, so that it is not tried again within refreshAfter. It
-	// holds at most maxFailed domains.
-	failed map[string]time.Time
+	// last failed and how, so that it is not tried again within
+	// refreshAfter. It holds at most maxFailed domains.
+	failed map[string]failedFetch
+}
+
+// failedFetch is a failed fetch of a domain without a descriptor held.
+type failedFetch struct {
+	at time.Time
+	// noOffice is the failure when the domain has no post office; any
+	// other failure is ErrOfficeDown until the next fetch.
+	noOffice error
+}
+
+// err is what callers get for the domain until the next fetch: one that
+// comes soon after a fetch found no post office gets the same answer, as
+// a domain with an office that cannot be reached for a moment does.
+func (f failedFetch) err() error {
+	if f.noOffice != nil {
+		return f.noOffice
+	}
+	return ErrOfficeDown
 }
 
 // Bounds of the resolver's memory and work. Any post office can make the
@@ -86,9 +104,10 @@ const descriptorGrace = 24 * time.Hour
 const staleWait = 2 * time.Second
 
 type cachedDescriptor struct {
-	d       dearpost.OfficeDescriptor
-	fetched time.Time // when d was fetched
-	tried   time.Time // when a fetch was last tried, whatever came of it
+	d        dearpost.OfficeDescriptor
+	endpoint string    // host:port where discovery found it
+	fetched  time.Time // when d was fetched
+	tried    time.Time // when a fetch was last tried, whatever came of it
 }
 
 // descriptorFlight is a fetch in progress, which every caller that needs
@@ -121,6 +140,37 @@ func (r *Resolver) Descriptor(ctx context.Context, domain string) (dearpost.Offi
 	return d, err
 }
 
+// cached returns what discovery found for a domain, if it is still fresh,
+// without asking anyone.
+func (r *Resolver) cached(domain string) (cachedDescriptor, bool) {
+	now := r.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.cache[domain]
+	if !ok || !within(now, c.fetched, r.CacheFor) || c.d.ValidUntil <= uint64(now.Unix()) {
+		return cachedDescriptor{}, false
+	}
+	return c, true
+}
+
+// discover returns the verified office descriptor of a domain and the
+// host and port where it was found (section 5.1), as Descriptor finds it.
+// A descriptor that serves while its fetch fails for a moment comes with
+// the endpoint it was found at.
+func (r *Resolver) discover(ctx context.Context, domain string) (cachedDescriptor, error) {
+	d, _, err := r.get(ctx, domain, false)
+	if err != nil {
+		return cachedDescriptor{}, err
+	}
+	r.mu.Lock()
+	c, ok := r.cache[domain]
+	r.mu.Unlock()
+	if !ok || !c.d.DomainKey.Equal(d.DomainKey) {
+		c = cachedDescriptor{d: d}
+	}
+	return c, nil
+}
+
 // Refresh returns the descriptor of a domain fetched again, for a signature
 // that failed under the cached one's key, as the key may have changed. If
 // a fetch was tried less than refreshAfter ago, the descriptor held is
@@ -143,7 +193,7 @@ func (r *Resolver) get(ctx context.Context, domain string, force bool) (d dearpo
 	if r.cache == nil {
 		r.cache = map[string]cachedDescriptor{}
 		r.flights = map[string]*descriptorFlight{}
-		r.failed = map[string]time.Time{}
+		r.failed = map[string]failedFetch{}
 	}
 	c, held := r.cache[domain]
 	serves := held && c.serves(now)
@@ -153,11 +203,15 @@ func (r *Resolver) get(ctx context.Context, domain string, force bool) (d dearpo
 	}
 	f := r.flights[domain]
 	if f == nil {
-		if !held && within(now, r.failed[domain], refreshAfter) ||
-			held && within(now, c.tried, refreshAfter) || len(r.flights) >= maxFlights {
+		failed, recent := r.failed[domain]
+		recent = recent && !held && within(now, failed.at, refreshAfter)
+		if recent || held && within(now, c.tried, refreshAfter) || len(r.flights) >= maxFlights {
 			r.mu.Unlock()
 			if serves {
 				return c.d, false, nil
+			}
+			if recent {
+				return dearpost.OfficeDescriptor{}, false, failed.err()
 			}
 			return dearpost.OfficeDescriptor{}, false, ErrOfficeDown
 		}
@@ -222,21 +276,21 @@ func within(now, t time.Time, d time.Duration) bool {
 func (r *Resolver) fetchFor(ctx context.Context, domain string, f *descriptorFlight, now time.Time) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
 	defer cancel()
-	d, err := r.fetch(ctx, domain, now)
+	d, endpoint, err := r.fetch(ctx, domain, now)
 	r.mu.Lock()
 	switch c, held := r.cache[domain]; {
 	case err == nil:
 		if !held {
 			r.makeRoom(now)
 		}
-		r.cache[domain] = cachedDescriptor{d: d, fetched: now, tried: now}
+		r.cache[domain] = cachedDescriptor{d: d, endpoint: endpoint, fetched: now, tried: now}
 		delete(r.failed, domain)
 	case held && !errors.Is(err, errNoOfficeSaid):
 		c.tried = now
 		r.cache[domain] = c
 	default:
 		delete(r.cache, domain)
-		r.noteFailed(domain, now)
+		r.noteFailed(domain, now, err)
 	}
 	delete(r.flights, domain)
 	f.d, f.err = d, err
@@ -271,10 +325,10 @@ func (r *Resolver) makeRoom(now time.Time) {
 // noteFailed remembers a failed fetch of a domain without a descriptor
 // held, making room among failures older than refreshAfter if it must.
 // The caller holds r.mu.
-func (r *Resolver) noteFailed(domain string, now time.Time) {
+func (r *Resolver) noteFailed(domain string, now time.Time, err error) {
 	if _, ok := r.failed[domain]; !ok && len(r.failed) >= maxFailed {
-		for k, t := range r.failed {
-			if !within(now, t, refreshAfter) {
+		for k, f := range r.failed {
+			if !within(now, f.at, refreshAfter) {
 				delete(r.failed, k)
 			}
 		}
@@ -282,7 +336,11 @@ func (r *Resolver) noteFailed(domain string, now time.Time) {
 			return
 		}
 	}
-	r.failed[domain] = now
+	f := failedFetch{at: now}
+	if errors.Is(err, ErrNoOffice) {
+		f.noOffice = err
+	}
+	r.failed[domain] = f
 }
 
 // fetch fetches and verifies the descriptor of a domain. Its errors are
@@ -292,10 +350,14 @@ func (r *Resolver) noteFailed(domain string, now time.Time) {
 // type is ErrNoOffice: the host is not a post office, though it does not
 // say so for the domain. At the target of an SRV record, which says the
 // domain has a post office, any failure is ErrOfficeDown.
-func (r *Resolver) fetch(ctx context.Context, domain string, now time.Time) (dearpost.OfficeDescriptor, error) {
+func (r *Resolver) fetch(ctx context.Context, domain string, now time.Time) (dearpost.OfficeDescriptor, string, error) {
 	u, own, err := r.descriptorURL(ctx, domain)
 	if err != nil {
-		return dearpost.OfficeDescriptor{}, err
+		return dearpost.OfficeDescriptor{}, "", err
+	}
+	endpoint, err := endpointOf(u)
+	if err != nil {
+		return dearpost.OfficeDescriptor{}, "", ErrNoOffice
 	}
 	notOffice := ErrOfficeDown
 	if own {
@@ -305,39 +367,39 @@ func (r *Resolver) fetch(ctx context.Context, domain string, now time.Time) (dea
 	req.Header.Set("Accept", dearpost.ContentType)
 	resp, err := r.Client.Do(req)
 	if err != nil {
-		return dearpost.OfficeDescriptor{}, classifyNetError(err, own)
+		return dearpost.OfficeDescriptor{}, "", classifyNetError(err, own)
 	}
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode >= 500:
-		return dearpost.OfficeDescriptor{}, ErrOfficeDown
+		return dearpost.OfficeDescriptor{}, "", ErrOfficeDown
 	case own && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone):
-		return dearpost.OfficeDescriptor{}, errNoOfficeSaid
+		return dearpost.OfficeDescriptor{}, "", errNoOfficeSaid
 	case resp.StatusCode != http.StatusOK:
-		return dearpost.OfficeDescriptor{}, notOffice
+		return dearpost.OfficeDescriptor{}, "", notOffice
 	}
 	if !strings.HasPrefix(resp.Header.Get("Content-Type"), dearpost.ContentType) {
 		// A web page, not a post office.
-		return dearpost.OfficeDescriptor{}, notOffice
+		return dearpost.OfficeDescriptor{}, "", notOffice
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDescriptor))
 	if err != nil {
-		return dearpost.OfficeDescriptor{}, ErrOfficeDown
+		return dearpost.OfficeDescriptor{}, "", ErrOfficeDown
 	}
 	var d dearpost.OfficeDescriptor
 	if err := dearpost.Unmarshal(body, &d); err != nil {
-		return dearpost.OfficeDescriptor{}, fmt.Errorf("descriptor of %s: %w", domain, err)
+		return dearpost.OfficeDescriptor{}, "", fmt.Errorf("descriptor of %s: %w", domain, err)
 	}
 	if d.Domain != domain {
-		return dearpost.OfficeDescriptor{}, fmt.Errorf("descriptor of %s names %s", domain, d.Domain)
+		return dearpost.OfficeDescriptor{}, "", fmt.Errorf("descriptor of %s names %s", domain, d.Domain)
 	}
 	if err := d.Verify(now); err != nil {
-		return dearpost.OfficeDescriptor{}, err
+		return dearpost.OfficeDescriptor{}, "", err
 	}
 	if base, ok := r.Overrides[domain]; ok {
 		d.API = base // tests run without TLS on loopback
 	}
-	return d, nil
+	return d, endpoint, nil
 }
 
 // Forget drops a cached descriptor, and any failed fetch remembered.
@@ -380,6 +442,23 @@ func (r *Resolver) descriptorURL(ctx context.Context, domain string) (u string, 
 	default:
 		return "", false, ErrOfficeDown
 	}
+}
+
+// endpointOf returns the host and port of a URL, in lower case, with the
+// port of its scheme when it names none.
+func endpointOf(u string) (string, error) {
+	p, err := url.Parse(u)
+	if err != nil || p.Host == "" {
+		return "", fmt.Errorf("no host in %q", u)
+	}
+	host, port := strings.ToLower(p.Hostname()), p.Port()
+	if port == "" {
+		port = "443"
+		if p.Scheme == "http" {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 // classifyNetError returns the discovery error for a failed connection to
@@ -524,6 +603,22 @@ type answer struct {
 	retryAfter time.Duration
 	data       []byte
 	release    func()
+}
+
+// discover finds the post office of domain as call does: within a place
+// at the gate of outgoing calls and the memory a descriptor takes.
+func (f *fedClient) discover(ctx context.Context, domain string) (cachedDescriptor, error) {
+	leave, err := f.gate.enter(ctx, domain)
+	if err != nil {
+		return cachedDescriptor{}, err
+	}
+	defer leave()
+	held, err := f.mem.hold(ctx, maxDescriptor, outWait)
+	if err != nil {
+		return cachedDescriptor{}, errOutBusy
+	}
+	defer held.release()
+	return f.resolver.discover(ctx, domain)
 }
 
 // call sends a signed request to the post office of domain and reads its

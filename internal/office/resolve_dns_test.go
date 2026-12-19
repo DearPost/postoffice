@@ -188,7 +188,7 @@ func TestResolverSRVFailureKeepsHeld(t *testing.T) {
 				d:       dearpost.OfficeDescriptor{Domain: tc.domain, ValidUntil: uint64(now.Add(30 * 24 * time.Hour).Unix())},
 				fetched: now.Add(-2 * time.Hour), tried: now.Add(-2 * time.Hour)}}
 			r.flights = map[string]*descriptorFlight{}
-			r.failed = map[string]time.Time{}
+			r.failed = map[string]failedFetch{}
 			_, _, err := r.Refresh(context.Background(), tc.domain)
 			r.mu.Lock()
 			_, held := r.cache[tc.domain]

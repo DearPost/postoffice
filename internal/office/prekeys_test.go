@@ -16,7 +16,7 @@ import (
 )
 
 // Conformance and behaviour of the one-time prekey stock (PROTOCOL.md,
-// sections 6.3 and 9.9).
+// sections 6.3 and 9.10).
 
 // answer is an HTTP status and body.
 type httpAnswer struct {
@@ -58,9 +58,9 @@ func status(t *testing.T, a httpAnswer) dearpost.PrekeysStatus {
 
 // claimID claims a prekey of address's only device and returns its id and
 // kind.
-func claimID(t *testing.T, c *client.Client, address string) (uint64, string) {
+func claimID(t *testing.T, c *client.Client, address string, acceptances ...dearpost.Acceptance) (uint64, string) {
 	t.Helper()
-	b, err := c.Claim(context.Background(), address)
+	b, err := c.Claim(context.Background(), address, acceptances...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +68,34 @@ func claimID(t *testing.T, c *client.Client, address string) (uint64, string) {
 		t.Fatalf("%d prekeys", len(b.Prekeys))
 	}
 	return b.Prekeys[0].PrekeyID, b.Prekeys[0].Kind
+}
+
+// correspondents makes each claimer someone owner wrote to, and returns
+// the acceptances that say so, which the claimer sends with its claims.
+// A correspondent's claims take one-time prekeys down to the last one; a
+// stranger's stop at a reserve (PROTOCOL.md, section 13.5). It also lifts
+// the delays for claims that no letter follows: these tests are about the
+// order and the stock of prekeys, not about those limits.
+func correspondents(t *testing.T, w *world, owner *client.Client, claimers ...*client.Client) map[*client.Client][]dearpost.Acceptance {
+	t.Helper()
+	ctx := context.Background()
+	for _, o := range w.offices {
+		o.ab.claims = newClaimGuard(1 << 20)
+	}
+	acc := map[*client.Client][]dearpost.Acceptance{}
+	for _, c := range claimers {
+		if _, err := owner.Send(ctx, c.Device.Address, "hello", client.SendOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		letters, items := inboxLetters(t, c)
+		if acc[c] = heldFrom(c, letters, items, owner.Device.Address); len(acc[c]) == 0 {
+			t.Fatalf("%s holds no acceptance from %s", c.Device.Address, owner.Device.Address)
+		}
+		if err := c.Ack(ctx, items...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return acc
 }
 
 // signedPrekey makes a prekey of the device with any id, signed by key.
@@ -102,11 +130,13 @@ func TestPrekeyHandOutOrder(t *testing.T) {
 	local := w.user("carol@b.test")  // claims on bob's post office
 	remote := w.user("alice@a.test") // claims through federation (section 10.3)
 	claimers := []*client.Client{local, remote}
+	acc := correspondents(t, w, bob, claimers...)
 
 	var got []uint64
 	claim := func(n int) {
 		for i := 0; i < n; i++ {
-			id, kind := claimID(t, claimers[len(got)%2], "bob@b.test")
+			c := claimers[len(got)%2]
+			id, kind := claimID(t, c, "bob@b.test", acc[c]...)
 			if kind != dearpost.PrekeyOneTime {
 				t.Fatalf("claim %d: %s prekey %d", len(got), kind, id)
 			}
@@ -143,7 +173,7 @@ func TestPrekeyHandOutOrder(t *testing.T) {
 	}
 	// Then the newest last-resort prekey, again and again.
 	for i := 0; i < 2; i++ {
-		if id, kind := claimID(t, local, "bob@b.test"); kind != dearpost.PrekeyLastResort || id != 21 {
+		if id, kind := claimID(t, local, "bob@b.test", acc[local]...); kind != dearpost.PrekeyLastResort || id != 21 {
 			t.Fatalf("got %s prekey %d, want last-resort 21", kind, id)
 		}
 	}
@@ -161,6 +191,7 @@ func TestPrekeyReplaceIdempotent(t *testing.T) {
 	bob := w.user("bob@b.test")
 	carol := w.user("carol@b.test")
 	path := dearpost.PathPrekeysReplace
+	acc := correspondents(t, w, bob, carol)[carol]
 
 	first, err := bob.Device.MakeReplace(5, w.clk.Now()) // 12..16, last-resort 17
 	if err != nil {
@@ -169,8 +200,8 @@ func TestPrekeyReplaceIdempotent(t *testing.T) {
 	if st := status(t, post(t, bob, path, first)); st.OneTimeLeft != 5 || st.NextPrekeyID != 18 {
 		t.Fatalf("first %+v", st)
 	}
-	claimID(t, carol, "bob@b.test")
-	claimID(t, carol, "bob@b.test")
+	claimID(t, carol, "bob@b.test", acc...)
+	claimID(t, carol, "bob@b.test", acc...)
 	// The same bytes again, with new headers, change nothing, also far
 	// past the limit.
 	for i := 0; i < 20; i++ {
@@ -178,7 +209,7 @@ func TestPrekeyReplaceIdempotent(t *testing.T) {
 			t.Fatalf("repeat %d: %+v", i, st)
 		}
 	}
-	if id, _ := claimID(t, carol, "bob@b.test"); id != 14 {
+	if id, _ := claimID(t, carol, "bob@b.test", acc...); id != 14 {
 		t.Fatalf("a repeat brought claimed prekeys back: got %d", id)
 	}
 	// The device learns the outcome from the repeat.
@@ -403,6 +434,9 @@ func TestPrekeyLastResortNeverLapses(t *testing.T) {
 	ctx := context.Background()
 	bob := w.user("bob@b.test")
 	alice := w.user("alice@b.test")
+	// Claims that no letter follows, every 3 hours for weeks: the delays
+	// for them (section 13.5) are not what this test is about.
+	w.offices["b.test"].ab.claims = newClaimGuard(1 << 20)
 	for day := 1; day <= 24; day++ {
 		// Claims every 3 hours keep the small one-time stock empty most
 		// of the day, so the last-resort prekey is what alice gets.
@@ -428,8 +462,9 @@ func TestPrekeyPruneWaitsForAGoodClock(t *testing.T) {
 	ctx := context.Background()
 	bob := w.user("bob@b.test")
 	alice := w.user("alice@b.test")
+	acc := correspondents(t, w, bob, alice)[alice]
 	for i := 0; i < 3; i++ { // prekeys 1 to 3 are claimed; no letter comes
-		claimID(t, alice, "bob@b.test")
+		claimID(t, alice, "bob@b.test", acc...)
 	}
 	if err := bob.MaintainPrekeys(ctx, 10, 5); err != nil {
 		t.Fatal(err)

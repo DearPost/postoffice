@@ -23,10 +23,12 @@ A post office never sees the text of a letter. It keeps public keys and addresse
 - Domains hosted for their owners: a TXT ownership record and an SRV record are enough, no web server on the domain. The office rechecks them daily and suspends a domain whose records are gone for 3 days. A suspended domain passes to another owner only after the office has found that owner's records in place in every 6-hour slot of 72 hours, at a random time of each slot that it picks, the slots starting at a random time that nobody is shown; a failure starts again, and checks the claimant asks for do not count. The previous owner's addresses are then closed: senders get `410 address-closed` (never "ordinary email"), letters waiting for them come back as `closed`, and their devices may leave a signed move pointer for 30 days, which senders get until 90 days after the closure. If the domain comes back to its previous owner, their addresses are served again. Only answers validated by DNSSEC through the office's own resolver, and shown to be what the zone's own name servers serve at that moment, count toward a suspension or a takeover (see [Resolver for domain checks](#resolver-for-domain-checks)), so a domain whose zone is not signed is never suspended or passed to another owner. The owner's devices are alerted at once when the domain is suspended, when another owner's records begin to check out for it and when it passes, and the owner's domain status lists the records of other claims published for the domain.
 - Push signals: a device that is not connected is woken with an empty push through a push gateway when something is stored for it. The office never sees push tokens, only opaque handles.
 - Blocks, rate limits that people never reach, reserved names and look-alikes of them, names never reused.
+- Abuse resistance (PROTOCOL.md section 13): a daily budget of first letters per sender that replies raise and reports lower, budgets per remote sender and domain, reports proven by report tags and passed to the sender's office, growing delays for prekey claims without a letter, limits on lookups of missing addresses. Its own people are held to the limits of other post offices before they are asked, per post office rather than per domain: the domains discovery finds at one host and port, or under one domain key, share one budget, so a burst of letters to people who exist across several domains of one post office is never refused there.
+- Old email (PROTOCOL.md section 12): ordinary email to a DearPost address is accepted only for compatibility, sealed at once to the recipient's devices and never stored in plain text; unpicked old email is deleted after 3 days. It arrives over LMTP from a front mail server or over the built-in SMTP receiver. Mass mail is refused by technical signs; an owner who turns old email off gets refusals that invite the sender to DearPost. The office never sends ordinary email.
 
 This repository also has the push gateway, a separate program (see below).
 
-Not yet: receiving ordinary email over LMTP.
+Not yet: counting reports against every address of one registration account.
 
 ## Run
 
@@ -41,7 +43,7 @@ go build ./cmd/postoffice
 | `-api` | Public base URL of this office. |
 | `-listen` | HTTP address behind a reverse proxy (default `:8080`). |
 | `-acme` | Serve HTTPS on :443 with Let's Encrypt instead. |
-| `-data` | Data directory: `domain.key`, `registration.key`, `vrf.key`, `kt-head`, `postoffice.db`, `hash.key` and `cache.area`. Back up `domain.key`, `registration.key`, `vrf.key` and `postoffice.db`; never back up the cache or `hash.key`, and never restore `kt-head` from a backup. Without `registration.key` the office no longer recognises the accounts addresses were registered with. |
+| `-data` | Data directory: `domain.key`, `registration.key`, `vrf.key`, `office.secret`, `kt-head`, `postoffice.db`, `hash.key` and `cache.area`. Back up `domain.key`, `registration.key`, `vrf.key`, `office.secret` and `postoffice.db`; never back up the cache or `hash.key`, and never restore `kt-head` from a backup. Without `registration.key` the office no longer recognises the accounts addresses were registered with. |
 | `-cache` | Size of the envelope cache (default `5GiB`, at least `64MiB`). Reserved on disk at start; the office never stores more. It can be raised or lowered between restarts. See [Sizing the cache](#sizing-the-cache). |
 | `-cache-path` | Where the cache file lives, if not in the data directory. |
 | `-sender-share` | Most of the cache one sender address may send in any 7 days (default `0.05`). |
@@ -80,7 +82,33 @@ go build ./cmd/postoffice
 | `-dns-lookup-resolver` | The lookup resolver: `host[:port]` or `tls://host[:port]`, and it may be reached in plaintext. By default the system resolver. It must not be the same server as `-dns-resolver` (compared after normalising the host and the port); the office also warns at start if `/etc/resolv.conf` names the counting resolver. |
 | `-restored` | Start with this once after any restore, snapshot rollback or copy of `postoffice.db`: it deletes all one-time prekeys, which the office would otherwise hand out a second time. |
 
-Every flag except `-restored` can also be set with an environment variable, for example `DEARPOST_DOMAINS`.
+The office creates and migrates `postoffice.db` when it starts, and refuses to start on a database that a newer version migrated: to roll back, restore the database from before the upgrade.
+
+Old email:
+
+| Flag | Meaning |
+|---|---|
+| `-lmtp-listen` | LMTP for a front mail server, `host:port` or `unix:/path`. |
+| `-policy-listen` | Postfix policy delegation server, `host:port` or `unix:/path`. |
+| `-socketmap-listen` | Postfix socketmap server, `host:port` or `unix:/path`. |
+| `-milter-listen` | Postfix milter that refuses at the end of data, before Postfix queues the message, `host:port` or `unix:/path`. |
+| `-lmtp-nexthop` | Postfix transport the socketmap's `transport` map gives for DearPost addresses, e.g. `lmtp:inet:127.0.0.1:2424`. Behind a Postfix with mailboxes of its own, use a static transport map instead (see below). |
+| `-trusted` | Networks allowed on the four services above (default loopback; empty: unix sockets only). Unix sockets are created with mode 0660. |
+| `-policy-max-conns`, `-socketmap-max-conns`, `-milter-max-conns` | Connections at the same time (default 256; Postfix keeps one per smtpd process, up to 100 by default). |
+| `-smtp-listen` | Built-in SMTP receiver, when the office itself is the MX. Needs `-oldmail-postmaster`. |
+| `-smtp-hostname` | Host name in the greeting and `Received` fields (default: the primary domain). |
+| `-smtp-tls-cert`, `-smtp-tls-key` | PEM files for STARTTLS; renewed files are picked up without a restart. |
+| `-oldmail-domains` | Domains whose MX leads here (default: all served domains when `-smtp-listen` or `-lmtp-listen` is set, otherwise none; `none` turns old email off). Leave out mixed domains whose MX points to another provider. |
+| `-oldmail-own-senders` | Domains that also send ordinary email from mailboxes of the front mail server. Other served domains send none, so mail claiming to come from them is refused as forged. |
+| `-oldmail-postmaster` | DearPost address that receives mail for `postmaster@`, `abuse@` and the other role addresses. |
+| `-oldmail-max-size` | Largest old email (default `25MiB`). |
+| `-oldmail-memory` | Memory for messages being received and sealed, all connections together (default `256MiB`). It must hold at least five times `-oldmail-max-size`: one message being received and the same message being sealed. Sealing gets half, and never less than it needs for one message; receiving gets the rest. |
+| `-bulk-rules` | File with extra signs of mass mail: `header <field>`, `header <field> <value prefix>`, `domain <domain>`. |
+| `-invite-base` | Prefix of invitation links in refusals (default `https://dearpost.app/invite`). |
+| `-oldmail-authserv-id` | Authserv-id of the `Authentication-Results` field the front mail server adds, usually its host name. With it, old email the front server could not hand over for 3 days is bounced to a sender that field shows genuine (SPF passed for the domain of the envelope sender); without it such mail is never bounced. The recipient gets a notice either way. |
+| `-print-header-checks` | Print Postfix `header_checks` that refuse mass mail, and exit. |
+
+Every flag except `-restored` and `-print-header-checks` can also be set with an environment variable, for example `DEARPOST_DOMAINS` or `DEARPOST_LMTP_LISTEN`.
 
 App Attest keys are judged by what Apple signs into the attestation, not by the app identifier the client names. The key policy of a Mac with System Integrity Protection and full security passes under both identifiers. Under the iPhone app's identifier the office also accepts the key policy of iPhone keys (as in Apple's sample attestation) or none (older systems), and refuses any other policy and any key whose attestation names macOS without the Mac policy, so a Mac without System Integrity Protection cannot register as the iPhone or iPad app (an iPad app on a Mac, a Catalyst build, a decrypted copy). Before launch, check real attestations of iPhone, iPad, the iPad app on a Mac, the Mac app and a Catalyst build against this rule, and of Macs on older macOS versions with System Integrity Protection turned off: if such a Mac attests with neither a key policy nor an OS name, it passes as an older iPhone. The office counts the policies it does not recognise (`unknown_key_policies` in the hourly `registration` log line, `Office.RegistrationStats`) and, separately, keys with neither a policy nor an OS name (`bare_app_attest_keys`); if real devices show up among the unknown ones, `-app-attest-allow-unknown-key-policies` switches the extra rule off while it is fixed.
 
@@ -361,6 +389,74 @@ Unbound is not supported as the counting resolver. With `cache-max-ttl: 0` and `
 
 `go test ./internal/resolver -run TestRealResolvers` runs BIND and Unbound in Docker, with and without a cache, against a test name server, and checks that without a cache no other lookup leaves anything a later one is answered from (chains of 1, 9 and 12 CNAMEs, and a chain answered too slowly for the office), and that every answer has a TTL of 0. It also runs two setups with a cache that a TTL alone did not show: BIND without a cache forwarding to BIND with one, which answers from that cache with a TTL of 0, and BIND keeping negative answers for at least 90 seconds (`min-ncache-ttl 90`) from a zone whose SOA MINIMUM is 0, which a negative TTL taken as the lower of the SOA record's TTL and its MINIMUM would show as 0. After the zone changes, the answers of these two are not shown fresh, while those of BIND and Unbound without a cache are, with the new records. With `DEARPOST_DOCKER_INTERNET=1` it also runs the probe, with a walk from the real root servers: it passes for BIND without a cache and fails for BIND and Unbound with a cache and for BIND with a negative cache. BIND forwarding to a cache may pass it, which is why answers must also be shown fresh. Lookups of real names through BIND without a cache are shown fresh.
 
+## Old email behind Postfix
+
+When a Postfix server already receives mail for the domain, it stays in front: it keeps its own mailboxes and passes mail for DearPost addresses to the office over LMTP. Its spam filter checks the mail first. The office never stores it in plain text, but Postfix writes every message to its queue on disk before delivering it, and a message for a DearPost address it could not hand over stays there, in plain text, until the office takes it or it ends: up to 3 days while the office defers it, and up to `maximal_queue_lifetime` while the office is down. Keep the Postfix queue (`/var/spool/postfix`) on an encrypted disk, and watch that the office is up. The server's own mailboxes must never depend on the office: if the office is down, mail for them is delivered as usual, and only mail for DearPost addresses waits. Run the office with, for example, `-lmtp-listen 127.0.0.1:2424 -policy-listen 127.0.0.1:2526 -socketmap-listen 127.0.0.1:2527 -milter-listen 127.0.0.1:2528`, and add to Postfix `main.cf`:
+
+```
+# Every domain with DearPost addresses is a virtual mailbox domain,
+# domains with DearPost addresses only included.
+virtual_mailbox_domains = <existing domains>, example.org
+# DearPost addresses are mailboxes of the post office. The office is asked
+# only about recipients the existing maps do not know; while it is down,
+# such recipients get a temporary error.
+virtual_mailbox_maps = <existing maps>, socketmap:inet:127.0.0.1:2527:recipient
+# Mail for the DearPost domains goes to the office over LMTP, but for the
+# server's own mailboxes there. A static map: the transport of a recipient
+# never depends on the office being up.
+transport_maps = <existing maps>, hash:/etc/postfix/dearpost_transport
+# Ask the post office about every recipient while the sender is connected:
+# unknown addresses, old email turned off, forged and automatic senders,
+# the declared size and temporary limits are refused in the SMTP session,
+# by the sender's own server, never by a bounce from this one. If the
+# office does not answer within 3 seconds, the check is skipped at once.
+smtpd_recipient_restrictions = <existing restrictions>, check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
+# Admit the message at the end of data, with its real size, and reserve
+# its room until Postfix hands it over. Keep any existing entries.
+smtpd_end_of_data_restrictions = <existing restrictions>, check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
+# Refuse in the session, before the message is queued, what only the
+# message itself shows (mass mail, a header too large, a header line longer
+# than 998 characters, the real size), when every recipient is a DearPost
+# address. After any existing milter,
+# such as Rspamd; if the office is down or does not answer in time, mail
+# goes on and is judged at LMTP time.
+smtpd_milters = <existing milters>, { inet:127.0.0.1:2528, protocol=6, connect_timeout=5s, command_timeout=5s, content_timeout=15s, default_action=accept }
+# Mail for DearPost addresses waits in the queue while the office is down.
+# The office ends a message Postfix has held for 3 days (see below), so
+# Postfix must keep it longer: never less than 3 days, 5 days is the
+# default. A message still there when this time runs out, because the
+# office was down longer, makes Postfix write a notice of non-delivery to
+# its sender, who may be forged: raise the lifetime, or watch the office.
+maximal_queue_lifetime = 5d
+# Queue ids that are not reused, by which the office knows a message it
+# admitted at the end of data.
+enable_long_queue_ids = yes
+# Pass lines on over LMTP as they came, unfolded. The office refuses a
+# message with a header line longer than 998 characters (RFC 5322); folded
+# by Postfix, such a line could end the header section for the office
+# before fields Postfix and its filters saw.
+lmtp_line_length_limit = 0
+```
+
+`/etc/postfix/dearpost_transport` (run `postmap` on it after every change) names the DearPost domains, and the server's own mailboxes on them with the null entry `:`, which keeps their usual transport:
+
+```
+example.org          lmtp:inet:127.0.0.1:2424
+owner@example.org    :
+```
+
+With `-oldmail-postmaster` set, the socketmap also knows `postmaster@`, `abuse@` and the other role addresses on these domains, and the office passes their mail to that DearPost address. If the front server keeps role addresses on these domains as mailboxes of its own, list them in its existing maps and with `:` in `dearpost_transport`, like its other mailboxes; the existing maps answer first.
+
+Do not put the socketmap into `transport_maps`, not even after the existing maps. Postfix looks up the full address of every recipient in each map before it tries the domain, and defers the message when a map cannot answer: while the office is down, mail for the server's own mailboxes, and for every other domain on the server, would wait too.
+
+Place the policy check after `reject_unauth_destination` and before any `permit` that could match mail from the internet. With these time limits an office that accepts connections but does not answer delays mail for the server's own mailboxes by about 8 seconds a session (the milter's and the policy check's time limits; measured with Postfix 3.7), not by minutes. A session for a DearPost address then waits for Postfix's fixed socketmap time limit of 100 seconds and gets a temporary error; the sender's server retries. A message for a DearPost address and one of the server's own mailboxes together waits as long, about 105 seconds in all, before Postfix accepts it for its own mailbox. Put the names of the front server's own mailboxes on these domains into `-reserved-file`: nobody can register them as DearPost addresses, and the office leaves mail for them to Postfix. The settings in braces need Postfix 3.0 or later. An older Postfix has no default action for a policy service that does not answer: while the office is down it would defer mail for the server's own mailboxes too, so do not use it in front of an office. When smtpd runs chrooted, a unix socket for the milter goes under the chroot: `-milter-listen unix:/var/spool/postfix/dearpost/milter` and `smtpd_milters = unix:/dearpost/milter`, with Postfix in the socket's group.
+
+Check once, and after every change of the configuration, that the office is not in the way of the server's own mail. Stop the office, then send a test message (with `swaks` or any mail client) to one of the server's own mailboxes and one to a DearPost address. The first is delivered at once and `postqueue -p` does not list it; the second is refused with a temporary error during the session, or waits in the queue. Start the office again: the waiting message is delivered within the next queue run (`postqueue -f` delivers it at once).
+
+Over LMTP the office never refuses: Postfix has accepted the message already, and a refusal would make it send a notice of non-delivery, often to a forged sender. It takes every recipient and every sender Postfix accepted, decides at the end of data, and drops what it refuses for good, with the reason in its reply. Mail for an address that was a DearPost address once and is gone is dropped like other refused mail, never bounced, whether or not its sender is authenticated. A recipient that was never a DearPost address, such as one of the server's own mailboxes missing from `dearpost_transport`, gets `451 4.3.0` instead, however long Postfix has held the message: the mail stays in the queue (`postqueue -p` shows the reason) until the route is fixed, or until `maximal_queue_lifetime` ends, when Postfix returns it to its sender. A recipient the policy check admitted at the end of data is not held to the hourly and network limits again; only a full cache can still defer it. A message deferred for a temporary reason waits in the Postfix queue, but once Postfix has held it for 3 days (by the date of the `Received` field Postfix added) it ends: the recipient gets a short notice that an ordinary email could not be delivered, naming the sender's domain only when SPF authenticated it as below and an unknown sender otherwise, and Postfix writes a notice to the sender only if `-oldmail-authserv-id` is set and Postfix's own `Authentication-Results` field shows SPF passing for the domain of the envelope sender. DMARC or DKIM alone never makes it write a notice: they vouch for the `From` field, and a signed message can be sent again with any envelope sender. Configure the front server to add exactly one such field (with Rspamd, the `authentication-results` routine of its `milter_headers` module), and to remove fields that claim its authserv-id from incoming mail; a message with two of them is never bounced. With the milter, a message for DearPost addresses only is refused during the session instead, by the sender's own server. A message for DearPost addresses and ordinary mailboxes together goes on: one reply cannot refuse it for some recipients only. If Postfix serves only DearPost domains, also add the output of `postoffice -print-header-checks` to its `header_checks`; on a server that also has ordinary mailboxes these rules would refuse mass mail for those mailboxes too, so leave them out. Keep Postfix's `message_size_limit` at or below `-oldmail-max-size`.
+
+A domain that hosts only DearPost addresses publishes SPF `v=spf1 -all` and DMARC `p=reject`. A domain that also has ordinary mailboxes publishes SPF for its mail server, DMARC `p=reject`, and is listed in `-oldmail-own-senders`.
+
 ## Docker
 
 The image is built from the directory that holds both this repository and `protocol`:
@@ -379,6 +475,8 @@ docker run -v dearpost-push:/var/lib/dearpost-push -v ./secrets:/secrets:ro -p 1
 
 The port is published on the loopback address only, for a reverse proxy on the same host; clients must not reach the gateway around the proxy. The container sees the proxy's requests coming from the gateway address of its Docker network, 172.17.0.1 on the default bridge; with `--network host` it is 127.0.0.1. The gateway's secrets live in the named volume `dearpost-push`; back it up. The image declares no anonymous volume, so a container started without the volume fails at once instead of running with keys that vanish with it.
 
+The image runs without root, so mail services listen on high ports inside the container (by convention LMTP 2424, SMTP 2525, policy 2526, socketmap 2527, milter 2528); map port 25 of the host to 2525 when the office itself is the MX. A front Postfix on the host reaches the container's published ports on loopback; list the Docker bridge network in `-trusted` if the office sees its requests from there.
+
 ## Test
 
 ```bash
@@ -393,6 +491,19 @@ The probes that judge answers by when they come (that no answer shows a recipien
 
 ```bash
 DEARPOST_TIMING=1 go test -count=1 -run 'Hide|StepCounts' ./internal/office
+```
+
+The old email tests deliver old email over LMTP and SMTP with STARTTLS and open it with a client device, and exercise the policy, milter and socketmap servers, first-letter budgets, acceptances, reports between offices and claim limits. The SMTP and LMTP engine has conversation tests and fuzz tests for its parsers and for whole SMTP and milter sessions:
+
+```bash
+go test ./internal/smtpd -run '^$' -fuzz FuzzSession -fuzztime 1m
+go test ./internal/smtpd -run '^$' -fuzz FuzzMilter -fuzztime 1m
+```
+
+A further test runs Postfix 3.7 from Debian 12 in Docker in front of an office, configured as above, and checks that the office and its clients read every message it takes as Postfix and its filters did: bare CRs, odd and long field names, long lines and mass mail. It builds a Docker image from Debian packages, so it runs only when asked:
+
+```bash
+DEARPOST_POSTFIX=1 go test ./internal/postfixtest
 ```
 
 ## License

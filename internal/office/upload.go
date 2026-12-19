@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"errors"
 	"hash"
 	"io"
@@ -62,7 +63,7 @@ const (
 )
 
 // maxDeliveryFraming bounds what a delivery adds to its envelope: the
-// sender address, the meta (at most dearpost.MaxDeliveryMeta) and the
+// sender address, the meta (at most dearpost.MaxMeta) and the
 // CBOR around them (PROTOCOL.md, section 10.2).
 const maxDeliveryFraming = 8 << 10
 
@@ -70,10 +71,15 @@ const maxDeliveryFraming = 8 << 10
 type envelopeSender struct {
 	address string      // the sender's address
 	device  *deviceAuth // a device of this post office; nil for a delivery
-	// meta is what the post office that delivered the envelope says about
-	// it besides its sender (the delivery's meta, section 10.2); nil if
-	// nothing, and for a device.
-	meta []byte
+	// acceptances are those the sender holds from the recipient, sent by
+	// a device in its DearPost-Meta (section 9.5); nil for a delivery.
+	acceptances []dearpost.Acceptance
+	// domain is the domain of the post office that delivered the envelope
+	// (the signer of the delivery), and meta what it says about the
+	// envelope besides its sender (the delivery's meta, section 10.2);
+	// both empty for a device.
+	domain string
+	meta   dearpost.DeliveryMeta
 }
 
 func (s envelopeSender) remote() bool { return s.device == nil }
@@ -86,6 +92,10 @@ var errBodySum = errors.New("body does not match its signature")
 func (o *Office) handleSend(w http.ResponseWriter, r *http.Request) {
 	defer clearDeadline(w)
 	p, a, ok := o.deviceHead(w, r)
+	if !ok {
+		return
+	}
+	acceptances, ok := postMeta(w, r)
 	if !ok {
 		return
 	}
@@ -119,7 +129,28 @@ func (o *Office) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 	// The body is the envelope: its signed hash names it.
-	o.receive(w, r, envelopeSender{address: a.address, device: a}, n, body, sha256.New(), p.BodySHA256(), p.BodySHA256())
+	o.receive(w, r, envelopeSender{address: a.address, device: a, acceptances: acceptances}, n, body, sha256.New(), p.BodySHA256(), p.BodySHA256())
+}
+
+// postMeta reads the DearPost-Meta header of a device's post (section
+// 9.5): at most one, and one that is present is not empty. It returns the
+// acceptances the sender holds from the recipient.
+func postMeta(w http.ResponseWriter, r *http.Request) ([]dearpost.Acceptance, bool) {
+	var m dearpost.PostMeta
+	var err error
+	switch metas := r.Header.Values(dearpost.HeaderMeta); {
+	case len(metas) > 1:
+		err = errors.New("more than one meta")
+	case len(metas) == 1 && metas[0] == "":
+		err = errors.New("an empty meta")
+	case len(metas) == 1:
+		m, err = dearpost.ParsePostMeta(metas[0])
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "bad "+dearpost.HeaderMeta)
+		return nil, false
+	}
+	return m.Acceptances, true
 }
 
 // allowSend checks that the sender's domain is still served here (a hosted
@@ -191,7 +222,12 @@ func (o *Office) handleFedDeliver(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "sender is not on the signing domain")
 		return
 	}
-	o.receive(w, r, envelopeSender{address: from, meta: meta}, n-int64(k), body, h, p.BodySHA256(), envSum)
+	dm, err := dearpost.Delivery{Meta: meta}.DecodeMeta()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "bad meta")
+		return
+	}
+	o.receive(w, r, envelopeSender{address: from, domain: domain, meta: dm}, n-int64(k), body, h, p.BodySHA256(), envSum)
 }
 
 // ----- the common way of an envelope -----
@@ -339,23 +375,28 @@ func (o *Office) streamEnvelope(u *store.Upload, body io.Reader, n int64, h hash
 	return dearpost.EnvelopeInfo{}, nil, nil, &envelopeError{err}
 }
 
-// sealedTo collects the devices an envelope's keys are sealed for, as it
-// is read, so the recipient's post office can tell an envelope sealed from
-// an old record (PROTOCOL.md, section 9.5). The ids are kept end to end:
-// at most the envelope's own size, which bounds the number of keys.
+// sealedTo collects the devices and prekeys an envelope's keys are sealed
+// to, as it is read, so the recipient's post office can tell an envelope
+// sealed from an old record (PROTOCOL.md, section 9.5) and settle the
+// claims of its writer (section 13.5). Each key is its device id and its
+// prekey id, kept end to end: at most the envelope's own size, which
+// bounds the number of keys.
 type sealedTo []byte
+
+// sealedKeySize is what sealedTo keeps of one key.
+const sealedKeySize = dearpost.DeviceIDSize + 8
 
 func (s *sealedTo) add(k dearpost.SealedKey) error {
 	if len(k.DeviceID) != dearpost.DeviceIDSize {
 		return errors.New("dearpost: malformed envelope")
 	}
-	*s = append(*s, k.DeviceID...)
+	*s = binary.BigEndian.AppendUint64(append(*s, k.DeviceID...), k.PrekeyID)
 	return nil
 }
 
 // any reports whether the envelope has a key for one of the devices.
 func (s sealedTo) any(devices [][]byte) bool {
-	for i := 0; i+dearpost.DeviceIDSize <= len(s); i += dearpost.DeviceIDSize {
+	for i := 0; i+sealedKeySize <= len(s); i += sealedKeySize {
 		for _, d := range devices {
 			if bytes.Equal(s[i:i+dearpost.DeviceIDSize], d) {
 				return true
@@ -363,6 +404,43 @@ func (s sealedTo) any(devices [][]byte) bool {
 		}
 	}
 	return false
+}
+
+// each calls f with the device and prekey of every key.
+func (s sealedTo) each(f func(deviceID []byte, prekeyID uint64)) {
+	for i := 0; i+sealedKeySize <= len(s); i += sealedKeySize {
+		f(s[i:i+dearpost.DeviceIDSize], binary.BigEndian.Uint64(s[i+dearpost.DeviceIDSize:]))
+	}
+}
+
+// letterMeta is what a letter's item holds besides the envelope, for the
+// recipient's devices: the report tag of a first letter (section 13.3)
+// and the acceptances (section 13.2). It is stored with the item and
+// handed out with the envelope, outside it.
+type letterMeta struct {
+	ReportTag   []byte                `cbor:"report_tag,omitempty"`
+	Acceptances []dearpost.Acceptance `cbor:"acceptances,omitempty"`
+}
+
+// encode returns the stored form of m, or nil if it holds nothing.
+func (m letterMeta) encode() []byte {
+	if len(m.ReportTag) == 0 && len(m.Acceptances) == 0 {
+		return nil
+	}
+	return dearpost.MustMarshal(m)
+}
+
+// decodeLetterMeta reads the stored form of a letter's meta into its item.
+func decodeLetterMeta(b []byte, it *dearpost.InboxItem) error {
+	if len(b) == 0 {
+		return nil
+	}
+	var m letterMeta
+	if err := dearpost.Unmarshal(b, &m); err != nil {
+		return err
+	}
+	it.ReportTag, it.Acceptances = m.ReportTag, m.Acceptances
+	return nil
 }
 
 // envelopeSink takes the bytes of an envelope as its reader reads them:
@@ -530,11 +608,7 @@ func (o *Office) deliverChecked(w http.ResponseWriter, r *http.Request, u *store
 			return
 		}
 		anchor(r)
-		if err := o.commitLocal(ctx, u, info, keys, snd.address, sum); errors.Is(err, errAddressClosed) {
-			o.writeClosed(w, ctx, info.To)
-		} else {
-			o.writeDeliveryResult(w, err)
-		}
+		o.deliverLocal(w, ctx, u, info, keys, snd, sum)
 	case snd.remote():
 		u.Discard(ctx)
 		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoPostOffice, "")
@@ -543,20 +617,71 @@ func (o *Office) deliverChecked(w http.ResponseWriter, r *http.Request, u *store
 	}
 }
 
-// commitLocal stores a checked upload for the devices of a local address
-// (section 8.2), or drops it when the recipient blocks the sender. Both
-// take the same steps up to the answer. sum names the envelope for its
-// retries.
-func (o *Office) commitLocal(ctx context.Context, u *store.Upload, info dearpost.EnvelopeInfo, keys sealedTo, from string, sum []byte) error {
+// deliverLocal delivers a durable upload to a local address and answers
+// the sender. Whether the recipient exists is told under the limits on
+// lookups (section 13.5): per person for a local sender, per writer and
+// post office for a delivery, which a valid acceptance from the recipient
+// lets through. A letter to nobody spends no other budget. Then the
+// letter is a reply or a first letter (section 13.2), and a first letter
+// spends the sender's budget only if it is stored.
+func (o *Office) deliverLocal(w http.ResponseWriter, ctx context.Context, u *store.Upload, info dearpost.EnvelopeInfo, keys sealedTo, snd envelopeSender, sum []byte) {
+	var miss *fedMiss
+	if snd.remote() {
+		var ok bool
+		history := o.accepted(ctx, snd.meta.Acceptances, info.To, snd.address, o.cfg.Now())
+		if miss, ok = o.takeFedMiss(w, snd.domain, snd.address, history); !ok {
+			u.Discard(ctx)
+			return
+		}
+	} else if !o.admitLookup(w, snd.address, info.To) {
+		u.Discard(ctx)
+		return
+	}
 	rec, err := o.localRecord(ctx, info.To)
-	if errors.Is(err, store.ErrNotFound) {
-		u.Discard(ctx)
-		return errNoAddress
+	if miss != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound): // a miss
+		case err != nil && !errors.Is(err, errAddressClosed):
+			miss.giveBack()
+		default:
+			miss.found(info.To) // a closed address exists
+		}
 	}
-	if err != nil { // errAddressClosed among others
+	if err != nil {
 		u.Discard(ctx)
-		return err
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			o.writeDeliveryResult(w, errNoAddress)
+		case errors.Is(err, errAddressClosed):
+			o.writeClosed(w, ctx, info.To)
+		default:
+			o.writeDeliveryResult(w, err)
+		}
+		return
 	}
+	var first, ok bool
+	var settle func(taken bool)
+	if snd.remote() {
+		first, settle, ok = o.admitRemoteLetter(w, ctx, snd.address, snd.domain, info.To, snd.meta.Acceptances)
+	} else {
+		first, settle, ok = o.admitLetter(w, ctx, snd.address, info.To, snd.acceptances)
+	}
+	if !ok {
+		u.Discard(ctx)
+		return
+	}
+	err = o.commitLocal(ctx, u, info, keys, snd, sum, rec, first)
+	settle(err == nil) // a letter not taken spends no budget
+	o.writeDeliveryResult(w, err)
+}
+
+// commitLocal stores a checked upload for the devices of rec, a local
+// address (section 8.2), or drops it when the recipient blocks the sender.
+// Both take the same steps up to the answer. sum names the envelope for
+// its retries. A first letter gets a report tag (section 13.3); every
+// letter gets the acceptances of section 13.2 for its recipient's devices.
+func (o *Office) commitLocal(ctx context.Context, u *store.Upload, info dearpost.EnvelopeInfo, keys sealedTo, snd envelopeSender, sum []byte, rec dearpost.AddressRecord, first bool) error {
+	from := snd.address
 	now := o.cfg.Now()
 	devices := activeDeviceIDs(rec, now)
 	// With no active device there is nothing to seal for yet: the sender
@@ -572,6 +697,30 @@ func (o *Office) commitLocal(ctx context.Context, u *store.Upload, info dearpost
 		u.Discard(ctx)
 		return errStaleRecord
 	}
+	// The writer's claims are settled before the block is checked, so a
+	// blocked sender meets exactly what any other sender meets (section
+	// 13.4).
+	o.letterArrived(from, rec.Address, keys)
+	var lm letterMeta
+	var remoteAcc *dearpost.Acceptance
+	if snd.remote() {
+		remoteAcc = snd.meta.Acceptance
+	}
+	acc, err := o.acceptancesFor(ctx, from, rec.Address, remoteAcc, now)
+	if err != nil {
+		u.Discard(ctx)
+		return err
+	}
+	lm.Acceptances = acc
+	if first {
+		// The delivery tag of the sending post office is opaque here, and
+		// kept only within its bounds (section 13.3).
+		var remoteTag []byte
+		if snd.remote() && len(snd.meta.ReportTag) <= dearpost.MaxDeliveryTag {
+			remoteTag = snd.meta.ReportTag
+		}
+		lm.ReportTag = o.reportTag(info.EnvelopeID, from, rec.Address, remoteTag, now)
+	}
 	blocked, err := o.store.IsBlocked(ctx, rec.Address, dearpost.AddressHash(from))
 	if err != nil {
 		u.Discard(ctx)
@@ -586,6 +735,7 @@ func (o *Office) commitLocal(ctx context.Context, u *store.Upload, info dearpost
 		Discard: blocked,
 		Sum:     sum,
 		Tags:    o.tagsOf(from),
+		Meta:    lm.encode(),
 	})
 	switch {
 	case errors.Is(err, store.ErrRepeat):
@@ -611,11 +761,43 @@ func (o *Office) commitLocal(ctx context.Context, u *store.Upload, info dearpost
 // envelope the other post office took is remembered by sum, so a retry
 // after a lost answer is answered here, without asking it again. The step
 // counts from its answer (remote).
+//
+// The envelope goes on unchanged; what this post office says about it goes
+// into the delivery's meta (section 10.2): its acceptance for the
+// recipient's devices, the acceptances it did not issue for the other post
+// office, and the delivery tag of a first letter. A first letter spends
+// the sender's budget only if the other post office takes it (section
+// 13.2), and whether the recipient exists is told under the limits on the
+// sender's misses there (section 13.5).
 func (o *Office) forward(w http.ResponseWriter, r *http.Request, u *store.Upload, info dearpost.EnvelopeInfo, snd envelopeSender, sum []byte) {
 	ctx := r.Context()
 	_, domain := dearpost.SplitAddress(info.To)
 	_, fromDomain := dearpost.SplitAddress(snd.address)
-	prefix := dearpost.DeliveryPrefix(snd.address, nil, sum)
+	first, settle, ok := o.admitLetter(w, ctx, snd.address, info.To, snd.acceptances)
+	if !ok {
+		u.Close()
+		return
+	}
+	taken := false
+	defer func() { settle(taken) }()
+	now := o.cfg.Now()
+	acc, err := o.issueAcceptance(ctx, snd.address, info.To, fromDomain, now)
+	if err != nil {
+		u.Close()
+		o.internal(w, err)
+		return
+	}
+	dm := dearpost.DeliveryMeta{Acceptance: &acc, Acceptances: o.othersAcceptances(snd.acceptances)}
+	if first {
+		dm.ReportTag = o.fedTag(info.EnvelopeID, snd.address, domain, now)
+	}
+	meta, err := dm.Encode()
+	if err != nil {
+		u.Close()
+		o.internal(w, err)
+		return
+	}
+	prefix := dearpost.DeliveryPrefix(snd.address, meta, sum)
 	// The signature needs the hash of the body before the body is sent.
 	h := sha256.New()
 	h.Write(prefix)
@@ -631,11 +813,16 @@ func (o *Office) forward(w http.ResponseWriter, r *http.Request, u *store.Upload
 		o.writeDeliveryResult(w, err)
 		return
 	}
+	miss, ok := o.takeOwnMiss(ctx, w, snd.address, domain)
+	if !ok {
+		u.Close()
+		return
+	}
 	size := int64(len(prefix)) + u.Size()
 	timeout := 30*time.Second + time.Duration(size)*time.Second/time.Duration(minOfficeRate)
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	ok := o.remote(w, r, cctx, domain, outbound{
+	_, ok = o.remoteSeen(w, r, cctx, domain, outbound{
 		method: http.MethodPost,
 		path:   "/v0/federation/envelopes",
 		signer: fromDomain,
@@ -643,7 +830,8 @@ func (o *Office) forward(w http.ResponseWriter, r *http.Request, u *store.Upload
 		size:   size,
 		sum:    h.Sum(nil),
 		limit:  maxErrorAnswer,
-	}, nil)
+	}, nil, miss.settle)
+	taken = ok
 	if ok {
 		if err := u.Finish(ctx, sum, o.cfg.Now().Add(dearpost.EnvelopeTTL).Unix(), o.tagsOf(snd.address)); err != nil {
 			o.log.Warn("finish upload", "err", err)
@@ -696,8 +884,19 @@ const officeDownRetry = 5 * time.Minute
 
 // ----- resumable uploads (section 9.5) -----
 
+// uploadMeta is what a resumable upload keeps until it is complete: the
+// upload request and the acceptances of its DearPost-Meta (section 9.5).
+type uploadMeta struct {
+	Request     []byte                `cbor:"request"`
+	Acceptances []dearpost.Acceptance `cbor:"acceptances,omitempty"`
+}
+
 func (o *Office) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 	a, body, ok := o.readDevice(w, r, o.sendMem, maxSmallBody)
+	if !ok {
+		return
+	}
+	acceptances, ok := postMeta(w, r)
 	if !ok {
 		return
 	}
@@ -715,6 +914,12 @@ func (o *Office) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !o.allowSend(w, a.address) {
+		return
+	}
+	_, toDomain := dearpost.SplitAddress(to)
+	// Whether a local recipient exists is told under the limit on the
+	// addresses a person looks up (section 13.5).
+	if o.isLocal(toDomain) && !o.admitLookup(w, a.address, to) {
 		return
 	}
 	anchor(r)
@@ -747,7 +952,8 @@ func (o *Office) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 	snd := envelopeSender{address: a.address, device: a}
 	u, err := o.store.BeginUpload(ctx, store.UploadSpec{
 		Sender: a.address, Size: int64(req.Size), Quota: o.quotaFor(snd),
-		Resumable: true, ID: id, Expires: expires, Meta: body,
+		Resumable: true, ID: id, Expires: expires,
+		Meta: dearpost.MustMarshal(uploadMeta{Request: body, Acceptances: acceptances}),
 		// Reserving takes as long as the size the sender chose; what
 		// follows reads the recipient and takes the writer.
 		Reserved: func() { anchor(r) },
@@ -757,7 +963,7 @@ func (o *Office) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 		o.writeDeliveryResult(w, err)
 		return
 	}
-	if _, domain := dearpost.SplitAddress(to); o.isLocal(domain) {
+	if o.isLocal(toDomain) {
 		if _, err := o.localRecord(ctx, to); err != nil {
 			u.Discard(ctx)
 			if errors.Is(err, store.ErrNotFound) {
@@ -907,12 +1113,18 @@ func (o *Office) handleUploadPut(w http.ResponseWriter, r *http.Request) {
 	}
 	// The last part: the whole envelope is checked and delivered, and
 	// there is nothing to record for a resumed upload.
+	var um uploadMeta
 	var req dearpost.UploadRequest
-	if err := dearpost.Unmarshal(u.Meta(), &req); err != nil {
+	err = dearpost.Unmarshal(u.Meta(), &um)
+	if err == nil {
+		err = dearpost.Unmarshal(um.Request, &req)
+	}
+	if err != nil {
 		u.Discard(ctx)
 		o.internal(w, err)
 		return
 	}
+	snd.acceptances = um.Acceptances
 	o.finishUpload(w, r, u, snd, &req)
 }
 

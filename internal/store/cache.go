@@ -103,6 +103,13 @@ type Item struct {
 	Data    []byte
 	Seq     int64  // delivery order, for paging (PendingPage)
 	Reason  string // why an unpicked item left the cache (Expired)
+	// Meta is what the devices get with an envelope besides it, as the
+	// post office encoded it (its report tag and acceptances); empty if
+	// nothing. It is kept with the item and returned by PendingPage.
+	Meta []byte
+	// Discard drops the item once it is charged, as for a letter to a
+	// recipient who blocked its sender (Commit.Discard): PutItem only.
+	Discard bool
 
 	ref int64
 }
@@ -399,7 +406,7 @@ func (s *Store) PutItem(ctx context.Context, it Item, devices [][]byte, q Quota)
 	if _, err := u.Write(it.Data); err != nil {
 		return u.fail(ctx, err)
 	}
-	err = u.Commit(ctx, Commit{Kind: it.Kind, ID: it.ID, Address: it.Address, Expires: it.Expires, Devices: devices, Sum: sum[:], Tags: q.Tags})
+	err = u.Commit(ctx, Commit{Kind: it.Kind, ID: it.ID, Address: it.Address, Expires: it.Expires, Devices: devices, Discard: it.Discard, Sum: sum[:], Tags: q.Tags, Meta: it.Meta})
 	if errors.Is(err, ErrRepeat) {
 		return nil
 	}
@@ -751,7 +758,7 @@ func (s *Store) PendingPage(ctx context.Context, deviceID []byte, after int64, m
 	var total int64
 	for rows.Next() {
 		var it Item
-		if err := rows.Scan(&it.Seq, &it.ref, &it.Kind, &it.ID, &it.Address, &it.Sender, &it.Size, &it.Expires); err != nil {
+		if err := rows.Scan(&it.Seq, &it.ref, &it.Kind, &it.ID, &it.Address, &it.Sender, &it.Size, &it.Expires, &it.Meta); err != nil {
 			return nil, err
 		}
 		if len(out) > 0 && total+it.Size > maxBytes {

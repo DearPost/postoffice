@@ -1093,7 +1093,13 @@ func TestRemoteAnswersBounded(t *testing.T) {
 	defer func() { outWait = oldWait }()
 	w := newWorld(t, 64<<20, "a.test", "evil.test")
 	ctx := context.Background()
-	mallory := w.user("mallory@a.test")
+	// One writer per lookup: a person's own lookups of addresses that may
+	// not exist are limited too (section 13.5), and this test is about
+	// the calls to one post office.
+	writers := make([]*client.Client, 8+outPerDomain+8)
+	for i := range writers {
+		writers[i] = w.user(fmt.Sprintf("mallory%d@a.test", i))
+	}
 	evil := w.offices["evil.test"]
 	a := w.offices["a.test"]
 	real := *evil.handler.Load()
@@ -1139,7 +1145,7 @@ func TestRemoteAnswersBounded(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			start := time.Now()
-			_, err := mallory.Lookup(ctx, fmt.Sprintf("someone%d@evil.test", i))
+			_, err := writers[i].Lookup(ctx, fmt.Sprintf("someone%d@evil.test", i))
 			var e *client.APIError
 			if !errors.As(err, &e) || e.Status != http.StatusBadGateway {
 				t.Errorf("lookup of an endless answer: %v", err)
@@ -1156,7 +1162,7 @@ func TestRemoteAnswersBounded(t *testing.T) {
 	results := make(chan error, outPerDomain+8)
 	for i := range outPerDomain + 8 {
 		go func() {
-			_, err := mallory.Lookup(ctx, fmt.Sprintf("other%d@evil.test", i))
+			_, err := writers[8+i].Lookup(ctx, fmt.Sprintf("other%d@evil.test", i))
 			results <- err
 		}()
 	}

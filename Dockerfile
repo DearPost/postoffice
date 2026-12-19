@@ -12,6 +12,6 @@ FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/postoffice /postoffice
 COPY --from=build --chown=65532:65532 --chmod=700 /out/data /var/lib/dearpost
 VOLUME /var/lib/dearpost
-EXPOSE 8080
+EXPOSE 8080 2424 2525 2526 2527 2528
 USER nonroot:nonroot
 ENTRYPOINT ["/postoffice"]

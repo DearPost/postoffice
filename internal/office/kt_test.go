@@ -1218,6 +1218,9 @@ func TestKTClaimRollback(t *testing.T) {
 		})
 	}
 	w := newKTWorld(t, ktSpec{name: "a.test", domain: "a.test", wrap: wrap}, ktSpec{name: "b.test", domain: "b.test"})
+	// Bob claims again and again without a letter; the delays for that
+	// (section 13.5) are not what this test is about.
+	w.offices["a.test"].ab.claims = newClaimGuard(1000)
 	ctx := context.Background()
 	alice := w.userAt("a.test", "alice@a.test", nil)
 	bob := w.userAt("b.test", "bob@b.test", nil)

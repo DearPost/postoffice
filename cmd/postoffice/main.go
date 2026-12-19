@@ -54,6 +54,15 @@ func main() {
 		fmt.Fprintln(os.Stderr, "run postoffice -h for the flags")
 		os.Exit(2)
 	}
+	if opts.om.printHeaderChecks {
+		rules, err := office.LoadBulkRules(opts.om.bulkRules)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "postoffice:", err)
+			os.Exit(2)
+		}
+		fmt.Print(rules.HeaderChecks())
+		return
+	}
 	opts.log = log
 	if err := run(opts, log); err != nil {
 		fmt.Fprintln(os.Stderr, "postoffice:", err)
@@ -123,6 +132,12 @@ func run(opts *options, log *slog.Logger) error {
 		return err
 	}
 	l = office.LimitListener(l, opts.netConns, cfg.TrustedProxies)
+	mail, err := opts.om.start(o, splitList(opts.domains)[0], log)
+	if err != nil {
+		l.Close()
+		o.Close()
+		return fmt.Errorf("old email: %w", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -190,6 +205,8 @@ func run(opts *options, log *slog.Logger) error {
 		if !errors.Is(err, http.ErrServerClosed) {
 			serveErr = fmt.Errorf("serve: %w", err)
 		}
+	case err := <-mail.errc:
+		serveErr = fmt.Errorf("old email: %w", err)
 	}
 	// Graceful stop: report not ready, stop accepting, close streams so
 	// devices reconnect later, let requests in flight finish their writes,
@@ -203,6 +220,7 @@ func run(opts *options, log *slog.Logger) error {
 			log.Warn("http shutdown", "err", err)
 		}
 	}
+	mail.shutdown(shutdown)
 	if err := o.Shutdown(shutdown); err != nil {
 		log.Warn("stream shutdown", "err", err)
 	}

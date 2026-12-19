@@ -8,7 +8,7 @@ import (
 )
 
 // The one-time prekey stock of a device (PROTOCOL.md, sections 6.3 and
-// 9.9). One-time prekeys leave only by hand-out, lowest id first
+// 9.10). One-time prekeys leave only by hand-out, lowest id first
 // (ClaimPrekey), by a stock replace, or with their device. Every prekey id
 // a device sends must be at least its next_prekey_id, so the post office
 // never takes an id twice and the one-time prekeys it holds are always the

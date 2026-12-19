@@ -36,7 +36,6 @@ import (
 // woken anyway.
 
 const (
-	lowPrekeys          = 20 // one-time prekeys below which a device is asked to upload more
 	pushRound           = 500
 	pushMaxRounds       = 20
 	pushParallel        = 6 // signal requests at once; the reference gateway takes 8 per office, and registrations apart

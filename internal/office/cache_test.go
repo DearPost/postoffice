@@ -203,14 +203,25 @@ func TestManyReturnsAndPaging(t *testing.T) {
 	ctx := context.Background()
 	alice := w.user("alice@a.test")
 	carol := w.user("carol@b.test")
-	w.user("bob@b.test")
+	bob := w.user("bob@b.test")
+	// Bob writes first, so that alice's letters are replies, which no
+	// budget of first letters from her post office limits (PROTOCOL.md,
+	// section 13.2).
+	if _, err := bob.Send(ctx, "alice@a.test", "hello", client.SendOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	letters, items := inboxLetters(t, alice)
+	held := heldFrom(alice, letters, items, "bob@b.test")
+	if err := alice.Ack(ctx, items...); err != nil {
+		t.Fatal(err)
+	}
 	const n = 280
 	for i := range n {
-		from := alice
+		from, acc := alice, held
 		if i%4 == 0 {
-			from = carol // local sender: return without federation
+			from, acc = carol, nil // local sender: return without federation
 		}
-		if err := from.Post(ctx, fakeEnvelope("bob@b.test", 2000)); err != nil {
+		if err := from.Post(ctx, fakeEnvelope("bob@b.test", 2000), acc...); err != nil {
 			t.Fatal(err)
 		}
 	}

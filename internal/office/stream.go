@@ -200,7 +200,7 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 				cursor = s.Seq
 			}
 		}
-		if n, err := o.store.OneTimeCount(ctx, a.deviceID); err == nil && n < 20 {
+		if n, err := o.store.OneTimeCount(ctx, a.deviceID); err == nil && n < lowPrekeys {
 			return send(dearpost.StreamMessage{T: dearpost.StreamPrekeysLow, Count: n}, nil)
 		}
 		return nil

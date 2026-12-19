@@ -1,6 +1,6 @@
 package store
 
-// Prekey hand-out order (PROTOCOL.md, sections 6.3 and 9.9): per device the
+// Prekey hand-out order (PROTOCOL.md, sections 6.3 and 9.10): per device the
 // watermark next_prekey_id, one more than the highest prekey id ever
 // accepted, and the SHA-256 of the body of the last stock replace applied.
 // The row goes with the device.

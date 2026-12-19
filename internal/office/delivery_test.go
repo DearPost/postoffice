@@ -17,8 +17,10 @@ func TestDeliveryMeta(t *testing.T) {
 	w := newWorld(t, 256<<20, "a.test", "b.test")
 	a, b := w.offices["a.test"], w.offices["b.test"]
 	bob := w.user("bob@a.test")
-	atLimit := dearpost.MustMarshal(bytes.Repeat([]byte{7}, dearpost.MaxDeliveryMeta-3))
-	over := dearpost.MustMarshal(bytes.Repeat([]byte{7}, dearpost.MaxDeliveryMeta-2))
+	// A meta is a CBOR map; a post office ignores the fields it does not
+	// know (PROTOCOL.md, section 10.2).
+	atLimit := paddedMeta(t, map[string]any{"note": "x"}, dearpost.MaxMeta)
+	over := paddedMeta(t, map[string]any{"note": "x"}, dearpost.MaxMeta+1)
 	deliver := func(meta []byte) (dearpost.Envelope, int, string) {
 		env := fakeEnvelope("bob@a.test", 3000)
 		raw := dearpost.MustMarshal(env)
@@ -75,7 +77,7 @@ func TestDeliveryMeta(t *testing.T) {
 // the largest meta, fits the bound the office reads a delivery body with.
 func TestDeliveryFramingBound(t *testing.T) {
 	from := strings.Repeat("a", 32) + "@" + strings.Repeat("d", 253)
-	prefix := dearpost.DeliveryPrefix(from, bytes.Repeat([]byte{0x40}, dearpost.MaxDeliveryMeta), make([]byte, 32))
+	prefix := dearpost.DeliveryPrefix(from, bytes.Repeat([]byte{0x40}, dearpost.MaxMeta), make([]byte, 32))
 	if len(prefix) > maxDeliveryFraming {
 		t.Fatalf("a delivery prefix takes %d bytes, over the %d the office allows", len(prefix), maxDeliveryFraming)
 	}

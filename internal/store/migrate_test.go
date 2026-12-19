@@ -107,3 +107,25 @@ func earlier0300(t *testing.T) string {
 	}
 	return schemaRegistration[:start] + schemaRegistration[end:]
 }
+
+// A binary refuses a database that a newer version migrated, naming the
+// migration it does not know.
+func TestRefuseNewerDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "newer.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO schema_migrations(name, applied) VALUES ('9999_later', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = Open(path)
+	if err == nil {
+		s.Close()
+		t.Fatal("a database with a migration this version does not know was opened")
+	}
+	if !strings.Contains(err.Error(), "9999_later") {
+		t.Fatalf("the refusal does not name the migration: %v", err)
+	}
+}

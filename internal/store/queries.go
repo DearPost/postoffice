@@ -40,7 +40,7 @@ type readerStmts struct {
 	itemByKeyR                                 *sql.Stmt
 	freeLargest                                *sql.Stmt
 	record, deviceAddress, isBlocked           *sql.Stmt
-	oneTimeCount                               *sql.Stmt
+	oneTimeCount, oldEmailOf                   *sql.Stmt
 	chargeSum, heldSum                         *sql.Stmt
 	repeatGet, uploadDone                      *sql.Stmt
 	chargeWalk, liveGet, persistSeq            *sql.Stmt
@@ -152,7 +152,7 @@ func (w *writerStmts) defs() []stmtDef {
 
 func (r *readerStmts) defs() []stmtDef {
 	return []stmtDef{
-		{"pendingPage", &r.pendingPage, `SELECT p.seq, i.ref, i.kind, i.id, i.address, i.sender, i.size, i.expires
+		{"pendingPage", &r.pendingPage, `SELECT p.seq, i.ref, i.kind, i.id, i.address, i.sender, i.size, i.expires, i.meta
 			FROM item_pending p JOIN items i ON i.kind = p.kind AND i.address = p.address AND i.id = p.id
 			WHERE p.device_id = ? AND p.seq > ? ORDER BY p.seq LIMIT ?`},
 		{"itemBody", &r.itemBody, `SELECT state, body_key, data, size, kind, id, seal FROM items WHERE ref = ?`},
@@ -170,6 +170,7 @@ func (r *readerStmts) defs() []stmtDef {
 		{"record", &r.record, `SELECT record, version FROM addresses WHERE address = ?`},
 		{"deviceAddress", &r.deviceAddress, `SELECT address FROM devices WHERE device_id = ?`},
 		{"isBlocked", &r.isBlocked, `SELECT 1 FROM blocks WHERE address = ? AND sender_hash = ?`},
+		{"oldEmailOf", &r.oldEmailOf, `SELECT COALESCE(SUM(size), 0) FROM items WHERE kind = 'envelope' AND address = ? AND sender = '' AND state = 1`},
 		{"oneTimeCount", &r.oneTimeCount, `SELECT COUNT(*) FROM prekeys WHERE device_id = ? AND kind = 'one-time'`},
 		{"chargeSumR", &r.chargeSum, `SELECT COALESCE(SUM(bytes), 0), COALESCE(SUM(items), 0) FROM cache_charges WHERE party = ? AND until > ?`},
 		{"heldSumR", &r.heldSum, `SELECT COALESCE(SUM(bytes), 0) FROM cache_held WHERE scope = ? AND until > ?`},

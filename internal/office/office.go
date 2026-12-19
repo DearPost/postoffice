@@ -108,6 +108,9 @@ type Config struct {
 	SweepEvery  time.Duration // housekeeping (history, limiters) and retries of returns
 	ExpireEvery time.Duration // expiry of cached items, in bounded batches
 
+	// OldMail configures old email (PROTOCOL.md, section 12).
+	OldMail OldMailConfig
+
 	noFullFsync bool          // tests on macOS: see store.Options.NoFullFsync
 	chunkDelay  time.Duration // tests: see store.Options.ChunkDelay
 	// answerStep replaces defaultAnswerStep; below zero, envelopes are
@@ -241,6 +244,13 @@ type Office struct {
 	nonces   *nonceCache
 	log      *slog.Logger
 	push     *pushState
+	sec      *officeSecrets // keys of report tags, standing and acceptances
+	ab       *abuse
+	om       *oldMail
+
+	acceptKeys *acceptanceKeys
+
+	otherOffices *officeNames // for the limits people here are held to there
 
 	replaceLimit   *limiter // prekey stock replaces per device
 	sendLimit      *limiter
@@ -367,20 +377,35 @@ func New(cfg Config) (*Office, error) {
 	if err != nil {
 		return nil, err
 	}
+	osec, err := loadOfficeSecrets(filepath.Join(cfg.DataDir, "office.secret"))
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	om, err := newOldMail(cfg.OldMail, cfg.Domains, cfg.CacheBytes)
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
 	res := &Resolver{Client: cfg.HTTPClient, Overrides: cfg.Peers, CacheFor: time.Hour, Now: cfg.Now}
 	o := &Office{
-		cfg:      cfg,
-		store:    st,
-		key:      key,
-		secrets:  sec,
-		names:    names,
-		hosted:   &hostedSet{m: map[string]bool{}},
-		resolver: res,
-		fed:      &fedClient{resolver: res, client: noTimeout(cfg.HTTPClient), key: key, now: cfg.Now, gate: newOutGate(outGlobal, outPerDomain)},
-		hub:      newHub(),
-		nonces:   newNonceCache(),
-		log:      cfg.Logger,
-		push:     push,
+		cfg:          cfg,
+		store:        st,
+		key:          key,
+		secrets:      sec,
+		names:        names,
+		hosted:       &hostedSet{m: map[string]bool{}},
+		resolver:     res,
+		fed:          &fedClient{resolver: res, client: noTimeout(cfg.HTTPClient), key: key, now: cfg.Now, gate: newOutGate(outGlobal, outPerDomain)},
+		hub:          newHub(),
+		nonces:       newNonceCache(),
+		log:          cfg.Logger,
+		push:         push,
+		sec:          osec,
+		ab:           newAbuse(),
+		acceptKeys:   newAcceptanceKeys(),
+		om:           om,
+		otherOffices: newOfficeNames(),
 		// Limits are far above what a person does; they stop scripts.
 		sendLimit:   newLimiter(sendPerHour, sendBurst),
 		lookupLimit: newLimiter(300, 100),
@@ -693,8 +718,20 @@ func (o *Office) writeClosed(w http.ResponseWriter, ctx context.Context, address
 	writeCBOR(w, http.StatusGone, e)
 }
 
-// claimLocalPrekeys hands out one prekey per active device of a local address.
-func (o *Office) claimLocalPrekeys(ctx context.Context, address string) (dearpost.PrekeyBundle, error) {
+// claimant is who claims prekeys of a local address (section 13.5).
+type claimant struct {
+	writer  string // the address that will write
+	domain  string // the requesting post office; "" for a local writer
+	history bool   // the claim carries a valid acceptance from the recipient
+}
+
+// claimLocalPrekeys hands out one prekey per active device of a local
+// address: a one-time prekey within the limits of section 13.5, otherwise
+// its last-resort prekey, so that nobody can empty a device's stock. A
+// claimant with history may take one-time prekeys while there are any;
+// others take them only within their own share and the device's hourly
+// share for strangers, and never the last historyReserve.
+func (o *Office) claimLocalPrekeys(ctx context.Context, address string, c claimant) (dearpost.PrekeyBundle, error) {
 	rec, err := o.localRecord(ctx, address)
 	if err != nil {
 		return dearpost.PrekeyBundle{}, err
@@ -703,7 +740,16 @@ func (o *Office) claimLocalPrekeys(ctx context.Context, address string) (dearpos
 	now := o.cfg.Now()
 	var low [][]byte
 	for _, d := range rec.ActiveDevices(now) {
-		raw, err := o.store.ClaimPrekey(ctx, d.DeviceID, now)
+		var raw []byte
+		dev := string(d.DeviceID)
+		switch {
+		case c.history && o.allowOneTime(now, o.ab.historyClaims, keyedName(o.sec.memory, "history-claims", dev)):
+			raw, err = o.store.ClaimPrekey(ctx, d.DeviceID, now)
+		case !c.history && o.allowOneTime(now, o.ab.strangerClaims, keyedName(o.sec.memory, "stranger-claims", dev), o.shareOf(c, dev)...):
+			raw, err = o.store.ClaimPrekeyKeeping(ctx, d.DeviceID, historyReserve, now)
+		default:
+			raw, err = o.store.LastResortPrekey(ctx, d.DeviceID, now)
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			continue // device has no prekey; the sender cannot reach it now
 		}
@@ -728,6 +774,65 @@ func (o *Office) claimLocalPrekeys(ctx context.Context, address string) (dearpos
 		} else {
 			o.pokePush()
 		}
+	}
+	if len(b.Prekeys) == 0 {
+		return b, store.ErrNotFound
+	}
+	return b, nil
+}
+
+// shareKey is a limiter with the key of one claimant's share of a device.
+type shareKey struct {
+	l   *limiter
+	key string
+}
+
+// shareOf is the share of a device's one-time prekeys a claimant without
+// history draws from: its post office's, or its own for a local writer.
+func (o *Office) shareOf(c claimant, device string) []shareKey {
+	if c.domain != "" {
+		return []shareKey{{o.ab.domainShares, keyedName(o.sec.memory, "domain-share", device, c.domain)}}
+	}
+	return []shareKey{{o.ab.writerShares, keyedName(o.sec.memory, "writer-share", device, o.personKey(c.writer))}}
+}
+
+// allowOneTime takes a token from the device limiter and from every share
+// only if all of them have one, so a refused claim spends nothing.
+func (o *Office) allowOneTime(now time.Time, l *limiter, key string, shares ...shareKey) bool {
+	if _, blocked := l.blocked(key, now); blocked {
+		return false
+	}
+	for _, s := range shares {
+		if _, blocked := s.l.blocked(s.key, now); blocked {
+			return false
+		}
+	}
+	for _, s := range shares {
+		s.l.allow(s.key, now)
+	}
+	ok, _ := l.allow(key, now)
+	return ok
+}
+
+// lastResortBundle returns the record of a local address with the
+// last-resort prekey of each active device, which old email is sealed to
+// (section 12.5). It takes no one-time prekeys.
+func (o *Office) lastResortBundle(ctx context.Context, rec dearpost.AddressRecord) (dearpost.PrekeyBundle, error) {
+	b := dearpost.PrekeyBundle{Record: rec}
+	now := o.cfg.Now()
+	for _, d := range rec.ActiveDevices(now) {
+		raw, err := o.store.LastResortPrekey(ctx, d.DeviceID, now)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return b, err
+		}
+		var p dearpost.Prekey
+		if err := dearpost.Unmarshal(raw, &p); err != nil {
+			return b, err
+		}
+		b.Prekeys = append(b.Prekeys, p)
 	}
 	if len(b.Prekeys) == 0 {
 		return b, store.ErrNotFound

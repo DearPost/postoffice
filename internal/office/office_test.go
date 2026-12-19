@@ -1,17 +1,21 @@
 package office
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/DearPost/postoffice/internal/store"
 	"github.com/DearPost/protocol/go/client"
 	"github.com/DearPost/protocol/go/dearpost"
 )
@@ -69,9 +73,11 @@ func (w *world) closeDueEpochs() {
 
 type testOffice struct {
 	*Office
-	base    string
-	srv     *httptest.Server
-	handler atomic.Pointer[http.Handler]
+	base string
+	srv  *httptest.Server
+	// handler is the running office's handler, shared by the endpoints of
+	// one office.
+	handler *atomic.Pointer[http.Handler]
 	// conf is the config the office starts from; the running office's
 	// own is Office.cfg.
 	conf Config
@@ -83,6 +89,16 @@ type world struct {
 	offices  map[string]*testOffice
 	peers    map[string]string
 	noSpread bool // see exact
+
+	tapMu sync.Mutex
+	tap   func(domain string, r *http.Request, body []byte) // sees every request an office gets
+}
+
+// setTap makes f see every request the offices get, with its body.
+func (w *world) setTap(f func(domain string, r *http.Request, body []byte)) {
+	w.tapMu.Lock()
+	defer w.tapMu.Unlock()
+	w.tap = f
 }
 
 // exact makes the offices answer a full cache without the random spread
@@ -98,8 +114,28 @@ func noSpread(time.Duration) time.Duration { return 0 }
 
 // newWorld starts one office per domain, all on loopback, each knowing
 // where the others are.
+//
+// A cacheBytes below the smallest cache area stands for a small cache: the
+// area is smallCacheArea, and the shares are those of a cache of
+// cacheBytes. A letter share is never below one envelope of the largest
+// size (shareFloor), so senders fill theirs with fillShare; old email
+// takes the domain share of cacheBytes.
 func newWorld(t *testing.T, cacheBytes int64, domains ...string) *world {
-	return newWorldCfg(t, func(c *Config) { c.CacheBytes = cacheBytes }, domains...)
+	return newWorldCfg(t, func(c *Config) { smallCache(c, cacheBytes) }, domains...)
+}
+
+// smallCacheArea holds the full shares of two senders and some room.
+const smallCacheArea = 128 << 20
+
+// smallCache sizes c's cache as newWorld does.
+func smallCache(c *Config, cacheBytes int64) {
+	c.CacheBytes = cacheBytes
+	if cacheBytes < store.MinAreaBytes {
+		scale := float64(cacheBytes) / smallCacheArea
+		c.CacheBytes = smallCacheArea
+		c.SenderShare = DefaultSenderShare * scale
+		c.DomainShare = DefaultDomainShare * scale
+	}
 }
 
 // newWorldCfg is newWorld with a hook to adjust each office's config.
@@ -124,48 +160,120 @@ func newWorldWith(t *testing.T, cacheBytes int64, mod func(w *world, c *Config),
 
 func newWorldMod(t *testing.T, adjust func(*world, *Config), domains ...string) *world {
 	t.Helper()
+	offices := make([][][]string, len(domains))
+	for i, d := range domains {
+		offices[i] = [][]string{{d}}
+	}
+	return newWorldOffices(t, adjust, offices...)
+}
+
+// newWorldGroups starts one office per group of domains, serving all of
+// them at one endpoint.
+func newWorldGroups(t *testing.T, cacheBytes int64, groups ...[]string) *world {
+	t.Helper()
+	offices := make([][][]string, len(groups))
+	for i, g := range groups {
+		offices[i] = [][]string{g}
+	}
+	return newWorldEndpoints(t, cacheBytes, offices...)
+}
+
+// newWorldEndpoints starts one office per entry: it serves all the
+// domains of the entry, and those of one inner list at one endpoint of
+// their own, as an office that serves domains from several hosts. The
+// tap is called with the first domain of the office.
+func newWorldEndpoints(t *testing.T, cacheBytes int64, offices ...[][]string) *world {
+	t.Helper()
+	return newWorldOffices(t, func(_ *world, c *Config) { c.CacheBytes = cacheBytes }, offices...)
+}
+
+// newWorldOffices starts the offices of newWorldEndpoints, adjusting each
+// one's config.
+func newWorldOffices(t *testing.T, adjust func(*world, *Config), offices ...[][]string) *world {
+	t.Helper()
 	w := &world{t: t, clk: &clock{t: time.Now()}, offices: map[string]*testOffice{}}
 	w.clk.moved = w.closeDueEpochs
 	peers := map[string]string{}
-	for _, d := range domains {
-		to := &testOffice{}
-		to.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-			(*to.handler.Load()).ServeHTTP(rw, r)
-		}))
-		to.base = "http://" + to.srv.Listener.Addr().String()
-		peers[d] = to.base
-		w.offices[d] = to
+	type endpoint struct {
+		to      *testOffice
+		domains []string
+	}
+	eps := make([][]endpoint, len(offices))
+	for i, endpoints := range offices {
+		handler := new(atomic.Pointer[http.Handler])
+		var first string
+		for _, ds := range endpoints {
+			if first == "" {
+				first = ds[0]
+			}
+			to := &testOffice{handler: handler}
+			from := first
+			to.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				w.tapMu.Lock()
+				tap := w.tap
+				w.tapMu.Unlock()
+				if tap != nil {
+					body, _ := io.ReadAll(r.Body)
+					r.Body = io.NopCloser(bytes.NewReader(body))
+					tap(from, r, body)
+				}
+				(*handler.Load()).ServeHTTP(rw, r)
+			}))
+			to.base = "http://" + to.srv.Listener.Addr().String()
+			for _, d := range ds {
+				peers[d] = to.base
+			}
+			eps[i] = append(eps[i], endpoint{to, ds})
+		}
 	}
 	w.peers = peers
-	for _, d := range domains {
-		to := w.offices[d]
-		to.conf = Config{
-			Domains:      []string{d},
-			APIBase:      peers[d],
+	for i, endpoints := range offices {
+		var domains []string
+		for _, ds := range endpoints {
+			domains = append(domains, ds...)
+		}
+		conf := Config{
+			Domains:      domains,
+			APIBase:      peers[domains[0]],
 			DataDir:      t.TempDir(),
 			CacheBytes:   64 << 20,
 			Registration: RegistrationOpen,
 			Peers:        peers,
 			Now:          w.clk.Now,
 			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+			OldMail:      OldMailConfig{Domains: domains},
 			noFullFsync:  true,
 			answerStep:   -1,
 		}
 		if adjust != nil {
-			adjust(w, &to.conf)
+			adjust(w, &conf)
 		}
-		w.start(to)
-		to.srv.Start()
+		first := eps[i][0].to
+		first.conf = conf
+		w.start(first)
+		for _, ep := range eps[i] {
+			ep.to.Office, ep.to.conf = first.Office, conf
+			for _, d := range ep.domains {
+				// Every domain of an endpoint gets its own entry, so a
+				// restart can update them all.
+				to := *ep.to
+				w.offices[d] = &to
+			}
+			ep.to.srv.Start()
+		}
 		t.Cleanup(func() {
-			to.srv.CloseClientConnections()
-			to.srv.Close()
-			to.Office.Close()
+			for _, ep := range eps[i] {
+				ep.to.srv.CloseClientConnections()
+				ep.to.srv.Close()
+			}
+			w.offices[domains[0]].Office.Close()
 		})
 	}
 	return w
 }
 
-// start opens the office of to from its config and routes its server to it.
+// start opens the office of to from its config and routes its servers to
+// it.
 func (w *world) start(to *testOffice) {
 	w.t.Helper()
 	o, err := New(to.conf)
@@ -187,22 +295,29 @@ func (w *world) start(to *testOffice) {
 }
 
 // restart stops an office the way an operator does and starts it again on
-// the same data directory and address.
+// the same data directory and addresses: what it held in memory is gone,
+// what it stored is not.
 func (w *world) restart(domain string, adjust func(*Config)) {
 	w.t.Helper()
 	to := w.offices[domain]
+	old := to.Office
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := to.Office.Shutdown(ctx); err != nil {
+	if err := old.Shutdown(ctx); err != nil {
 		w.t.Fatal(err)
 	}
-	if err := to.Office.Close(); err != nil {
+	if err := old.Close(); err != nil {
 		w.t.Fatal(err)
 	}
 	if adjust != nil {
 		adjust(&to.conf)
 	}
 	w.start(to)
+	for _, other := range w.offices {
+		if other.Office == old {
+			other.Office, other.conf = to.Office, to.conf
+		}
+	}
 }
 
 func (w *world) user(address string) *client.Client {
@@ -269,9 +384,10 @@ func TestFederatedLetter(t *testing.T) {
 	if !letters[0].SenderCert.IdentityKey.Equal(alice.Device.Identity.Public()) {
 		t.Fatal("sender identity mismatch")
 	}
-	// Picked up and acknowledged: nothing left on the server.
-	if n, _ := w.offices["b.test"].store.CacheUsed(ctx); n != 0 {
-		t.Fatalf("cache still holds %d bytes", n)
+	// Picked up and acknowledged: nothing of the letter left on the
+	// server, only its size charged to its sender until it expires.
+	if stored := storedBytes(t, w.offices["b.test"]); stored != 0 {
+		t.Fatalf("cache still holds %d bytes of letters", stored)
 	}
 	// And back.
 	if _, err := bob.Send(ctx, "alice@a.test", "Dear Alice, got it.", client.SendOptions{}); err != nil {
@@ -302,9 +418,11 @@ func TestLookupAnswers(t *testing.T) {
 	}
 }
 
-// A letter for a connected device is stored like any other, reaches the
-// stream at once, and leaves the cache with the acknowledgement.
-func TestStreamGetsLetterAtOnce(t *testing.T) {
+// A connected device gets a letter from the cache at once: it is stored
+// like any other, reaches the stream at once, and leaves the cache with
+// the acknowledgement, while its size stays charged to its sender until it
+// expires (section 13.4).
+func TestConnectedDeviceGetsLetterAtOnce(t *testing.T) {
 	w := newWorld(t, 64<<20, "a.test", "b.test")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -353,6 +471,9 @@ func TestStreamGetsLetterAtOnce(t *testing.T) {
 		n, _ := w.offices["b.test"].store.CacheUsed(context.Background())
 		return n == 0
 	})
+	if n := sharesHeld(t, w.offices["b.test"]); n == 0 {
+		t.Fatal("the letter taken is no longer charged to its sender")
+	}
 }
 
 func TestStreamDeliversStored(t *testing.T) {
@@ -386,7 +507,7 @@ func TestStreamDeliversStored(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		n, _ := w.offices["a.test"].store.CacheUsed(ctx)
+		n := storedBytes(t, w.offices["a.test"])
 		if n == 0 {
 			break
 		}
@@ -537,6 +658,7 @@ func TestForwardSecrecyOnServer(t *testing.T) {
 	ctx := context.Background()
 	alice := w.user("alice@a.test")
 	carol := w.user("carol@a.test")
+	carol.UploadPrekeys(ctx, historyReserve, false) // more than strangers may never take
 	// Each claim consumes a one-time prekey on the server.
 	before, _ := w.offices["a.test"].store.OneTimeCount(ctx, carol.Device.ID)
 	if _, err := alice.Claim(ctx, "carol@a.test"); err != nil {
@@ -546,4 +668,45 @@ func TestForwardSecrecyOnServer(t *testing.T) {
 	if after != before-1 {
 		t.Fatalf("one-time prekeys %d -> %d", before, after)
 	}
+}
+
+// sharesHeld is what the cache of an office charges now to all parties
+// together: every item accepted counts until it expires, whatever became
+// of it (section 13.4).
+func sharesHeld(t *testing.T, o *testOffice) int64 {
+	t.Helper()
+	var n int64
+	if err := side(t, o).QueryRow(`SELECT COALESCE(SUM(bytes), 0) FROM cache_charges WHERE until > ?`, o.cfg.Now().Unix()).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func asAPIError(err error, out **client.APIError) bool {
+	e, ok := err.(*client.APIError)
+	if ok {
+		*out = e
+	}
+	return ok
+}
+
+// do sends a small signed request to the post office of domain, as
+// another post office does, and returns its answer.
+func (f *fedClient) do(ctx context.Context, domain, method, path, signer string, body []byte) (*http.Response, []byte, error) {
+	ans, err := f.call(ctx, domain, outbound{method: method, path: path, signer: signer, small: body, limit: 1 << 20})
+	if err != nil {
+		return nil, nil, err
+	}
+	defer ans.release()
+	resp := &http.Response{StatusCode: ans.status, Header: http.Header{}}
+	if ans.retryAfter > 0 {
+		resp.Header.Set("Retry-After", strconv.Itoa(int(ans.retryAfter/time.Second)))
+	}
+	return resp, bytes.Clone(ans.data), nil
+}
+
+// sumOf is the SHA-256 of an envelope's encoding, as a delivery names it.
+func sumOf(env dearpost.Envelope) []byte {
+	sum := sha256.Sum256(dearpost.MustMarshal(env))
+	return sum[:]
 }

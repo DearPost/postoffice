@@ -270,6 +270,30 @@ func shareClass(remote bool) byte {
 	return partySender
 }
 
+// Charged returns what the cache charges now to the sender share an
+// envelope of sender counts against and, if domain is not empty, to the
+// share of that sending domain (Quota.SenderDomain). remote tells whether
+// the sender belongs to another post office (Quota.Remote).
+func (s *Store) Charged(ctx context.Context, sender, domain string, remote bool) (bySender, byDomain int64, err error) {
+	now := s.now().Unix()
+	err = s.snapshot(ctx, func(q *rsnap) error {
+		name, _ := s.shareOf(sender, domain, remote)
+		p, err := s.chargedParty(q, shareClass(remote), name, remote)
+		if err != nil {
+			return err
+		}
+		if bySender, _, err = q.chargeSum(p, now); err != nil || domain == "" {
+			return err
+		}
+		if p, err = s.chargedParty(q, partyDomain, domain, remote); err != nil {
+			return err
+		}
+		byDomain, _, err = q.chargeSum(p, now)
+		return err
+	})
+	return bySender, byDomain, err
+}
+
 // chargedParty returns the party a name of class is charged to, for a
 // check: the name itself for this post office's own, and for another post
 // office's the name while it is live or its class has room, else its

@@ -203,6 +203,11 @@ func TestHostedDomain(t *testing.T) {
 	if !a.isHosted(testHostedName) {
 		t.Fatal("not served again")
 	}
+	// Days have passed: Carol's device replaces its prekey stock, as it
+	// does at least weekly (PROTOCOL.md, section 6.3).
+	if _, err := carol.UploadPrekeys(ctx, 10, true); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := bob.Send(ctx, "carol@example.org", "welcome back", client.SendOptions{}); err != nil {
 		t.Fatal(err)
 	}

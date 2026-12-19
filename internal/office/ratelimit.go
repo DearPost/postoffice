@@ -42,6 +42,46 @@ func (l *limiter) allow(key string, now time.Time) (bool, time.Duration) {
 	return false, time.Duration((1 - b.tokens) / l.rate * float64(time.Second))
 }
 
+// peek reports whether a token is left for key, taking none, or the wait
+// until one is.
+func (l *limiter) peek(key string, now time.Time) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	tokens := l.burst
+	if b := l.buckets[key]; b != nil {
+		tokens = min(l.burst, b.tokens+now.Sub(b.last).Seconds()*l.rate)
+	}
+	if tokens >= 1 {
+		return true, 0
+	}
+	return false, time.Duration((1 - tokens) / l.rate * float64(time.Second))
+}
+
+// tokens returns the tokens left for key at now.
+func (l *limiter) tokens(key string, now time.Time) float64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b := l.buckets[key]; b != nil {
+		return min(l.burst, b.tokens+now.Sub(b.last).Seconds()*l.rate)
+	}
+	return l.burst
+}
+
+// charge takes a token for something that happened, whether one is left
+// or not: the bucket may go below empty, down to minus the burst, and then
+// refills from there.
+func (l *limiter) charge(key string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b := l.buckets[key]
+	if b == nil {
+		b = &bucket{tokens: l.burst, last: now}
+		l.buckets[key] = b
+	}
+	b.tokens = max(-l.burst, min(l.burst, b.tokens+now.Sub(b.last).Seconds()*l.rate)-1)
+	b.last = now
+}
+
 // refund gives key back a token taken by allow, up to the burst.
 func (l *limiter) refund(key string) {
 	l.mu.Lock()

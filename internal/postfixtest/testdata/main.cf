@@ -1,0 +1,30 @@
+# Postfix in front of a post office, configured as the README says, with
+# every header and body line logged as Postfix reads it.
+compatibility_level = 3.6
+myhostname = mx.example.net
+mydomain = example.net
+myorigin = $myhostname
+mydestination = localhost
+inet_interfaces = all
+inet_protocols = ipv4
+mynetworks = 127.0.0.0/8
+maillog_file = /var/log/postfix.log
+smtpd_banner = $myhostname ESMTP
+alias_maps =
+alias_database =
+virtual_mailbox_domains = example.org
+virtual_mailbox_base = /var/mail/vhosts
+virtual_uid_maps = static:5000
+virtual_gid_maps = static:5000
+virtual_transport = virtual
+virtual_mailbox_maps = hash:/etc/postfix/vmailbox, socketmap:inet:127.0.0.1:2527:recipient
+transport_maps = hash:/etc/postfix/dearpost_transport
+smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
+smtpd_recipient_restrictions = reject_unauth_destination, check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
+smtpd_end_of_data_restrictions = check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
+smtpd_milters = { inet:127.0.0.1:2528, protocol=6, connect_timeout=5s, command_timeout=5s, content_timeout=15s, default_action=accept }
+maximal_queue_lifetime = 5d
+enable_long_queue_ids = yes
+lmtp_line_length_limit = 0
+header_checks = regexp:/etc/postfix/hc
+body_checks = regexp:/etc/postfix/bc

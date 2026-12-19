@@ -299,7 +299,8 @@ func TestFederationLookupsLimitedPerRegistrableDomain(t *testing.T) {
 	a.fedLimit = newLimiter(1, 2)
 	lookup := func(from string) int {
 		f := w.offices[from]
-		ans, err := f.fed.call(ctx, "a.test", outbound{method: http.MethodGet, path: "/v0/federation/address/bob@a.test", signer: from, limit: 64 << 10})
+		req := dearpost.MustMarshal(dearpost.LookupRequest{From: "carol@" + from})
+		ans, err := f.fed.call(ctx, "a.test", outbound{method: http.MethodPost, path: "/v0/federation/address/bob@a.test", signer: from, small: req, limit: 64 << 10})
 		if err != nil {
 			t.Fatal(err)
 		}

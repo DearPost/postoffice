@@ -104,10 +104,11 @@ func (o *Office) writeLocalLookup(w http.ResponseWriter, r *http.Request, addres
 	writeCBOR(w, http.StatusOK, dearpost.LookupResponse{Record: *rec, KTProof: p})
 }
 
-// writeLocalClaim hands out prekeys of one of our addresses with the proof
-// of the record they belong to. The proof comes first, so that no one-time
-// prekey is used up for an answer that cannot be proven.
-func (o *Office) writeLocalClaim(w http.ResponseWriter, r *http.Request, address string, since uint64) {
+// writeLocalClaim hands out prekeys of one of our addresses to c with the
+// proof of the record they belong to, within the claim limits of section
+// 13.5. The proof comes first, so that no one-time prekey is used up for
+// an answer that cannot be proven.
+func (o *Office) writeLocalClaim(w http.ResponseWriter, r *http.Request, address string, since uint64, c claimant) {
 	ctx := r.Context()
 	if o.answeredClosed(w, ctx, address) {
 		return
@@ -121,9 +122,13 @@ func (o *Office) writeLocalClaim(w http.ResponseWriter, r *http.Request, address
 		writeCBOR(w, http.StatusNotFound, dearpost.ErrorResponse{Error: dearpost.ErrCodeNoSuchAddress, KTProof: p})
 		return
 	}
+	if !o.admitClaim(w, c.writer, address) {
+		return
+	}
 	anchor(r) // the prekeys handed out are a write
-	b, err := o.claimLocalPrekeys(ctx, address)
+	b, err := o.claimLocalPrekeys(ctx, address, c)
 	if err == nil {
+		o.handedOut(c.writer, address, b)
 		// The proof must be for the very record the prekeys come with. The
 		// record changed in between only if a device changed it just now.
 		for attempt := 0; rec.Version != b.Record.Version; attempt++ {

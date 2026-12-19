@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,8 +14,8 @@ import (
 
 func TestNamesReserved(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "reserved")
-	os.WriteFile(file, []byte("# mailboxes on the mail server\nOwner.Name@fruity.email\n\nsales\n"), 0o600)
-	n, err := NewNames(file)
+	os.WriteFile(file, []byte("# mailboxes on the mail server\nOwner.Name@example.net\n\nsales\n"), 0o600)
+	n, err := NewNames(file, "willowme", "harbour")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,24 +41,24 @@ func TestNamesReserved(t *testing.T) {
 		"dearpost": true, "dear.post": true, "dear-post": true, "dearp0st": true, "dear-p0st": true,
 		"deaarpost": true, "dearposst": true, "dearpots": true, "daerpost": true, "clearpost": true,
 		"dearposts": true, "anna.dearpost": true, "deaarpost.anna": true, "dearpots.anna": true,
-		"writeme": true, "write.me": true, "wr1teme": true, "writerne": true, "writemee": true,
-		"vvriteme": true, "wrtieme": true, "fruity": true, "fru1ty": true, "frutiy": true, "ffruity": true,
-		"fruity.anna": true, "anna.fruitty": true,
+		"willowme": true, "willow.me": true, "wil1owme": true, "willowrne": true, "willowmee": true,
+		"vvillowme": true, "wilolwme": true, "harbour": true, "h4rbour": true, "harbuor": true, "hharbour": true,
+		"harbour.anna": true, "anna.harbourr": true,
 		// One other letter changed, added or left out: ordinary words.
-		"fruit": false, "nearpost": false, "wroteme": false, "deerpost": false, "dearpst": false,
-		"fruty": false, "fruits": false, "fruitful": false, "dearest": false, "bearpost": false,
-		"writemo": false, "rewrite": false,
+		"harbor": false, "nearpost": false, "wallowme": false, "deerpost": false, "dearpst": false,
+		"harbur": false, "harbors": false, "harborage": false, "dearest": false, "bearpost": false,
+		"willowmo": false, "pillow": false,
 		// Operator's mailboxes.
 		"owner.name": true, "ownername": true, "sales": true,
 		// Slurs, whole and inside names.
 		"fuckyou": true, "anna.fuck": true, "shit": true, "cunt": true,
 		// Ordinary names and words.
 		"anna": false, "anna.k": false, "boris": false, "therapist": false, "scunthorpe": false,
-		"slutsky": false, "rebate": false, "fruitlover": false, "grapefruit": false, "shitake": false,
+		"slutsky": false, "rebate": false, "harborview": false, "pearlharbor": false, "shitake": false,
 		"postman": false, "dearanna": false, "info.anna": false, "testa": false, "classic": false,
 	}
 	for local, want := range own {
-		if got := n.Reserved(local+"@writeme.here", true); got != want {
+		if got := n.Reserved(local+"@example.org", true); got != want {
 			t.Errorf("%s on our domain: reserved=%v, want %v", local, got, want)
 		}
 	}
@@ -66,6 +67,25 @@ func TestNamesReserved(t *testing.T) {
 	for local, want := range hosted {
 		if got := n.Reserved(local+"@example.org", false); got != want {
 			t.Errorf("%s on a hosted domain: reserved=%v, want %v", local, got, want)
+		}
+	}
+}
+
+// The operator's own names are settings, and a name too short to keep
+// without taking ordinary names away is refused at start.
+func TestProjectNames(t *testing.T) {
+	plain, err := NewNames("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, local := range []string{"willowme", "harbour.anna"} {
+		if plain.Reserved(local+"@example.org", true) {
+			t.Errorf("%s is reserved without a setting", local)
+		}
+	}
+	for _, bad := range []string{"", "ann", "Harbour", "har-bour", "harb0ur", strings.Repeat("a", 33)} {
+		if _, err := NewNames("", "willowme", bad); err == nil {
+			t.Errorf("project name %q accepted", bad)
 		}
 	}
 }
@@ -105,7 +125,7 @@ func FuzzNamesReserved(f *testing.F) {
 	f.Add("dearpost")
 	f.Add("a.b-c_d")
 	f.Fuzz(func(t *testing.T, local string) {
-		addr, err := dearpost.NormalizeAddress(local + "@writeme.here")
+		addr, err := dearpost.NormalizeAddress(local + "@example.org")
 		if err != nil {
 			return
 		}

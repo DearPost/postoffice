@@ -381,7 +381,7 @@ var fcmToken = dearpost.PushToken{Platform: dearpost.PushPlatformFCM, Token: []b
 
 func TestGatewayRegisterAndSignal(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 	hf := x.mustRegister(wh, fcmToken)
 
@@ -419,7 +419,7 @@ func TestGatewayRegisterAndSignal(t *testing.T) {
 
 func TestGatewayWindowIsPerOffice(t *testing.T) {
 	x := newGWTest(t, nil)
-	a := x.office("writeme.here")
+	a := x.office("main.example")
 	b := x.office("example.org")
 	ha := x.mustRegister(a, apnsToken)
 	hb := x.mustRegister(b, apnsToken)
@@ -434,7 +434,7 @@ func TestGatewayWindowIsPerOffice(t *testing.T) {
 
 func TestGatewayHandleBoundToOffice(t *testing.T) {
 	x := newGWTest(t, nil)
-	a := x.office("writeme.here")
+	a := x.office("main.example")
 	b := x.office("example.org")
 	ha := x.mustRegister(a, apnsToken)
 	// Office b got hold of a's handle: it is dead for b.
@@ -455,7 +455,7 @@ func TestGatewayHandleBoundToOffice(t *testing.T) {
 
 func TestGatewayHandleOfAnotherMasterIsNotGone(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 	// The same gateway restarted with another handles.key.
 	other, err := NewKeys(x.cfg.Keys.sign, bytes.Repeat([]byte{9}, masterKeySize))
@@ -600,7 +600,7 @@ func TestGatewayForeignMasterWarnsWithoutOwnHandles(t *testing.T) {
 func TestGatewayRefusalsAreLoggedOnceAMinute(t *testing.T) {
 	logs := &lockedBuffer{}
 	x := newGWTest(t, func(c *Config) { c.Logger = slog.New(slog.NewTextHandler(logs, nil)) })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	x.apns.setOutcome(func(Target) Outcome { return Outcome{Result: Failed, Reason: "BadExpirationDate"} })
 	for i := range byte(5) {
 		tok := apnsToken
@@ -619,7 +619,7 @@ func TestGatewayRefusalsAreLoggedOnceAMinute(t *testing.T) {
 
 func TestGatewayGoneRevokesToken(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 	x.apns.setOutcome(func(Target) Outcome { return Outcome{Result: Gone, Reason: "Unregistered"} })
 	if r := x.signal(wh, h); r[0].Status != dearpost.SignalGone {
@@ -641,7 +641,7 @@ func TestGatewayGoneRevokesToken(t *testing.T) {
 
 func TestGatewayRetryReleasesWindow(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 	x.apns.setOutcome(func(Target) Outcome {
 		return Outcome{Result: Retry, RetryAfter: 40 * time.Second, Reason: "ServiceUnavailable"}
@@ -665,7 +665,7 @@ func TestGatewayRetryReleasesWindow(t *testing.T) {
 
 func TestGatewayBusy(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { c.SendConcurrency = 1; c.SlotWait = 50 * time.Millisecond })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h1 := x.mustRegister(wh, apnsToken)
 	tok2 := apnsToken
 	tok2.Token = bytes.Repeat([]byte{0x77}, 32)
@@ -703,7 +703,7 @@ func TestGatewayRateLimits(t *testing.T) {
 		c.OfficeSignalsPerHour, c.OfficeSignalBurst = 3600, 4*dearpost.MaxSignalHandles
 		c.OfficeRegistrationsPerHour, c.OfficeRegistrationBurst = 3600, 4
 	})
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 	for range 3 {
 		x.mustRegister(wh, fcmToken)
@@ -728,7 +728,7 @@ func TestGatewayRejectsBadRequests(t *testing.T) {
 		c.BlockedOffices = []string{"blocked.example"}
 		c.NetworkLookupBurst = 1000 // the bad requests all come from one address
 	})
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	d := x.descriptor()
 	seal := func(domain string, tok dearpost.PushToken) dearpost.SealedPushToken {
 		s, err := dearpost.SealPushToken(d, domain, tok)
@@ -749,11 +749,11 @@ func TestGatewayRejectsBadRequests(t *testing.T) {
 	expect("sealed for another office", 400, dearpost.ErrCodeBadRequest, wh, "/v0/register", dearpost.GatewayRegisterRequest{Sealed: seal("example.org", fresh)})
 	old := fresh
 	old.Time -= uint64((dearpost.PushTokenMaxAge + time.Minute).Seconds())
-	expect("old sealed token", 400, dearpost.ErrCodeBadRequest, wh, "/v0/register", dearpost.GatewayRegisterRequest{Sealed: seal("writeme.here", old)})
+	expect("old sealed token", 400, dearpost.ErrCodeBadRequest, wh, "/v0/register", dearpost.GatewayRegisterRequest{Sealed: seal("main.example", old)})
 	other := fresh
 	other.App = "com.someone.else"
-	expect("app not served", 403, dearpost.ErrCodeForbidden, wh, "/v0/register", dearpost.GatewayRegisterRequest{Sealed: seal("writeme.here", other)})
-	retired := seal("writeme.here", fresh)
+	expect("app not served", 403, dearpost.ErrCodeForbidden, wh, "/v0/register", dearpost.GatewayRegisterRequest{Sealed: seal("main.example", other)})
+	retired := seal("main.example", fresh)
 	retired.KEMKeyID -= 2
 	expect("retired key", 400, dearpost.ErrCodeBadRequest, wh, "/v0/register", dearpost.GatewayRegisterRequest{Sealed: retired})
 	expect("empty signal", 400, dearpost.ErrCodeBadRequest, wh, "/v0/signal", dearpost.SignalRequest{})
@@ -766,7 +766,7 @@ func TestGatewayRejectsBadRequests(t *testing.T) {
 	// Unknown post office, wrong key, blocked office.
 	stranger, _ := dearpost.NewSigningKey()
 	expect("unknown office", 401, dearpost.ErrCodeUnauthorized, testOffice{domain: "nowhere.example", key: stranger}, "/v0/signal", dearpost.SignalRequest{Handles: [][]byte{{1}}})
-	expect("wrong key", 401, dearpost.ErrCodeUnauthorized, testOffice{domain: "writeme.here", key: stranger}, "/v0/signal", dearpost.SignalRequest{Handles: [][]byte{{1}}})
+	expect("wrong key", 401, dearpost.ErrCodeUnauthorized, testOffice{domain: "main.example", key: stranger}, "/v0/signal", dearpost.SignalRequest{Handles: [][]byte{{1}}})
 	x.office("blocked.example")
 	expect("blocked", 403, dearpost.ErrCodeForbidden, testOffice{domain: "blocked.example", key: stranger}, "/v0/signal", dearpost.SignalRequest{Handles: [][]byte{{1}}})
 
@@ -796,7 +796,7 @@ func TestGatewayForgedSignatureDoesNotBlockOffice(t *testing.T) {
 	for _, hashed := range []bool{true, false} {
 		t.Run(fmt.Sprint("hashed=", hashed), func(t *testing.T) {
 			x := newGWTest(t, func(c *Config) { c.PeerRequestBurst = 1000 })
-			wh := x.office("writeme.here")
+			wh := x.office("main.example")
 			h := x.mustRegister(wh, apnsToken)
 			forger, _ := dearpost.NewSigningKey()
 			checked := 0
@@ -846,7 +846,7 @@ func TestGatewayUnknownOfficeLookupsAreCached(t *testing.T) {
 
 func TestGatewayDescriptorRotates(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	d1 := x.descriptor()
 	if d1.URL != "https://push.dearpost.app" || d1.KEMKeyID != uint64(Epoch(x.clk.Now())) {
 		t.Fatalf("%+v", d1)

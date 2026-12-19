@@ -15,7 +15,7 @@ import (
 
 // The people in these tests are made up.
 const testPeopleFile = `# mailboxes on the mail server
-Owner.Name@fruity.email
+Owner.Name@example.net
 bakery
 
 # people
@@ -53,7 +53,7 @@ func TestReservedPeople(t *testing.T) {
 		{"the operator's mailboxes, as before", []string{"owner.name", "ownername", "bakery"}},
 	} {
 		for _, name := range c.names {
-			if !n.Reserved(name+"@writeme.here", true) {
+			if !n.Reserved(name+"@example.org", true) {
 				t.Errorf("%s: %s is free", c.rule, name)
 			}
 		}
@@ -76,7 +76,7 @@ func TestReservedPeople(t *testing.T) {
 		"a.sidorov", "i.petrova", "ivanova", "ivana", "sidorenko", "petrovich", "annabel", "vanessa",
 		"sidor", "petra", "anka", "boris", "maria", "ivanandanna",
 	} {
-		if n.Reserved(name+"@writeme.here", true) {
+		if n.Reserved(name+"@example.org", true) {
 			t.Errorf("%s is reserved", name)
 		}
 	}
@@ -112,7 +112,7 @@ func TestPersonForms(t *testing.T) {
 	if err := n.read(strings.NewReader("person: ivar | nikov\n"), "f"); err != nil {
 		t.Fatal(err)
 	}
-	if !n.Reserved("ivar.nikov@writeme.here", true) || !n.Reserved("ivamikov@writeme.here", true) {
+	if !n.Reserved("ivar.nikov@example.org", true) || !n.Reserved("ivamikov@example.org", true) {
 		t.Fatal("a form joined across \"r\" and \"n\" is free")
 	}
 }
@@ -131,7 +131,7 @@ func TestPersonInitials(t *testing.T) {
 		"volkova", "volkov4", "4volkov", "zubov1", "1zubov", "zubovi", "belovs", "belov5", "gorin7", "kotov0", "lisin3", "lisine",
 		"volkov.4", "volkov_7", "volkov.ab", "volkov2", "volkov.artem2", "artem.volkov.photo", "volkovb", "av.volkov",
 	} {
-		if n.Reserved(name+"@writeme.here", true) {
+		if n.Reserved(name+"@example.org", true) {
 			t.Errorf("%s is reserved", name)
 		}
 	}
@@ -139,7 +139,7 @@ func TestPersonInitials(t *testing.T) {
 		"a.volkov", "avolkov", "a_volkov", "a-volkov", "volkov.a", "volkov_a", "volkov-a", "i.zubov", "izubov", "zubov.i",
 		"s.belov", "belov-s", "tgorin", "gorin_t", "o.kotov", "kotov.o", "e.lisin", "lisin.e", "artem", "volkov", "volkov.artem",
 	} {
-		if !n.Reserved(name+"@writeme.here", true) {
+		if !n.Reserved(name+"@example.org", true) {
 			t.Errorf("%s is free", name)
 		}
 	}
@@ -161,7 +161,7 @@ func TestPersonInitialAsWritten(t *testing.T) {
 		"r.nikolaev", "rnikolaev", "nikolaev.r", // Roman Nikolaev: "r" then the family name's "n"
 		"lgor.zubov", "1gor.zubov", "igor.zub0v", // whole forms are folded as before
 	} {
-		if !n.Reserved(name+"@writeme.here", true) {
+		if !n.Reserved(name+"@example.org", true) {
 			t.Errorf("%s is free", name)
 		}
 	}
@@ -172,7 +172,7 @@ func TestPersonInitialAsWritten(t *testing.T) {
 		"novakrn", "novak.r", "r.novak", "n.novak", // no "m" written
 		"m.nikolaev", "mikolaev", // "m" is not "r" then "n"
 	} {
-		if n.Reserved(name+"@writeme.here", true) {
+		if n.Reserved(name+"@example.org", true) {
 			t.Errorf("%s is reserved", name)
 		}
 	}
@@ -189,7 +189,7 @@ func TestReservedFileBOM(t *testing.T) {
 	if err := n.read(strings.NewReader("\ufeffperson: anna | kolar\n"), "f"); err != nil {
 		t.Fatal(err)
 	}
-	if !n.Reserved("anna.kolar@writeme.here", true) {
+	if !n.Reserved("anna.kolar@example.org", true) {
 		t.Fatal("the first line is lost")
 	}
 }
@@ -241,8 +241,8 @@ func TestReservedFileMalformed(t *testing.T) {
 		{"person:" + many("g", 1000) + " |" + many("f", 600), "more than"},        // 2*1000*600 + ...
 		{"ivan sidorov", "a line is a name, name@domain or person: GIVEN"},
 		{"persons: ivan | sidorov", "a line is a name"},
-		{"@fruity.email", "not a name of 1 to 32"},
-		{strings.Repeat("s", maxFileName+1) + "@fruity.email", "not a name of 1 to 32"},
+		{"@example.net", "not a name of 1 to 32"},
+		{strings.Repeat("s", maxFileName+1) + "@example.net", "not a name of 1 to 32"},
 		{"|", "a line is a name"},
 		{"...", "not a name of 1 to 32"},
 		{strings.Repeat("a", 70_000), "too long"},
@@ -369,7 +369,7 @@ func FuzzReservedFile(f *testing.F) {
 			t.Fatalf("%d forms", len(n.people))
 		}
 		for _, name := range []string{"ivan", "ivan.sidorov", "a.b", "abc", "z9z"} {
-			n.Reserved(name+"@writeme.here", true)
+			n.Reserved(name+"@example.org", true)
 		}
 	})
 }
@@ -391,7 +391,7 @@ func benchPeople(t testing.TB) *Names {
 
 func BenchmarkReservedPeople(b *testing.B) {
 	n := benchPeople(b)
-	names := []string{"ivan.sidorov@writeme.here", "boris.kuznetsov@writeme.here", "real.ivanushka.s@writeme.here", "anna.k.smith1990@writeme.here", "theodora.fitzgerald@writeme.here"}
+	names := []string{"ivan.sidorov@example.org", "boris.kuznetsov@example.org", "real.ivanushka.s@example.org", "anna.k.smith1990@example.org", "theodora.fitzgerald@example.org"}
 	b.ReportMetric(float64(len(n.people)), "forms")
 	b.ReportAllocs()
 	i := 0

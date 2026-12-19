@@ -60,12 +60,12 @@ func TestGrantName(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	env := func(k string) string {
 		if k == "DEARPOST_DOMAINS" {
-			return "writeme.here, dearpost.org"
+			return "example.org, example.net"
 		}
 		return ""
 	}
 	// No database: nothing is created.
-	if err := grantName([]string{"-data", dir, "marta.kolar@writeme.here"}, noEnv, io.Discard, now); err == nil || !strings.Contains(err.Error(), "no post office database") {
+	if err := grantName([]string{"-data", dir, "marta.kolar@example.org"}, noEnv, io.Discard, now); err == nil || !strings.Contains(err.Error(), "no post office database") {
 		t.Fatalf("no database: %v", err)
 	}
 	st, err := store.Open(db)
@@ -73,12 +73,12 @@ func TestGrantName(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := st.CreateAddress(ctx, "boris.novak@writeme.here", dearpost.AddressHash("boris.novak@writeme.here"), []byte("record"), []byte("device"), now); err != nil {
+	if err := st.CreateAddress(ctx, "boris.novak@example.org", dearpost.AddressHash("boris.novak@example.org"), []byte("record"), []byte("device"), now); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
 	// No registration.key: the office never ran here.
-	if err := grantName([]string{"-data", dir, "marta.kolar@writeme.here"}, noEnv, io.Discard, now); err == nil || !strings.Contains(err.Error(), "registration.key") {
+	if err := grantName([]string{"-data", dir, "marta.kolar@example.org"}, noEnv, io.Discard, now); err == nil || !strings.Contains(err.Error(), "registration.key") {
 		t.Fatalf("no registration.key: %v", err)
 	}
 	key := make([]byte, 32)
@@ -92,12 +92,12 @@ func TestGrantName(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := parseGrantOutput(t, out.String())
-	if first.linkName != "marta.kolar@writeme.here" || !strings.Contains(out.String(), "2027-01-15T10:00:00Z") {
+	if first.linkName != "marta.kolar@example.org" || !strings.Contains(out.String(), "2027-01-15T10:00:00Z") {
 		t.Fatalf("output %q", out.String())
 	}
 	// Each grant has a code of its own.
 	out.Reset()
-	if err := grantName([]string{"-data", dir, "marta.kolar@writeme.here"}, env, &out, now); err != nil {
+	if err := grantName([]string{"-data", dir, "marta.kolar@example.org"}, env, &out, now); err != nil {
 		t.Fatal(err)
 	}
 	if again := parseGrantOutput(t, out.String()); again.code == first.code {
@@ -109,14 +109,14 @@ func TestGrantName(t *testing.T) {
 		want string
 	}{
 		{[]string{"marta.kolar"}, noEnv, "NAME@DOMAIN"},
-		{[]string{"a@writeme.here", "b@writeme.here"}, env, "usage"},
+		{[]string{"a@example.org", "b@example.org"}, env, "usage"},
 		{[]string{}, env, "usage"},
 		{[]string{"-for", "0s", "marta.kolar"}, env, "-for"},
 		{[]string{"-for", "169h", "marta.kolar"}, env, "-for"},
 		{[]string{"-for", "soon", "marta.kolar"}, env, "invalid value"},
-		{[]string{"marta.kolar@example.org"}, env, "not one of -domains"},
-		{[]string{"marta kolar@writeme.here"}, env, "not an address"},
-		{[]string{"boris.novak@writeme.here"}, env, "already issued"},
+		{[]string{"marta.kolar@other.test"}, env, "not one of -domains"},
+		{[]string{"marta kolar@example.org"}, env, "not an address"},
+		{[]string{"boris.novak@example.org"}, env, "already issued"},
 	} {
 		if err := grantName(append(c.args, "-data", dir), c.env, io.Discard, now); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%q: %v", c.args, err)

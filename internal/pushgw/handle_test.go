@@ -50,7 +50,7 @@ var apnsToken = dearpost.PushToken{Platform: dearpost.PushPlatformAPNs, Token: b
 func TestHandleRoundTrip(t *testing.T) {
 	k := testKeys(t)
 	now := time.Unix(1_800_000_000, 0)
-	h, exp, err := k.sealHandle("writeme.here", apnsToken, now)
+	h, exp, err := k.sealHandle("main.example", apnsToken, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestHandleRoundTrip(t *testing.T) {
 	if !exp.Equal(now.Add(HandleTTL)) {
 		t.Fatalf("expires %v", exp)
 	}
-	tg, issued, err := k.openHandle("writeme.here", h, now.Add(time.Hour))
+	tg, issued, err := k.openHandle("main.example", h, now.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,27 +73,27 @@ func TestHandleRoundTrip(t *testing.T) {
 		t.Fatalf("other office: %v", err)
 	}
 	// Bound to the gateway's secret, which the handle names.
-	if _, _, err := testKeys(t).openHandle("writeme.here", h, now); !errors.Is(err, errHandleOtherMaster) {
+	if _, _, err := testKeys(t).openHandle("main.example", h, now); !errors.Is(err, errHandleOtherMaster) {
 		t.Fatalf("other gateway: %v", err)
 	}
 	other := testKeys(t)
 	other.id = k.id // another secret that happens to have the same id
-	if _, _, err := other.openHandle("writeme.here", h, now); err != errHandleForged {
+	if _, _, err := other.openHandle("main.example", h, now); err != errHandleForged {
 		t.Fatalf("other gateway, same id: %v", err)
 	}
 	// Every byte is covered: the header by the AAD, the rest by the tag.
 	for i := range h {
 		bad := append([]byte(nil), h...)
 		bad[i] ^= 0x01
-		if _, _, err := k.openHandle("writeme.here", bad, now); err == nil {
+		if _, _, err := k.openHandle("main.example", bad, now); err == nil {
 			t.Fatalf("handle with byte %d changed still opens", i)
 		}
 	}
 	// Truncated or extended.
-	if _, _, err := k.openHandle("writeme.here", h[:len(h)-1], now); err != errHandleMalformed {
+	if _, _, err := k.openHandle("main.example", h[:len(h)-1], now); err != errHandleMalformed {
 		t.Fatalf("short: %v", err)
 	}
-	if _, _, err := k.openHandle("writeme.here", append(h, 0), now); err != errHandleMalformed {
+	if _, _, err := k.openHandle("main.example", append(h, 0), now); err != errHandleMalformed {
 		t.Fatalf("long: %v", err)
 	}
 }
@@ -102,10 +102,10 @@ func TestHandlesAreUnlinkable(t *testing.T) {
 	k := testKeys(t)
 	now := time.Unix(1_800_000_000, 0)
 	fcm := dearpost.PushToken{Platform: dearpost.PushPlatformFCM, Token: []byte(strings.Repeat("a", 200)), App: "app.dearpost.android"}
-	a, _, _ := k.sealHandle("writeme.here", apnsToken, now)
-	b, _, _ := k.sealHandle("writeme.here", apnsToken, now)
+	a, _, _ := k.sealHandle("main.example", apnsToken, now)
+	b, _, _ := k.sealHandle("main.example", apnsToken, now)
 	c, _, _ := k.sealHandle("dearpost.org", apnsToken, now)
-	d, _, _ := k.sealHandle("writeme.here", fcm, now)
+	d, _, _ := k.sealHandle("main.example", fcm, now)
 	for _, other := range [][]byte{b, c, d} {
 		if len(other) != len(a) {
 			t.Fatal("handles differ in length")
@@ -131,22 +131,22 @@ func TestHandlesAreUnlinkable(t *testing.T) {
 func TestHandleLifetime(t *testing.T) {
 	k := testKeys(t)
 	now := time.Unix(1_800_000_000, 0)
-	h, _, _ := k.sealHandle("writeme.here", apnsToken, now)
-	if _, _, err := k.openHandle("writeme.here", h, now.Add(HandleTTL-time.Second)); err != nil {
+	h, _, _ := k.sealHandle("main.example", apnsToken, now)
+	if _, _, err := k.openHandle("main.example", h, now.Add(HandleTTL-time.Second)); err != nil {
 		t.Fatalf("just before expiry: %v", err)
 	}
-	if _, _, err := k.openHandle("writeme.here", h, now.Add(HandleTTL)); err != errHandleExpired {
+	if _, _, err := k.openHandle("main.example", h, now.Add(HandleTTL)); err != errHandleExpired {
 		t.Fatalf("at expiry: %v", err)
 	}
-	if _, _, err := k.openHandle("writeme.here", h, now.Add(HandleTTL+2*KeyEpoch)); err != errHandleKey {
+	if _, _, err := k.openHandle("main.example", h, now.Add(HandleTTL+2*KeyEpoch)); err != errHandleKey {
 		t.Fatalf("key long retired: %v", err)
 	}
 	// An instance whose clock is behind across the weekly change still
 	// opens a handle made by one that is ahead.
-	if _, _, err := k.openHandle("writeme.here", h, now.Add(-KeyEpoch)); err != nil {
+	if _, _, err := k.openHandle("main.example", h, now.Add(-KeyEpoch)); err != nil {
 		t.Fatalf("key of the next epoch: %v", err)
 	}
-	if _, _, err := k.openHandle("writeme.here", h, now.Add(-2*KeyEpoch)); err != errHandleKey {
+	if _, _, err := k.openHandle("main.example", h, now.Add(-2*KeyEpoch)); err != errHandleKey {
 		t.Fatalf("key two epochs ahead: %v", err)
 	}
 }
@@ -162,11 +162,11 @@ func TestLargestHandleFits(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Unix(1<<40, 0) // times far in the future encode as 9 bytes
-	h, _, err := k.sealHandle("writeme.here", tok, now)
+	h, _, err := k.sealHandle("main.example", tok, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tg, _, err := k.openHandle("writeme.here", h, now); err != nil || !bytes.Equal(tg.Token, tok.Token) || tg.App != tok.App {
+	if tg, _, err := k.openHandle("main.example", h, now); err != nil || !bytes.Equal(tg.Token, tok.Token) || tg.App != tok.App {
 		t.Fatalf("largest handle: %v", err)
 	}
 }
@@ -209,8 +209,8 @@ func TestKeysOnDisk(t *testing.T) {
 	}
 	// Two instances sharing the files agree on every derived key.
 	now := time.Unix(1_800_000_000, 0)
-	h, _, _ := k1.sealHandle("writeme.here", apnsToken, now)
-	if _, _, err := k2.openHandle("writeme.here", h, now); err != nil {
+	h, _, _ := k1.sealHandle("main.example", apnsToken, now)
+	if _, _, err := k2.openHandle("main.example", h, now); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(k1.KEM(Epoch(now)).Public, k2.KEM(Epoch(now)).Public) {
@@ -251,7 +251,7 @@ func TestDescriptorAndKEMEpochs(t *testing.T) {
 	}
 	tok := apnsToken
 	tok.Time = uint64(now.Unix())
-	s, err := dearpost.SealPushToken(d, "writeme.here", tok)
+	s, err := dearpost.SealPushToken(d, "main.example", tok)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +261,7 @@ func TestDescriptorAndKEMEpochs(t *testing.T) {
 		if !ok {
 			t.Fatalf("key refused at %v", at)
 		}
-		if _, err := dearpost.OpenPushToken(seed, "writeme.here", s); err != nil {
+		if _, err := dearpost.OpenPushToken(seed, "main.example", s); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -281,7 +281,7 @@ func TestDescriptorAndKEMEpochs(t *testing.T) {
 func FuzzOpenHandle(f *testing.F) {
 	k := testKeys(f)
 	now := time.Unix(1_800_000_000, 0)
-	h, _, err := k.sealHandle("writeme.here", apnsToken, now)
+	h, _, err := k.sealHandle("main.example", apnsToken, now)
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func FuzzOpenHandle(f *testing.F) {
 	f.Add([]byte{})
 	f.Add(bytes.Repeat([]byte{handleVersion}, HandleSize))
 	f.Fuzz(func(t *testing.T, data []byte) {
-		tg, _, err := k.openHandle("writeme.here", data, now)
+		tg, _, err := k.openHandle("main.example", data, now)
 		if err != nil {
 			return
 		}

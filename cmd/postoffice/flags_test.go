@@ -74,7 +74,7 @@ func TestFlagsAttestedConfig(t *testing.T) {
 	os.WriteFile(saFile, sa, 0o600)
 
 	env := map[string]string{
-		"DEARPOST_DOMAINS":              "writeme.here,dearpost.org",
+		"DEARPOST_DOMAINS":              "example.org,example.net",
 		"DEARPOST_API":                  "https://post.dearpost.app/",
 		"DEARPOST_APPLE_TEAM_ID":        "TEAM123456",
 		"DEARPOST_APPLE_BUNDLE_ID":      "app.dearpost.ios",

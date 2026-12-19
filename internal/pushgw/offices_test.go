@@ -102,7 +102,7 @@ func TestGatewayLookupFloodOfOneDomainStarvesNobody(t *testing.T) {
 	if held != 1 {
 		t.Fatalf("%d lookups of one registrable domain at once", held)
 	}
-	victim := x.office("writeme.here") // published, never seen
+	victim := x.office("main.example") // published, never seen
 	if s := status(from(x.signed(victim, "/v0/signal", someSignal()), "198.51.100.7")); s != http.StatusOK {
 		t.Fatalf("unknown office during the flood: %d", s)
 	}
@@ -128,7 +128,7 @@ func TestGatewayLookupFloodNeverDeniesKnownOffices(t *testing.T) {
 		c.NewOfficeLookups = 4
 	})
 	var known []testOffice
-	for _, d := range []string{"writeme.here", "dearpost.org", "post.example.net"} {
+	for _, d := range []string{"main.example", "dearpost.org", "post.example.net"} {
 		o := x.office(d)
 		known = append(known, o)
 		if s := status(from(x.signed(o, "/v0/signal", someSignal()), "192.0.2.10")); s != http.StatusOK {
@@ -365,7 +365,7 @@ func TestGatewayKnownOfficesSurviveRestart(t *testing.T) {
 	}
 	defer db.Close()
 	x := newGWTest(t, func(c *Config) { c.Offices = db })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 	x.restart()
 	lookups := x.offs.lookups()
@@ -419,7 +419,7 @@ func TestGatewayStartsWithoutTheStore(t *testing.T) {
 	if !strings.Contains(logs.String(), "cannot be loaded") {
 		t.Fatalf("not logged: %s", logs)
 	}
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	if s, _ := x.call(wh, "/v0/signal", someSignal(), nil); s != http.StatusOK {
 		t.Fatal(s)
 	}
@@ -477,7 +477,7 @@ func TestGatewayKeyChangesSurviveARestart(t *testing.T) {
 	}
 	defer db.Close()
 	x := newGWTest(t, func(c *Config) { c.Offices = db })
-	k1 := x.office("writeme.here")
+	k1 := x.office("main.example")
 	x.call(k1, "/v0/signal", someSignal(), nil)
 	x.clk.Advance(24 * time.Hour)
 	k2 := x.rotate(k1)
@@ -667,7 +667,7 @@ func BenchmarkConfirmFullTable(b *testing.B) {
 
 func TestGatewayRefreshesKnownKeysInBackground(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	if s, _ := x.call(wh, "/v0/signal", someSignal(), nil); s != http.StatusOK {
 		t.Fatal(s)
 	}
@@ -694,7 +694,7 @@ func TestGatewayRefreshesKnownKeysInBackground(t *testing.T) {
 
 func TestGatewayKnownOfficeChangesKey(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 	// A forger cannot make the gateway drop the key it has, and soon after
 	// a lookup cannot make it look the office up again.
@@ -728,7 +728,7 @@ func TestGatewayExpiredDescriptorUsesReservedSlots(t *testing.T) {
 		behindProxy(c)
 		c.NewOfficeLookups = 2
 	})
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	if s := status(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.10")); s != http.StatusOK {
 		t.Fatal(s)
 	}
@@ -770,7 +770,7 @@ func (x *gwTest) knownOffices(n int, format string) []testOffice {
 // offices; a known office whose descriptor ran out is looked up at once.
 func TestGatewayForgedRequestsCannotStallKnownOffices(t *testing.T) {
 	x := newGWTest(t, behindProxy)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	if s := status(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.10")); s != http.StatusOK {
 		t.Fatal(s)
 	}
@@ -806,7 +806,7 @@ func TestGatewayKnownLookupTimeIsBudgetedPerDomain(t *testing.T) {
 		c.LookupTimeout = 300 * time.Millisecond
 		c.OfficeLookupSeconds = 1 // burst: one second
 	})
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	if s := status(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.10")); s != http.StatusOK {
 		t.Fatal(s)
 	}
@@ -848,7 +848,7 @@ func TestGatewayKnownLookupTimeIsBudgetedPerDomain(t *testing.T) {
 // lookups there do not hold the lookups of known offices.
 func TestGatewayRefetchIsLimitedAndApart(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { behindProxy(c); c.RefetchLookups = 2 })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	if s := status(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.10")); s != http.StatusOK {
 		t.Fatal(s)
 	}
@@ -901,7 +901,7 @@ func TestGatewayRefetchIsLimitedAndApart(t *testing.T) {
 // A refresh that finds every slot taken waits for one instead of giving up.
 func TestGatewayRefreshWaitsForASlot(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { behindProxy(c); c.KnownOfficeLookups = 1 })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	if s := status(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.10")); s != http.StatusOK {
 		t.Fatal(s)
 	}
@@ -983,7 +983,7 @@ func TestGatewayBriefTakeoverDoesNotLockOutTheOffice(t *testing.T) {
 		c.Offices = store
 		c.Logger = slog.New(slog.NewTextHandler(logs, nil))
 	})
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	real := wh.key.Public()
 	h := x.mustRegister(wh, apnsToken)
 	x.gw.SaveOffices()
@@ -1035,7 +1035,7 @@ func TestGatewayBriefTakeoverDoesNotLockOutTheOffice(t *testing.T) {
 func TestGatewayLookupAloneDoesNotReplaceAKey(t *testing.T) {
 	store := &memOffices{}
 	x := newGWTest(t, func(c *Config) { c.Offices = store })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	real := wh.key.Public()
 	x.call(wh, "/v0/signal", someSignal(), nil)
 	other, _ := dearpost.NewSigningKey()
@@ -1082,7 +1082,7 @@ func (x *gwTest) rotate(o testOffice) testOffice {
 func TestGatewayKeyChangesPerWeek(t *testing.T) {
 	logs := &lockedBuffer{}
 	x := newGWTest(t, func(c *Config) { c.Logger = slog.New(slog.NewTextHandler(logs, nil)) })
-	k1 := x.office("writeme.here")
+	k1 := x.office("main.example")
 	x.call(k1, "/v0/signal", someSignal(), nil)
 	x.clk.Advance(24 * time.Hour)
 	k2 := x.rotate(k1)
@@ -1141,7 +1141,7 @@ func TestGatewayKeyChangesPerWeek(t *testing.T) {
 // back at once.
 func TestGatewayRevertDropsTheOfficesNewKey(t *testing.T) {
 	x := newGWTest(t, nil)
-	k0 := x.office("writeme.here")
+	k0 := x.office("main.example")
 	x.call(k0, "/v0/signal", someSignal(), nil)
 	x.clk.Advance(30 * 24 * time.Hour)
 	ka := x.rotate(k0) // a takeover
@@ -1198,7 +1198,7 @@ func (x *gwTest) revertTo(o testOffice) {
 // uses them up either, and the office's own key works throughout.
 func TestGatewayRevertUndoesTheChanges(t *testing.T) {
 	x := newGWTest(t, nil)
-	k0 := x.office("writeme.here")
+	k0 := x.office("main.example")
 	x.call(k0, "/v0/signal", someSignal(), nil)
 	x.clk.Advance(30 * 24 * time.Hour)
 	ka := x.rotate(k0)
@@ -1241,7 +1241,7 @@ func TestGatewayRevertUndoesTheChanges(t *testing.T) {
 // second change is now refused, and the office's key stays accepted.
 func TestGatewayLongTakeoverKeepsTheRecentKey(t *testing.T) {
 	x := newGWTest(t, nil)
-	k1 := x.office("writeme.here")
+	k1 := x.office("main.example")
 	x.call(k1, "/v0/signal", someSignal(), nil)
 	x.clk.Advance(30 * 24 * time.Hour)
 	k2 := x.rotate(k1) // a real change
@@ -1311,7 +1311,7 @@ func TestKeepPastDropsTheLeastRecentlyUsed(t *testing.T) {
 // key from before the real change stays for the rest of its week.
 func TestGatewayTakeoverSoonAfterARealChange(t *testing.T) {
 	x := newGWTest(t, nil)
-	k1 := x.office("writeme.here")
+	k1 := x.office("main.example")
 	x.call(k1, "/v0/signal", someSignal(), nil)
 	k2 := x.rotate(k1) // a real change
 	x.clk.Advance(24 * time.Hour)
@@ -1430,7 +1430,7 @@ func TestOfficeDBAddsColumns(t *testing.T) {
 // known post office from the same address.
 func TestGatewayKnownLookupsHaveTheirOwnAddressLimit(t *testing.T) {
 	x := newGWTest(t, behindProxy)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	if s := status(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.10")); s != http.StatusOK {
 		t.Fatal(s)
 	}
@@ -1454,7 +1454,7 @@ func TestGatewayKnownLookupsHaveTheirOwnAddressLimit(t *testing.T) {
 func TestGatewaySavesUseWithoutTheKey(t *testing.T) {
 	store := &recordingOffices{}
 	x := newGWTest(t, func(c *Config) { c.Offices = store })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	x.call(wh, "/v0/signal", someSignal(), nil)
 	x.gw.SaveOffices()
 	if len(store.puts) != 1 || store.puts[0].Key == nil {
@@ -1572,10 +1572,10 @@ func TestGatewayADeviceCountsForOneDomain(t *testing.T) {
 func TestGatewayEstablishedDomains(t *testing.T) {
 	store := &memOffices{}
 	x := newGWTest(t, func(c *Config) { c.Offices = store })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	x.call(wh, "/v0/signal", someSignal(), nil)
 	now := func() time.Time { return x.clk.Now() }
-	established := func() bool { return x.gw.offices.established(domOf("writeme.here"), now()) }
+	established := func() bool { return x.gw.offices.established(domOf("main.example"), now()) }
 	var hs [][]byte
 	for i := range 3 {
 		hs = append(hs, x.mustRegister(wh, devToken(byte(i+1))))
@@ -1595,7 +1595,7 @@ func TestGatewayEstablishedDomains(t *testing.T) {
 	}
 	x.gw.offices.save()
 	store.mu.Lock()
-	o := store.m["writeme.here"]
+	o := store.m["main.example"]
 	store.mu.Unlock()
 	if o.ProofDevices != proofDevices || o.ProofDays != proofDays {
 		t.Fatalf("saved %d devices, %d days", o.ProofDevices, o.ProofDays)

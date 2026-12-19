@@ -373,7 +373,7 @@ func TestListenerClose(t *testing.T) {
 // on the post office's network who opens connections does not close it.
 func TestListenerKeepsAuthenticatedOfficeConnections(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	inner, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

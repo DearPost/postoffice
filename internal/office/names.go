@@ -46,7 +46,7 @@ var rfcNames = []string{"postmaster", "abuse", "hostmaster", "webmaster", "secur
 // serviceNames are reserved on the office's own domains: the office and its
 // operator may need them, and from anyone else they would pass for the
 // service. "yourname" is the example of a person's own address on the sites
-// and in the apps (yourname@writeme.here), so nobody may ever have it.
+// and in the apps, so nobody may ever have it.
 var serviceNames = []string{
 	"admin", "administrator", "root", "system", "support", "help", "info", "contact", "team", "staff", "official", "noreply", "no-reply", "mailer-daemon", "bounce", exampleName,
 	"owner", "operator", "moderator", "office", "postoffice", "service", "services", "account", "accounts", "login", "signup", "register", "registration", "password", "verify", "verification",
@@ -68,8 +68,13 @@ var testNames = []string{
 	"name", "myname", "firstname", "lastname", "myaddress", "youraddress", "johndoe", "janedoe", "foobar", "asdf", "qwerty", "loremipsum",
 }
 
-// projectNames are reserved on the office's own domains, with variants.
-var projectNames = []string{"dearpost", "writeme", "fruity"}
+// projectNames are reserved on the office's own domains, with variants. The
+// operator adds the names of their own service (Config.ProjectNames).
+var projectNames = []string{"dearpost"}
+
+// minProjectName is the shortest name an operator may add: it is refused
+// anywhere in a name, so a short one would take ordinary names away.
+const minProjectName = 5
 
 //go:embed offensive.txt
 var offensiveList string
@@ -111,9 +116,16 @@ const (
 // mailboxes that already exist on an ordinary mail server in front of this
 // office, or people, whose names are reserved in their main forms. A line
 // it cannot read fails it, with the line's number: the office never runs
-// on a file read in part.
-func NewNames(file string) (*Names, error) {
+// on a file read in part. projects are names of the operator's service,
+// reserved with their variants like the project's own.
+func NewNames(file string, projects ...string) (*Names, error) {
 	n := newNames()
+	for _, p := range projects {
+		if !isProjectName(p) {
+			return nil, fmt.Errorf("project name %q: want %d to %d letters a-z", p, minProjectName, maxFileName)
+		}
+		n.projects = append(n.projects, fold(p))
+	}
 	if file == "" {
 		return n, nil
 	}
@@ -311,6 +323,10 @@ func (p person) count() int {
 // owners, where only names for mail operations and slurs are reserved.
 func (n *Names) Reserved(address string, ownDomain bool) bool {
 	return n.Public(address, ownDomain) || n.Listed(address, ownDomain)
+}
+
+func isProjectName(s string) bool {
+	return len(s) >= minProjectName && len(s) <= maxFileName && strings.Trim(s, "abcdefghijklmnopqrstuvwxyz") == ""
 }
 
 // Grantable reports whether a public rule reserves a normalized address

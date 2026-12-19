@@ -579,7 +579,7 @@ func TestBlockDiscardsSilently(t *testing.T) {
 func TestNames(t *testing.T) {
 	w := newWorld(t, 64<<20, "a.test")
 	ctx := context.Background()
-	for _, name := range []string{"postmaster@a.test", "dear-p0st@a.test", "Admin@a.test", "writeme.fan@a.test"} {
+	for _, name := range []string{"postmaster@a.test", "dear-p0st@a.test", "Admin@a.test", "dearpost.fan@a.test"} {
 		addr, _ := dearpost.NormalizeAddress(name)
 		d, _ := dearpost.NewDevice(addr, nil, w.clk.Now())
 		c := client.New(w.offices["a.test"].base, d)

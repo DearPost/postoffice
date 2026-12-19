@@ -41,7 +41,7 @@ func resend(t *testing.T, tmpl *http.Request, body []byte, n int) map[int]int {
 // sent again, before its signature is checked, so replays cost no CPU.
 func TestGatewayReplaysCostNoCheck(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { behindProxy(c); c.PeerRequestBurst = 2; c.MaxPeerRequests = 1 })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	status(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.7"))
 	tmpl := from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.7")
 	body := dearpost.MustMarshal(someSignal())
@@ -68,7 +68,7 @@ func TestGatewayBusyAnswersCannotBeReplayed(t *testing.T) {
 		c.SlotWait = time.Millisecond
 		c.MaxOfficeRequests = 1
 	})
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	if s := status(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.7")); s != http.StatusOK {
 		t.Fatal(s)
 	}
@@ -138,7 +138,7 @@ func burstForged(x *gwTest, o testOffice, addr, ticket string, n int) map[int]in
 // had, and the debt is what they cost.
 func TestGatewayForgeriesAtOnceStayWithinBudgets(t *testing.T) {
 	x := newGWTest(t, behindProxy)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	const shared = "192.0.2.44"
 	if s := status(from(x.signed(wh, "/v0/signal", someSignal()), shared)); s != http.StatusOK {
 		t.Fatal(s)
@@ -167,7 +167,7 @@ func TestGatewayForgeriesAtOnceStayWithinBudgets(t *testing.T) {
 // spend them, whoever names its domain.
 func TestGatewayOfficeRequestBudget(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { behindProxy(c); c.OfficeRequestsPerHour, c.OfficeRequestBurst = 3600, 4 })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	forger, _ := dearpost.NewSigningKey()
 	for i := range 4 {
 		for n := range 3 {
@@ -193,7 +193,7 @@ func TestGatewayOfficeRequestBudget(t *testing.T) {
 // slots that free first.
 func TestGatewayVerifySlots(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { c.MaxVerifies, c.SlotWait = 1, 200*time.Millisecond })
-	wh, other := x.office("writeme.here"), x.office("other.example")
+	wh, other := x.office("main.example"), x.office("other.example")
 	for _, o := range []testOffice{wh, other} {
 		if s, _ := x.call(o, "/v0/signal", someSignal(), nil); s != http.StatusOK {
 			t.Fatal(s)
@@ -247,7 +247,7 @@ func (x *gwTest) verifyWaiting() int {
 // limits.
 func TestGatewayKeepsAValidTicket(t *testing.T) {
 	x := newGWTest(t, behindProxy)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	status(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.1"))
 	x.gw.ticketFails.charge(registrable(wh.domain), 100, x.clk.Now())
 	resp, err := http.DefaultClient.Do(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.1"))
@@ -265,7 +265,7 @@ func TestGatewayKeepsAValidTicket(t *testing.T) {
 // may have spent.
 func TestGatewayRefetchWithTicketIsChargedToTheDomain(t *testing.T) {
 	x := newGWTest(t, behindProxy)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	const shared = "192.0.2.44"
 	status(from(x.signed(wh, "/v0/signal", someSignal()), shared))
 	x.clk.Advance(refetchEvery)
@@ -295,7 +295,7 @@ func TestGatewayHTTP2RefusalKeepsTheConnection(t *testing.T) {
 	defer srv.Close()
 	cl := srv.Client()
 	defer cl.CloseIdleConnections()
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	forger, _ := dearpost.NewSigningKey()
 	var conns []string
 	send := func(o testOffice) int {
@@ -337,7 +337,7 @@ func TestGatewayHTTP2RefusalKeepsTheConnection(t *testing.T) {
 func TestGatewayReplayHoldsNoBodySlot(t *testing.T) {
 	x := newGWTest(t, nil)
 	x.gw.bodyWait = 10 * time.Second
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	req := x.signed(wh, "/v0/signal", someSignal())
 	req.Header.Del(dearpost.HeaderBodySHA256)
 	req.Header.Del(dearpost.HeaderTicket)
@@ -371,7 +371,7 @@ func TestGatewayReplayHoldsNoBodySlot(t *testing.T) {
 // and wait for them in turn.
 func TestGatewayForgeriesTakeNoCheckSlotOfTheOffice(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { behindProxy(c); c.MaxVerifies = 1; c.SlotWait = 2 * time.Second })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	if s := status(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.1")); s != http.StatusOK {
 		t.Fatal(s)
 	}
@@ -428,7 +428,7 @@ func TestGatewayForgeriesTakeNoCheckSlotOfTheOffice(t *testing.T) {
 // ticket were answered busy. They now wait under a key of their own.
 func TestGatewayForgeriesTakeNoWaitingRoomOfTheOffice(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { behindProxy(c); c.MaxVerifies = 1; c.SlotWait = 2 * time.Second })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	if s := status(from(x.signed(wh, "/v0/signal", someSignal()), "192.0.2.1")); s != http.StatusOK {
 		t.Fatal(s)
 	}
@@ -481,7 +481,7 @@ func TestGatewayForgeriesTakeNoWaitingRoomOfTheOffice(t *testing.T) {
 // copies are refused at once, and one check is all they cost.
 func TestGatewayCopiesAtOnceCostOneCheck(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	x.call(wh, "/v0/signal", someSignal(), nil)
 	tmpl := x.signed(wh, "/v0/signal", someSignal())
 	body := dearpost.MustMarshal(someSignal())

@@ -45,6 +45,10 @@ type Config struct {
 	CachePath    string // file of the cache area; default DataDir/cache.area
 	Registration string
 	ReservedFile string
+	// ProjectNames are names of the operator's service, such as the name
+	// in its domain: nobody registers them, names that contain them or
+	// names made to look like them on the office's own domains.
+	ProjectNames []string
 	// PushGateways are the push gateways (PROTOCOL.md, section 11) this
 	// office signals through, by origin URL. Devices register only with
 	// these. Empty: no push signals.
@@ -385,7 +389,7 @@ func New(cfg Config) (*Office, error) {
 	if err != nil {
 		return nil, err
 	}
-	names, err := NewNames(cfg.ReservedFile)
+	names, err := NewNames(cfg.ReservedFile, cfg.ProjectNames...)
 	if err != nil {
 		return nil, err
 	}

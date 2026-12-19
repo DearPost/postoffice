@@ -362,7 +362,7 @@ func (p *latencyProvider) Accepts(app string, _ bool) bool { return app == fcmAp
 
 // sendRace runs, for a second, many registrable domains that keep 16
 // sends each waiting for a push service (4 requests of 4 handles), and a
-// victim, writeme.here, that keeps conc sends waiting. It returns how many
+// victim, main.example, that keeps conc sends waiting. It returns how many
 // of the victim's signals were sent and how many were answered "later".
 // sybilsEstablished makes the other domains known for long, and
 // victimEstablished the victim. The sender is driven directly, so the test
@@ -404,7 +404,7 @@ func sendRace(t *testing.T, sybils, conc int, sybilsEstablished, victimEstablish
 	for range conc {
 		vwg.Go(func() {
 			for time.Now().Before(deadline) {
-				if send("writeme.here", victimEstablished).Status == dearpost.SignalSent {
+				if send("main.example", victimEstablished).Status == dearpost.SignalSent {
 					nSent.Add(1)
 				} else {
 					nLater.Add(1)

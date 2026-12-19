@@ -142,13 +142,13 @@ func TestBulkRules(t *testing.T) {
 
 func TestRefusalCatalog(t *testing.T) {
 	for _, lang := range refusalLanguages() {
-		text := refusalText(lang, "anna@writeme.here", "https://dearpost.app/invite#x")
+		text := refusalText(lang, "anna@example.org", "https://dearpost.app/invite#x")
 		for _, c := range []byte(text) {
 			if c < 32 || c > 126 {
 				t.Fatalf("%s: not printable US-ASCII: %q", lang, text)
 			}
 		}
-		if !strings.HasPrefix(text, "anna@writeme.here ") || !strings.HasSuffix(text, ": https://dearpost.app/invite#x") {
+		if !strings.HasPrefix(text, "anna@example.org ") || !strings.HasSuffix(text, ": https://dearpost.app/invite#x") {
 			t.Fatalf("%s: %q", lang, text)
 		}
 	}

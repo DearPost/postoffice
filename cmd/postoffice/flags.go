@@ -61,7 +61,8 @@ type options struct {
 	ktWitnesses, ktWitnessFor      string
 	ktNewGeneration, ktNewPerEpoch uint64
 
-	service string
+	service  string
+	projects string
 
 	om oldMailFlags
 }
@@ -143,6 +144,7 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.StringVar(&o.registration, "registration", env("DEARPOST_REGISTRATION", office.RegistrationAttested),
 		"attested (the office's app on a real device, signed in with Apple or Google), closed, or open (tests and private offices only)")
 	fs.StringVar(&o.service, "service-address", env("DEARPOST_SERVICE_ADDRESS", ""), "DearPost address of the operator that answers letters to abuse@, privacy@ and the other service addresses of -domains; everyone can see it")
+	fs.StringVar(&o.projects, "project-names", env("DEARPOST_PROJECT_NAMES", ""), "names of your own service, reserved on -domains with names that contain or imitate them")
 	fs.StringVar(&o.reserved, "reserved-file", env("DEARPOST_RESERVED_FILE", ""), "local file with extra reserved names and people's names, read at start (see the README)")
 	fs.StringVar(&o.push, "push-gateways", env("DEARPOST_PUSH_GATEWAYS", ""), "comma-separated origins of the push gateways this office signals through, e.g. https://push.dearpost.app")
 	fs.StringVar(&o.pushOld, "push-gateway", env("DEARPOST_PUSH_GATEWAY", ""), "deprecated name of -push-gateways")
@@ -250,6 +252,7 @@ func (o *options) config() (office.Config, error) {
 		NetworkRequests:        o.netRequests,
 		Registration:           o.registration,
 		ReservedFile:           o.reserved,
+		ProjectNames:           lowerList(o.projects),
 		ServiceAddress:         o.service,
 		PushGateways:           gateways,
 		Peers:                  o.peers,

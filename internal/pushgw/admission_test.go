@@ -49,7 +49,7 @@ func (x *gwTest) slowBody(req *http.Request) (string, time.Duration) {
 func TestGatewaySlowBodyIsCut(t *testing.T) {
 	x := newGWTest(t, nil)
 	x.gw.bodyWait = 200 * time.Millisecond
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	x.mustRegister(wh, apnsToken)
 	unsigned, _ := http.NewRequest(http.MethodPost, x.srv.URL+"/v0/signal", nil)
 	for _, c := range []struct {
@@ -76,7 +76,7 @@ func TestGatewaySlowBodyIsCut(t *testing.T) {
 
 func TestGatewayLookupsDoNotHoldRequestSlots(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { c.MaxRequests = 1 })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 
 	slow := x.office("slow.example")
@@ -97,7 +97,7 @@ func TestGatewayLookupsDoNotHoldRequestSlots(t *testing.T) {
 
 func TestGatewayLookupsPerPeer(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { c.PeerLookups = 2 })
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 
 	started, release := x.offs.holdLookups()
@@ -201,7 +201,7 @@ func TestGatewayNonceQuota(t *testing.T) {
 		t.Fatalf("over quota: %d %+v", s, e)
 	}
 	// Other domains are not affected.
-	if s, _ := x.call(x.office("writeme.here"), "/v0/signal", someSignal(), nil); s != http.StatusOK {
+	if s, _ := x.call(x.office("main.example"), "/v0/signal", someSignal(), nil); s != http.StatusOK {
 		t.Fatalf("other domain: %d", s)
 	}
 	// The quota frees up as nonces age out.
@@ -249,7 +249,7 @@ func TestGatewayRegisterHasItsOwnBudget(t *testing.T) {
 		c.MaxOfficeRequests, c.MaxOfficeRegistrations = 1, 1
 		c.SlotWait = 20 * time.Millisecond
 	})
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	x.mustRegister(wh, apnsToken)
 	release := x.holdRequests(wh, "sig:", 1, 1) // the office's signal requests are all running
 	x.mustRegister(wh, apnsToken)               // registrations do not wait for signals
@@ -277,7 +277,7 @@ func TestGatewayBusySpendsNoRate(t *testing.T) {
 		c.OfficeRequestsPerHour, c.OfficeRequestBurst = 3600, 4
 		c.SlotWait = 20 * time.Millisecond
 	})
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	x.call(wh, "/v0/signal", dearpost.SignalRequest{}, nil) // learn the key
 	x.clk.Advance(4 * time.Second)                          // a full check budget
 	release := x.holdRequests(wh, "sig:", 1, 1)
@@ -577,7 +577,7 @@ func TestNonceCache(t *testing.T) {
 
 func TestRegistrable(t *testing.T) {
 	for in, want := range map[string]string{
-		"writeme.here":      "writeme.here",
+		"main.example":      "main.example",
 		"a.b.example.co.uk": "example.co.uk",
 		"mail.dearpost.org": "dearpost.org",
 		"x.y.evil.example":  "evil.example",
@@ -617,7 +617,7 @@ func TestGatewayGroupsPrivateSuffixes(t *testing.T) {
 
 func TestDomOf(t *testing.T) {
 	for in, want := range map[string]dom{
-		"writeme.here":          {group: "writeme.here"},
+		"main.example":          {group: "main.example"},
 		"mail.dearpost.org":     {group: "dearpost.org"},
 		"home.duckdns.org":      {group: "duckdns.org", name: "home.duckdns.org"},
 		"mail.home.duckdns.org": {group: "duckdns.org", name: "home.duckdns.org"},
@@ -1064,7 +1064,7 @@ func TestGatewayHonestSendBursts(t *testing.T) {
 func TestGatewaySendSlotsAreSharedFairly(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { c.SendConcurrency, c.SendShare, c.SlotWait = 4, 2, 50*time.Millisecond })
 	a1, a2 := x.office("one.busy.example"), x.office("two.busy.example")
-	b := x.office("writeme.here")
+	b := x.office("main.example")
 	token := func(i byte) dearpost.PushToken {
 		t := apnsToken
 		t.Token = bytes.Repeat([]byte{i}, 32)
@@ -1133,7 +1133,7 @@ func TestGatewaySendSlotsGoToEstablishedOfficesFirst(t *testing.T) {
 		t.Token = bytes.Repeat([]byte{i}, 32)
 		return t
 	}
-	n1, n2, old := x.office("new.example"), x.office("other-new.example"), x.office("writeme.here")
+	n1, n2, old := x.office("new.example"), x.office("other-new.example"), x.office("main.example")
 	var h1 [][]byte
 	for i := range byte(4) {
 		h1 = append(h1, x.mustRegister(n1, token(1+i)))
@@ -1175,7 +1175,7 @@ func TestGatewaySendSlotsGoToEstablishedOfficesFirst(t *testing.T) {
 	slots.mu.Lock()
 	first, newHeld := slots.ready[0].Front().Value.(*fairKey).name, slots.newHeld
 	slots.mu.Unlock()
-	if first != "writeme.here" || newHeld < slots.newCap {
+	if first != "main.example" || newHeld < slots.newCap {
 		t.Fatalf("first established key %s, new keys hold %d", first, newHeld)
 	}
 	close(block)
@@ -1192,7 +1192,7 @@ func TestGatewaySendSlotsGoToEstablishedOfficesFirst(t *testing.T) {
 // Request slots are shared the same way: a request waits for a free one.
 func TestGatewayRequestSlotsAreSharedFairly(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { c.MaxRequests, c.MaxOfficeRequests, c.SlotWait = 4, 4, 300*time.Millisecond })
-	n1, old := x.office("new.example"), x.office("writeme.here")
+	n1, old := x.office("new.example"), x.office("main.example")
 	for _, o := range []testOffice{n1, old} {
 		x.call(o, "/v0/signal", someSignal(), nil) // learn the keys
 	}
@@ -1254,7 +1254,7 @@ func TestGatewayCoTenantCannotBlockKnownOffice(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			x := newGWTest(t, func(cfg *Config) { behindProxy(cfg); cfg.PeerRequestBurst = 20 })
 			x.gw.bodyWait = 10 * time.Second
-			wh := x.office("writeme.here")
+			wh := x.office("main.example")
 			h := x.mustRegister(wh, apnsToken)
 			if s := status(from(x.signed(wh, "/v0/signal", dearpost.SignalRequest{Handles: [][]byte{h}}), c.victim)); s != http.StatusOK {
 				t.Fatalf("before: %d", s)
@@ -1302,7 +1302,7 @@ func TestGatewayCoTenantCannotBlockKnownOffice(t *testing.T) {
 // keep failing stops getting past the network's budget.
 func TestGatewayTickets(t *testing.T) {
 	x := newGWTest(t, behindProxy)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	const shared = "192.0.2.44"
 	if s := status(from(x.signed(wh, "/v0/signal", someSignal()), shared)); s != http.StatusOK {
 		t.Fatal(s)
@@ -1348,32 +1348,32 @@ func TestGatewayTickets(t *testing.T) {
 func TestTicket(t *testing.T) {
 	k := testKeys(t)
 	now := time.Unix(1_800_000_000, 0)
-	tk := k.issueTicket("writeme.here", now)
-	if exp, ok := k.checkTicket(tk, "writeme.here", now); !ok || !exp.Equal(now.Add(ticketTTL)) {
+	tk := k.issueTicket("main.example", now)
+	if exp, ok := k.checkTicket(tk, "main.example", now); !ok || !exp.Equal(now.Add(ticketTTL)) {
 		t.Fatal("own ticket")
 	}
 	if _, ok := k.checkTicket(tk, "other.here", now); ok {
 		t.Fatal("another domain")
 	}
-	if _, ok := k.checkTicket(tk, "writeme.here", now.Add(ticketTTL)); ok {
+	if _, ok := k.checkTicket(tk, "main.example", now.Add(ticketTTL)); ok {
 		t.Fatal("expired")
 	}
 	raw, _ := dearpost.FromB64(tk)
 	raw[len(raw)-1] ^= 1
-	if _, ok := k.checkTicket(dearpost.B64(raw), "writeme.here", now); ok {
+	if _, ok := k.checkTicket(dearpost.B64(raw), "main.example", now); ok {
 		t.Fatal("tampered")
 	}
 	raw[len(raw)-1] ^= 1
 	raw[3] ^= 1 // the expiry
-	if _, ok := k.checkTicket(dearpost.B64(raw), "writeme.here", now); ok {
+	if _, ok := k.checkTicket(dearpost.B64(raw), "main.example", now); ok {
 		t.Fatal("another expiry")
 	}
 	other, _ := NewKeys(k.sign, bytes.Repeat([]byte{9}, masterKeySize))
-	if _, ok := other.checkTicket(tk, "writeme.here", now); ok {
+	if _, ok := other.checkTicket(tk, "main.example", now); ok {
 		t.Fatal("another master secret")
 	}
 	for _, bad := range []string{"", "!!", dearpost.B64(make([]byte, ticketSize)), strings.Repeat("A", 300)} {
-		if _, ok := k.checkTicket(bad, "writeme.here", now); ok {
+		if _, ok := k.checkTicket(bad, "main.example", now); ok {
 			t.Fatalf("%q", bad)
 		}
 	}

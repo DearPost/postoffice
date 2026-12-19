@@ -11,7 +11,7 @@ import (
 
 func TestGatewayUnservedAppIsLater(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 	// The operator dropped the app from the configuration by mistake. The
 	// token is not dead: only Apple and Google can say that.
@@ -42,7 +42,7 @@ func TestGatewayUnservedAppIsLater(t *testing.T) {
 
 func TestGatewayBreaker(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 	tok2 := apnsToken
 	tok2.Token = bytes.Repeat([]byte{0x42}, 32)
@@ -105,7 +105,7 @@ func TestGatewayBreaker(t *testing.T) {
 
 func TestGatewayDeviceErrorsDoNotTripBreaker(t *testing.T) {
 	x := newGWTest(t, nil)
-	wh := x.office("writeme.here")
+	wh := x.office("main.example")
 	h := x.mustRegister(wh, apnsToken)
 	var asked atomic.Int32
 	// Too many pushes to one device is about that device, not the service.

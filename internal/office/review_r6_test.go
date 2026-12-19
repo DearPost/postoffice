@@ -363,7 +363,7 @@ func TestOwnMissesCountedOnAnswer(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := s.Lookup(ctx, "nobody"+strconv.Itoa(i)+"@b.test")
+			_, err := s.Lookup(ctx, "absent"+strconv.Itoa(i)+"@b.test")
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
@@ -474,7 +474,7 @@ func TestSocketmapKnowsRoleAddresses(t *testing.T) {
 		{"recipient", "Abuse@B.test", "OK", "dearpost"},
 		{"transport", "noc@b.test", "OK", "lmtp:inet:127.0.0.1:2424"},
 		{"recipient", "postmaster@other.test", "NOTFOUND", ""},
-		{"recipient", "nobody@b.test", "NOTFOUND", ""},
+		{"recipient", "absent@b.test", "NOTFOUND", ""},
 	} {
 		if s, v := sm(ctx, c.name, c.key); s != c.status || v != c.value {
 			t.Errorf("%s %s: %s %q, want %s %q", c.name, c.key, s, v, c.status, c.value)

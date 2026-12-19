@@ -365,7 +365,7 @@ func TestKTLookups(t *testing.T) {
 		t.Fatalf("anchor %+v", a)
 	}
 	// An unknown address comes with the proof of an empty index.
-	if _, err := bob.Lookup(ctx, "nobody@a.test"); !client.IsCode(err, dearpost.ErrCodeNoSuchAddress) {
+	if _, err := bob.Lookup(ctx, "absent@a.test"); !client.IsCode(err, dearpost.ErrCodeNoSuchAddress) {
 		t.Fatalf("absent address: %v", err)
 	}
 

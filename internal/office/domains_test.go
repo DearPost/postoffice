@@ -31,7 +31,7 @@ func TestHostedDomain(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test", "b.test")
 	ctx := context.Background()
 	a := w.offices["a.test"]
-	owner, err := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, err := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestHostedDomain(t *testing.T) {
 	// doubling, up to the day a served domain waits between checks.
 	// Without the backoff there would be a check in each of the 120
 	// hourly rounds.
-	if hd, _ := a.store.Domain(ctx, testHostedName, "owner@a.test"); hd.Neutral < 5 || hd.Neutral > 18 {
+	if hd, _ := a.store.Domain(ctx, testHostedName, "holder@a.test"); hd.Neutral < 5 || hd.Neutral > 18 {
 		t.Fatalf("checks did not back off in 5 days of DNS timeouts: %d in a row", hd.Neutral)
 	}
 	p.dns.setFail(false)
@@ -217,7 +217,7 @@ func TestHostedDomainClaims(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	ctx := context.Background()
 	a := w.offices["a.test"]
-	owner, err := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, err := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,11 +271,11 @@ func TestHostedDomainClaims(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.dns.set(gone)
-	hd, err := a.store.Domain(ctx, "gone.org", "owner@a.test")
+	hd, err := a.store.Domain(ctx, "gone.org", "holder@a.test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.store.DeleteDomainClaim(ctx, "gone.org", "owner@a.test"); err != nil {
+	if err := a.store.DeleteDomainClaim(ctx, "gone.org", "holder@a.test"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.checkAndSave(ctx, hd, true, true); err != nil || a.isHosted("gone.org") {
@@ -935,7 +935,7 @@ func TestTakeoverNeedsRecordsInPlace(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	ctx := context.Background()
 	a := w.offices["a.test"]
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	owner.VerifyDomain(ctx, testHostedName)
@@ -945,9 +945,9 @@ func TestTakeoverNeedsRecordsInPlace(t *testing.T) {
 	}
 	// A check the owner asks for never puts off the next scheduled one.
 	w.clk.Advance(20 * time.Hour)
-	before, _ := a.store.Domain(ctx, testHostedName, "owner@a.test")
+	before, _ := a.store.Domain(ctx, testHostedName, "holder@a.test")
 	owner.VerifyDomain(ctx, testHostedName)
-	if after, _ := a.store.Domain(ctx, testHostedName, "owner@a.test"); after.NextCheck > before.NextCheck {
+	if after, _ := a.store.Domain(ctx, testHostedName, "holder@a.test"); after.NextCheck > before.NextCheck {
 		t.Fatalf("verify moved the next check from %d to %d", before.NextCheck, after.NextCheck)
 	}
 	// The owner's records are gone long enough to suspend the claim.
@@ -995,7 +995,7 @@ func TestTakeoverChecksHidden(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	ctx := context.Background()
 	a := w.offices["a.test"]
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	owner.VerifyDomain(ctx, testHostedName)
@@ -1045,7 +1045,7 @@ func TestPlantedClaimExpires(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	ctx := context.Background()
 	a := w.offices["a.test"]
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	if st, _ = owner.VerifyDomain(ctx, testHostedName); st.State != dearpost.DomainActive || len(st.OtherClaims) != 0 {
@@ -1097,7 +1097,7 @@ func TestDomainAlerts(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	ctx := context.Background()
 	a := w.offices["a.test"]
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	owner.VerifyDomain(ctx, testHostedName)
@@ -1226,12 +1226,12 @@ func TestDomainCheckFromOldSnapshot(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	ctx := context.Background()
 	a := w.offices["a.test"]
-	owner, err := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, err := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	st, _ := owner.AddDomain(ctx, testHostedName)
-	old, err := a.store.Domain(ctx, testHostedName, "owner@a.test")
+	old, err := a.store.Domain(ctx, testHostedName, "holder@a.test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1246,7 +1246,7 @@ func TestDomainCheckFromOldSnapshot(t *testing.T) {
 	if err != nil || got.State != store.DomainActive || got.Problem != "" {
 		t.Fatalf("old snapshot: %+v %v", got, err)
 	}
-	if cur, _ := a.store.Domain(ctx, testHostedName, "owner@a.test"); cur.State != store.DomainActive || cur.Problem != "" || cur.Rev != got.Rev {
+	if cur, _ := a.store.Domain(ctx, testHostedName, "holder@a.test"); cur.State != store.DomainActive || cur.Problem != "" || cur.Rev != got.Rev {
 		t.Fatalf("stored after the dropped check: %+v", cur)
 	}
 	// The set of served domains is set again from the store every round.

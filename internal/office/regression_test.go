@@ -198,7 +198,7 @@ func TestReplyNeedsNoWriterCooperation(t *testing.T) {
 	if st.Reports != 0 {
 		t.Fatalf("the victim's standing %+v", st)
 	}
-	if _, err := victim.Send(ctx, "someone@b.test", "hello", client.SendOptions{}); isCode(err, dearpost.ErrCodeFirstLetterLimit) {
+	if _, err := victim.Send(ctx, "absent@b.test", "hello", client.SendOptions{}); isCode(err, dearpost.ErrCodeFirstLetterLimit) {
 		t.Fatalf("the victim was silenced: %v", err)
 	}
 	// A future-dated acceptance or a changed one is no acceptance.

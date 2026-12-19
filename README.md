@@ -71,6 +71,7 @@ Every flag except `-restored`, `-peer` and `-print-header-checks` can also be se
 | `-metrics-listen` | Private address for `/metrics`, `/healthz` and `/readyz`, for example `127.0.0.1:9090`. |
 | `-drain-timeout` | How long a shutdown waits for requests in flight (default `25s`). |
 | `-registration` | `attested` (default), `closed` or `open`. Attested registration needs the app credentials below; an office without its own app uses `closed`. Open registration is for tests and private offices only. A closed office with the app credentials still serves rebinds. The descriptor states the mode, so apps ask for a sign-in only where it is needed. |
+| `-service-address` | DearPost address of the operator that answers for the service addresses of the office's own domains: `postmaster`, `abuse`, `hostmaster`, `webmaster`, `security`, `noc`, `privacy`, `support`, `help`, `info` and `contact`. Apps seal letters written to them to that address, so they are as private as any other letter, and tell the operator which one was written to (PROTOCOL.md, section 5.4). The descriptor carries it, so everyone can see it. It may be at another office. Empty: apps treat these addresses as ordinary email. Old email to them is separate, see `-oldmail-postmaster`. |
 | `-reserved-file` | Extra reserved names and people's names on the office's own domains, see [Reserved names file](#reserved-names-file). |
 | `-push-gateways` | Origins of the push gateways this office signals through, comma-separated, for example `https://push.dearpost.app`. Devices register only with these. Empty: no push signals. The older `-push-gateway` and `DEARPOST_PUSH_GATEWAY` still work and log a deprecation warning. |
 | `-peer domain=url` | Reach another office at a fixed URL (tests, private networks). |
@@ -195,14 +196,14 @@ A person with G given names, I different initials and F family names makes 2Â·GÂ
 The file refuses a listed person their own name as well. To let them register it, run on the office's host when the person is ready to register, with the app at hand:
 
 ```bash
-postoffice grant-name marta.kolar@writeme.here
+postoffice grant-name marta.kolar@example.org
 ```
 
 The command prints until when the grant lasts, a one-time code, and a registration link that carries the address and the code:
 
 ```
 Code: 3q2-7wAAAAAAAAAAAAAAAA
-Link: https://dearpost.app/register#name=marta.kolar%40writeme.here&grant=3q2-7wAAAAAAAAAAAAAAAA
+Link: https://dearpost.app/register#name=marta.kolar%40example.org&grant=3q2-7wAAAAAAAAAAAAAAAA
 ```
 
 Give the link to the person, privately. It opens the DearPost app, which registers the address with the code in the request's `grant` (PROTOCOL.md, section 9.1). The address and the code are in the link's fragment, after `#`, which a browser never sends to a web server, so they appear in no server's log.

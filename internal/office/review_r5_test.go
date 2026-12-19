@@ -220,7 +220,7 @@ func TestDeliveriesTellNoMoreThanLookups(t *testing.T) {
 	count := func(post func(to string) error) int {
 		missing := 0
 		for i := 0; i < 20; i++ {
-			if isCode(post("nobody"+strconv.Itoa(i)+"@b.test"), dearpost.ErrCodeNoSuchAddress) {
+			if isCode(post("absent"+strconv.Itoa(i)+"@b.test"), dearpost.ErrCodeNoSuchAddress) {
 				missing++
 			}
 		}
@@ -260,7 +260,7 @@ func TestDeliveriesTellNoMoreThanLookups(t *testing.T) {
 	missing := 0
 	for i := 0; i < lookupTargets+5; i++ {
 		e := env
-		e.To = "nobody" + strconv.Itoa(i) + "@b.test"
+		e.To = "absent" + strconv.Itoa(i) + "@b.test"
 		if isCode(local.Post(ctx, e), dearpost.ErrCodeNoSuchAddress) {
 			missing++
 		}
@@ -315,7 +315,7 @@ func TestOwnMissesRolling(t *testing.T) {
 	missing := 0
 	for i := 0; i < 48; i++ { // every half hour for a day
 		for j := 0; j < 3; j++ {
-			if _, err := alice.Lookup(ctx, "nobody"+strconv.Itoa(i*3+j)+"@b.test"); isCode(err, dearpost.ErrCodeNoSuchAddress) {
+			if _, err := alice.Lookup(ctx, "absent"+strconv.Itoa(i*3+j)+"@b.test"); isCode(err, dearpost.ErrCodeNoSuchAddress) {
 				missing++
 			}
 		}
@@ -393,7 +393,7 @@ func TestMisroutedMailStays(t *testing.T) {
 	d := dialMail(t, w.startReceiver("b.test", smtpd.LMTP, nil))
 	d.cmd("LHLO front.b.test", 250)
 	for _, age := range []time.Duration{time.Minute, 80 * time.Hour} {
-		r := d.send("friend@example.org", []string{"owner@b.test", "nobody@b.test", "x@other.test", "anna@b.test"},
+		r := d.send("friend@example.org", []string{"holder@b.test", "absent@b.test", "x@other.test", "anna@b.test"},
 			frontReceived(w, "QM"+age.String(), age)+"Subject: for the owner\n\nhello\n", true)
 		for i := 0; i < 3; i++ {
 			if !strings.HasPrefix(r[i], "451 4.3.0") {
@@ -417,12 +417,12 @@ func TestHarvestBlockSparesFrontMailboxes(t *testing.T) {
 			"sender": "x@example.org", "recipient": rcpt, "client_address": "198.51.100.9", "size": "100"})
 	}
 	for i := 0; i < 100; i++ {
-		ask("nobody" + strconv.Itoa(i) + "@b.test")
+		ask("absent" + strconv.Itoa(i) + "@b.test")
 	}
 	if a := ask("anna@b.test"); !strings.HasPrefix(a, "450 4.7.1") {
 		t.Fatalf("harvest block: %q", a)
 	}
-	if a := ask("nobody1000@b.test"); !strings.HasPrefix(a, "450 4.7.1") {
+	if a := ask("absent1000@b.test"); !strings.HasPrefix(a, "450 4.7.1") {
 		t.Fatalf("harvest block, unknown: %q", a)
 	}
 	for _, rcpt := range []string{"admin@b.test", "friend@other.test"} { // admin is reserved: a mailbox of the front server
@@ -489,7 +489,7 @@ func TestMisroutedOnlyNeverIssued(t *testing.T) {
 	for _, c := range []struct {
 		addr string
 		want bool
-	}{{"anna@b.test", false}, {"owner@b.test", true}, {"nobody@b.test", true}, {"x@other.test", true}, {"a@b.test", true}} {
+	}{{"anna@b.test", false}, {"holder@b.test", true}, {"absent@b.test", true}, {"x@other.test", true}, {"a@b.test", true}} {
 		p, err := smtpd.ParseAddress(c.addr)
 		if err != nil {
 			t.Fatal(err)

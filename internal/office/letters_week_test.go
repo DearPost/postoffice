@@ -31,7 +31,7 @@ func chargedTo(t *testing.T, o *testOffice, sender string) (bySender, byDomain i
 // expires and dropped at once, as a letter to someone who blocked its
 // sender.
 func discardedLetter(sender string, size int, expires int64) store.Item {
-	return store.Item{Kind: dearpost.ItemEnvelope, ID: dearpost.RandomBytes(dearpost.EnvelopeIDSize), Address: "nobody@b.test",
+	return store.Item{Kind: dearpost.ItemEnvelope, ID: dearpost.RandomBytes(dearpost.EnvelopeIDSize), Address: "absent@b.test",
 		Sender: sender, Data: dearpost.RandomBytes(size), Expires: expires, Discard: true}
 }
 

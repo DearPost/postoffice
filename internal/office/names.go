@@ -18,7 +18,8 @@ import (
 // 4.3). Syntax is checked by dearpost.NormalizeAddress. On top of it:
 //
 //   - names for mail operations (RFC 2142, RFC 5321) on every domain;
-//   - service names and the project's names on the office's own domains;
+//   - service names, names for tests and examples and the project's names
+//     on the office's own domains;
 //   - names of ordinary mailboxes the operator lists (-reserved-file);
 //   - the main forms of the names of people the operator lists
 //     (-reserved-file) on the office's own domains;
@@ -42,13 +43,26 @@ import (
 // rfcNames must reach the operator on every domain (RFC 2142, RFC 5321).
 var rfcNames = []string{"postmaster", "abuse", "hostmaster", "webmaster", "security", "noc"}
 
-// serviceNames are reserved on the office's own domains. "yourname" is
-// the example of a person's own address on the sites and in the apps
-// (yourname@writeme.here), so nobody may ever have it.
+// serviceNames are reserved on the office's own domains: the office and its
+// operator may need them, and from anyone else they would pass for the
+// service. "yourname" is the example of a person's own address on the sites
+// and in the apps (yourname@writeme.here), so nobody may ever have it.
 var serviceNames = []string{
-	"admin", "administrator", "root", "system", "support", "help", "info",
-	"contact", "team", "staff", "official", "noreply", "no-reply",
-	"mailer-daemon", "bounce", "test", "yourname",
+	"admin", "administrator", "root", "system", "support", "help", "info", "contact", "team", "staff", "official", "noreply", "no-reply", "mailer-daemon", "bounce", "yourname",
+	"owner", "operator", "moderator", "office", "postoffice", "service", "services", "account", "accounts", "login", "signup", "register", "registration", "password", "verify", "verification",
+	"notification", "notifications", "alert", "alerts", "mail", "email", "webmail", "mailbox", "inbox", "smtp", "imap", "www", "app", "api",
+	"privacy", "legal", "gdpr", "dpo", "compliance", "complaints", "report", "reports", "spam", "feedback", "press", "media", "news", "newsletter", "sales", "billing", "payment", "payments", "donate", "donations",
+}
+
+// testNames are reserved on the office's own domains, with digits around
+// them too ("test1", "demo-2024"): words people type to try things out or
+// write in examples. Letters would go to whoever held such an address. Words
+// that are also names of people (dev, beta, anon) are not here.
+var testNames = []string{
+	"test", "tests", "testing", "tester", "testuser", "testaccount", "testmail", "testemail", "demo", "demos", "demouser", "demoaccount",
+	"example", "examples", "sample", "samples", "dummy", "placeholder", "temp", "tmp", "temporary", "trial", "sandbox", "staging", "preview", "debug",
+	"user", "username", "guest", "anonymous", "nobody", "someone", "somebody", "anyone", "anybody", "everyone", "everybody", "unknown", "null", "undefined", "none", "default",
+	"name", "myname", "firstname", "lastname", "myaddress", "youraddress", "johndoe", "janedoe", "foobar", "asdf", "qwerty", "loremipsum",
 }
 
 // projectNames are reserved on the office's own domains, with variants.
@@ -59,7 +73,8 @@ var offensiveList string
 
 // Names decides which local parts may be registered.
 type Names struct {
-	own      map[string]bool // folded service names, reserved on the office's own domains
+	own      map[string]bool // folded service and test names, reserved on the office's own domains
+	tests    map[string]bool // test names as written, reserved there with digits around them
 	file     map[string]bool // folded names of the operator's file, reserved on the office's own domains
 	every    map[string]bool // folded names reserved on every domain
 	contains []string        // folded words refused anywhere in a name, every domain
@@ -112,12 +127,15 @@ func NewNames(file string) (*Names, error) {
 
 // newNames returns the default rules.
 func newNames() *Names {
-	n := &Names{own: map[string]bool{}, file: map[string]bool{}, every: map[string]bool{}, seed: maphash.MakeSeed()}
+	n := &Names{own: map[string]bool{}, tests: map[string]bool{}, file: map[string]bool{}, every: map[string]bool{}, seed: maphash.MakeSeed()}
 	for _, s := range rfcNames {
 		n.every[fold(s)] = true
 	}
 	for _, s := range serviceNames {
 		n.own[fold(s)] = true
+	}
+	for _, s := range testNames {
+		n.own[fold(s)], n.tests[s] = true, true
 	}
 	for _, p := range projectNames {
 		n.projects = append(n.projects, fold(p))
@@ -305,8 +323,8 @@ func (n *Names) Listed(address string, ownDomain bool) bool {
 }
 
 // Public reports whether a public rule reserves the local part of a
-// normalized address: names for mail operations, service and project names
-// and slurs.
+// normalized address: names for mail operations, service, test and project
+// names and slurs.
 func (n *Names) Public(address string, ownDomain bool) bool {
 	local, _ := dearpost.SplitAddress(address)
 	f := fold(local)
@@ -321,7 +339,7 @@ func (n *Names) Public(address string, ownDomain bool) bool {
 	if !ownDomain {
 		return false
 	}
-	if n.own[f] {
+	if n.own[f] || n.tests[withoutDigits(local)] {
 		return true
 	}
 	c := confusable(f)
@@ -336,6 +354,19 @@ func (n *Names) Public(address string, ownDomain bool) bool {
 		}
 	}
 	return false
+}
+
+// withoutDigits drops the separators of a local part and the digits at its
+// ends: "demo-2024" and "2demo" become "demo". Digits are not folded first,
+// so "test4" is a test name while "testa", a family name, is not.
+func withoutDigits(local string) string {
+	s := strings.Map(func(r rune) rune {
+		if r == '.' || r == '-' || r == '_' {
+			return -1
+		}
+		return r
+	}, local)
+	return strings.Trim(s, "0123456789")
 }
 
 // listedPerson reports whether the local part local, folded f, is a main

@@ -109,6 +109,12 @@ type Config struct {
 	// clients would share the proxy's limits.
 	TrustedProxies []netip.Prefix
 
+	// ServiceAddress is the DearPost address of the operator that answers
+	// for abuse@, privacy@ and the other service addresses of Domains
+	// (PROTOCOL.md, section 5.4); "" if none does. It may be at another
+	// post office, and need not exist yet.
+	ServiceAddress string
+
 	SweepEvery  time.Duration // housekeeping (history, limiters) and retries of returns
 	ExpireEvery time.Duration // expiry of cached items, in bounded batches
 
@@ -181,6 +187,9 @@ func (c Config) withDefaults() Config {
 	if c.Registration == "" {
 		c.Registration = RegistrationClosed
 	}
+	if a, err := dearpost.NormalizeAddress(c.ServiceAddress); err == nil {
+		c.ServiceAddress = a
+	}
 	return c
 }
 
@@ -222,6 +231,13 @@ func (c Config) Validate() error {
 	case RegistrationClosed, RegistrationOpen, RegistrationAttested:
 	default:
 		errs = append(errs, fmt.Errorf("registration %q must be %q, %q or %q", c.Registration, RegistrationClosed, RegistrationOpen, RegistrationAttested))
+	}
+	if c.ServiceAddress != "" {
+		if _, err := dearpost.NormalizeAddress(c.ServiceAddress); err != nil {
+			errs = append(errs, fmt.Errorf("service address %q is not a DearPost address", c.ServiceAddress))
+		} else if dearpost.IsServiceName(c.ServiceAddress) {
+			errs = append(errs, fmt.Errorf("service address %s is a service name itself: name the address of a person who answers", c.ServiceAddress))
+		}
 	}
 	for d, u := range c.Peers {
 		if p, err := url.Parse(u); err != nil || (p.Scheme != "https" && p.Scheme != "http") || p.Host == "" {
@@ -682,6 +698,9 @@ func (o *Office) Descriptor(domain string) (dearpost.OfficeDescriptor, error) {
 		VRFKey:       o.kt.vrf.Public(),
 		Registration: o.cfg.Registration, // apps ask for a sign-in only where it is needed
 		ValidUntil:   uint64(o.cfg.Now().Add(30 * 24 * time.Hour).Unix()),
+	}
+	if o.isOwnDomain(domain) {
+		d.ServiceAddress = o.cfg.ServiceAddress
 	}
 	if len(o.push.gateways) > 0 {
 		d.PushGateway = o.push.gateways[0] // informative; devices ask GET /v0/push/gateways

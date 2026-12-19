@@ -124,7 +124,7 @@ func fairLoad(t *testing.T, sh fairShape) {
 	if sh.scaled {
 		a.checks = domainCheckLimits{workers: 4, counting: 1, batch: 64}
 	}
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	owner.VerifyDomain(ctx, testHostedName)

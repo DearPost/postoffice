@@ -306,7 +306,7 @@ func TestEveryAnswerCarriesTheOfficeTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("an answer", http.StatusOK)
-	if _, err := bob.Lookup(ctx, "nobody@a.test"); !isCode(err, dearpost.ErrCodeNoSuchAddress) {
+	if _, err := bob.Lookup(ctx, "absent@a.test"); !isCode(err, dearpost.ErrCodeNoSuchAddress) {
 		t.Fatalf("lookup of nobody: %v", err)
 	}
 	check("an error", http.StatusNotFound)

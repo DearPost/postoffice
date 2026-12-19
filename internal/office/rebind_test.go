@@ -375,7 +375,7 @@ func TestRebindNoAddressOracle(t *testing.T) {
 		data, _ := io.ReadAll(resp.Body)
 		return fmt.Sprintf("%d %x", resp.StatusCode, data)
 	}
-	if a, b := bare("anna@a.test"), bare("nobody@a.test"); a != b {
+	if a, b := bare("anna@a.test"), bare("absent@a.test"); a != b {
 		t.Fatalf("without a challenge: existing %s, missing %s", a, b)
 	}
 	// With a valid challenge and their own account, Mallory learns nothing
@@ -385,7 +385,7 @@ func TestRebindNoAddressOracle(t *testing.T) {
 		_, err := w.newClient(addr).Rebind(ctx, p.android(w.clk, "mallory-google", "pixel-M"), 5)
 		return answer(err)
 	}
-	want := mallory("nobody@a.test")
+	want := mallory("absent@a.test")
 	for _, addr := range []string{"anna@a.test", "old@a.test"} {
 		if got := mallory(addr); got != want {
 			t.Fatalf("rebind of %s by another account: %s; of a missing address: %s", addr, got, want)
@@ -575,7 +575,7 @@ func TestRebindCommitNoExistenceOracle(t *testing.T) {
 		return resp.StatusCode, string(data)
 	}
 	se, de := commit("anna@a.test")
-	sm, dm := commit("nobody@a.test")
+	sm, dm := commit("absent@a.test")
 	if se != http.StatusForbidden || se != sm || de != dm {
 		t.Fatalf("existing address: %d %q; missing address: %d %q", se, de, sm, dm)
 	}

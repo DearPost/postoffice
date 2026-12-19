@@ -1054,7 +1054,7 @@ func TestRegistrationRefusedBeforeProviders(t *testing.T) {
 	w, p := newAttestedWorld(t, 2, "a.test")
 	ctx := context.Background()
 	o := w.offices["a.test"]
-	owner, err := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, err := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

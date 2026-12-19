@@ -419,14 +419,14 @@ func TestNoBudgetForMissingRecipient(t *testing.T) {
 	// distinct addresses, and those at another post office like lookups
 	// of missing addresses there (section 13.5).
 	for i := 0; i < baseFirstLetters+5; i++ {
-		to := "nobody" + strconv.Itoa(i) + "@a.test"
+		to := "absent" + strconv.Itoa(i) + "@a.test"
 		e := env
 		e.To = to
 		e.EnvelopeID = dearpost.RandomBytes(dearpost.EnvelopeIDSize)
 		if err := alice.Post(ctx, e); !isCode(err, dearpost.ErrCodeNoSuchAddress) {
 			t.Fatalf("%s: %v", to, err)
 		}
-		to = "nobody" + strconv.Itoa(i) + "@b.test"
+		to = "absent" + strconv.Itoa(i) + "@b.test"
 		e.To = to
 		want := dearpost.ErrCodeNoSuchAddress
 		if i >= writerMissesBurst {
@@ -476,7 +476,7 @@ func TestClaimGuard(t *testing.T) {
 		}
 	}
 	// A claim for nobody is refused without counting.
-	if _, err := alice.Claim(ctx, "nobody@a.test"); !isCode(err, dearpost.ErrCodeNoSuchAddress) {
+	if _, err := alice.Claim(ctx, "absent@a.test"); !isCode(err, dearpost.ErrCodeNoSuchAddress) {
 		t.Fatalf("claim for nobody: %v", err)
 	}
 	// A federated claim must name a writer on the signing domain.
@@ -776,7 +776,7 @@ func TestMissBudgetSparesCorrespondents(t *testing.T) {
 	}
 	// A writer cannot spend more than its burst at once.
 	for i := 0; i < 10; i++ {
-		look("abuser@a.test", "nobody"+strconv.Itoa(i)+"@b.test", nil)
+		look("abuser@a.test", "absent"+strconv.Itoa(i)+"@b.test", nil)
 	}
 	b := w.offices["b.test"]
 	if !b.ab.domainMisses.peekN("a.test", domainMissesPerDay-writerMissesBurst, domainMissesPerDay, w.clk.Now()) {

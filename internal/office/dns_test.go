@@ -375,7 +375,7 @@ func suspendedDomain(t *testing.T, cacheMax time.Duration, shared bool) (w *worl
 		rl = newRecursiveDNS(t, p.dns, w.clk.Now, 24*time.Hour)
 	}
 	a.cfg.DNS, a.cfg.LookupDNS = rd.resolver(t), rl.resolver(t)
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	if s, err := owner.VerifyDomain(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive {
@@ -410,7 +410,7 @@ func TestCompactDenialSuspends(t *testing.T) {
 		rd := newRecursiveDNS(t, p.dns, w.clk.Now, 0)
 		rd.compact = compact
 		a.cfg.DNS, a.cfg.LookupDNS = rd.resolver(t), newRecursiveDNS(t, p.dns, w.clk.Now, time.Hour).resolver(t)
-		owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+		owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 		st, _ := owner.AddDomain(ctx, testHostedName)
 		p.dns.set(st)
 		if s, err := owner.VerifyDomain(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive {
@@ -586,7 +586,7 @@ func TestCnamePrimingKeepsOwner(t *testing.T) {
 			rl = newRecursiveDNS(t, p.dns, w.clk.Now, 24*time.Hour)
 		}
 		a.cfg.DNS, a.cfg.LookupDNS = rd.resolver(t), rl.resolver(t)
-		owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+		owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 		st, _ := owner.AddDomain(ctx, testHostedName)
 		zoneTTL := func(_ string, vals []string) time.Duration {
 			for _, v := range vals {
@@ -629,7 +629,7 @@ func TestCnamePrimingKeepsOwner(t *testing.T) {
 			if _, err := a.store.Domain(ctx, testHostedName, "mallory@a.test"); errors.Is(err, store.ErrNotFound) {
 				stm, _ = mallory.AddDomain(ctx, testHostedName)
 			}
-			if hd, _ := a.store.Domain(ctx, testHostedName, "owner@a.test"); hd.State != store.DomainActive {
+			if hd, _ := a.store.Domain(ctx, testHostedName, "holder@a.test"); hd.State != store.DomainActive {
 				t.Fatalf("%+v: owner %s after %d writes", c, hd.State, writes)
 			}
 		}
@@ -705,7 +705,7 @@ func TestPrimingBlocksNothing(t *testing.T) {
 	a.jitter = func(d time.Duration) time.Duration { return d / 2 }
 	rd := newRecursiveDNS(t, p.dns, w.clk.Now, 0)
 	a.cfg.DNS, a.cfg.LookupDNS = rd.resolver(t), rd.resolver(t)
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	if s, err := owner.VerifyDomain(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive {
@@ -723,7 +723,7 @@ func TestPrimingBlocksNothing(t *testing.T) {
 		g.tick(ctx, w.clk.Now())
 		w.clk.Advance(4 * time.Minute)
 		a.CheckDueDomains(ctx)
-		if hd, _ := a.store.Domain(ctx, testHostedName, "owner@a.test"); hd.State == store.DomainSuspended {
+		if hd, _ := a.store.Domain(ctx, testHostedName, "holder@a.test"); hd.State == store.DomainSuspended {
 			suspendedAfter = w.clk.Now().Sub(start)
 		}
 	}
@@ -741,7 +741,7 @@ func TestWaitingClaimSeesSuspensionAtOnce(t *testing.T) {
 	ctx := context.Background()
 	w, p := newAttestedWorld(t, 0, "a.test")
 	a := w.offices["a.test"]
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	owner.VerifyDomain(ctx, testHostedName)
@@ -765,7 +765,7 @@ func TestWaitingClaimSeesSuspensionAtOnce(t *testing.T) {
 		if s.State == dearpost.DomainActive {
 			break
 		}
-		if ho, _ := a.store.Domain(ctx, testHostedName, "owner@a.test"); ho.State == store.DomainSuspended && suspendedAt.IsZero() {
+		if ho, _ := a.store.Domain(ctx, testHostedName, "holder@a.test"); ho.State == store.DomainSuspended && suspendedAt.IsZero() {
 			suspendedAt = w.clk.Now()
 			hd, _ := a.store.Domain(ctx, testHostedName, "mallory@a.test")
 			if s.Problem != problemTakeoverWait || hd.StreakChecks != 0 || hd.NextCheck <= w.clk.Now().Unix() ||
@@ -803,7 +803,7 @@ func TestOfficeSideFailureChangesNothing(t *testing.T) {
 	a.jitter = func(d time.Duration) time.Duration { return d / 2 }
 	var logs syncBuffer
 	a.log = slog.New(slog.NewTextHandler(&logs, nil))
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	owner.VerifyDomain(ctx, testHostedName)
@@ -870,7 +870,7 @@ func TestWalkFailureCountedApart(t *testing.T) {
 	a.log = slog.New(slog.NewTextHandler(&logs, nil))
 	rd := newRecursiveDNS(t, p.dns, w.clk.Now, 0)
 	a.cfg.DNS = rd.resolver(t)
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	if s, err := owner.VerifyDomain(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive {
@@ -938,7 +938,7 @@ func TestVerifyBringsDomainBack(t *testing.T) {
 		a := w.offices["a.test"]
 		lookup := newFakeDNS()
 		a.cfg.LookupDNS = lookup
-		owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+		owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 		st, _ := owner.AddDomain(ctx, testHostedName)
 		p.dns.set(st)
 		lookup.set(st)
@@ -972,7 +972,7 @@ func TestVerifyBringsDomainBack(t *testing.T) {
 			t.Fatalf("verify with the records back: %+v %v", s, err)
 		}
 		confirm(w)
-		if hd, _ := a.store.Domain(ctx, testHostedName, "owner@a.test"); hd.State != store.DomainActive || hd.Failures != 0 || hd.LastVerified < w.clk.Now().Add(-25*time.Minute).Unix() {
+		if hd, _ := a.store.Domain(ctx, testHostedName, "holder@a.test"); hd.State != store.DomainActive || hd.Failures != 0 || hd.LastVerified < w.clk.Now().Add(-25*time.Minute).Unix() {
 			t.Fatalf("not confirmed by the office's check: %+v", hd)
 		}
 	})
@@ -984,7 +984,7 @@ func TestVerifyBringsDomainBack(t *testing.T) {
 			t.Fatalf("verify: %+v %v", s, err)
 		}
 		confirm(w)
-		if hd, _ := a.store.Domain(ctx, testHostedName, "owner@a.test"); hd.State != store.DomainSuspended || a.isHosted(testHostedName) {
+		if hd, _ := a.store.Domain(ctx, testHostedName, "holder@a.test"); hd.State != store.DomainSuspended || a.isHosted(testHostedName) {
 			t.Fatalf("a stale answer kept the domain: %+v", hd)
 		}
 	})
@@ -1001,7 +1001,7 @@ func TestVerifyBringsDomainBack(t *testing.T) {
 		if err != nil || s.State != dearpost.DomainSuspended || s.Problem != problemRestoreWait || a.isHosted(testHostedName) {
 			t.Fatalf("verify while someone else claims the domain: %+v %v", s, err)
 		}
-		hd, _ := a.store.Domain(ctx, testHostedName, "owner@a.test")
+		hd, _ := a.store.Domain(ctx, testHostedName, "holder@a.test")
 		if next := time.Unix(hd.NextCheck, 0).Sub(w.clk.Now()); next > 25*time.Minute {
 			t.Fatalf("the owner's own check is not brought forward: next in %v", next)
 		}
@@ -1054,7 +1054,7 @@ func TestClaimantLookupsNeverCount(t *testing.T) {
 			t.Fatalf("%s: counting resolver %d lookups, lookup resolver %d", what, n(counting)-c0, n(lookup)-l0)
 		}
 	}
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	counting.set(st)
 	lookup.set(st)
@@ -1062,7 +1062,7 @@ func TestClaimantLookupsNeverCount(t *testing.T) {
 	if s, _ := owner.DomainStatus(ctx, testHostedName); s.State != dearpost.DomainActive {
 		t.Fatalf("first activation: %+v", s)
 	}
-	hd, _ := a.store.Domain(ctx, testHostedName, "owner@a.test")
+	hd, _ := a.store.Domain(ctx, testHostedName, "holder@a.test")
 	step("a scheduled check of a held domain", true, false, func() {
 		w.clk.advanceTo(time.Unix(hd.NextCheck, 0))
 		a.CheckDueDomains(ctx)
@@ -1113,7 +1113,7 @@ func TestOwnerKeepsDomainAfterOneWrite(t *testing.T) {
 		a := w.offices["a.test"]
 		rd := newRecursiveDNS(t, p.dns, w.clk.Now, cacheMax)
 		a.cfg.DNS = rd.resolver(t)
-		owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+		owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 		st, _ := owner.AddDomain(ctx, testHostedName)
 		rd.zoneTTL = func(_ string, vals []string) time.Duration {
 			for _, v := range vals {
@@ -1132,7 +1132,7 @@ func TestOwnerKeepsDomainAfterOneWrite(t *testing.T) {
 			defer p.dns.mu.Unlock()
 			p.dns.txt[st.TXTName] = vals
 		}
-		hd, _ := a.store.Domain(ctx, testHostedName, "owner@a.test")
+		hd, _ := a.store.Domain(ctx, testHostedName, "holder@a.test")
 		for w.clk.Now().Unix() < hd.NextCheck-1800 {
 			w.clk.Advance(5 * time.Minute)
 			a.CheckDueDomains(ctx)
@@ -1147,7 +1147,7 @@ func TestOwnerKeepsDomainAfterOneWrite(t *testing.T) {
 		for w.clk.Now().Sub(start) < 14*24*time.Hour {
 			w.clk.Advance(15 * time.Minute)
 			a.CheckDueDomains(ctx)
-			if hd, _ := a.store.Domain(ctx, testHostedName, "owner@a.test"); hd.State != store.DomainActive {
+			if hd, _ := a.store.Domain(ctx, testHostedName, "holder@a.test"); hd.State != store.DomainActive {
 				t.Fatalf("cache of %v: owner %s after %v", cacheMax, hd.State, w.clk.Now().Sub(start))
 			}
 			if hd, err := a.store.Domain(ctx, testHostedName, "mallory@a.test"); err == nil && hd.State == store.DomainActive {
@@ -1168,7 +1168,7 @@ func TestUnsignedZoneNeverChangesOwner(t *testing.T) {
 	rd := newRecursiveDNS(t, p.dns, w.clk.Now, 0)
 	rd.unsigned[testHostedName] = true
 	a.cfg.DNS = rd.resolver(t)
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	if s, err := owner.VerifyDomain(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive {
@@ -1198,7 +1198,7 @@ func TestStaleAnswersCountForNothing(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	ctx := context.Background()
 	a := w.offices["a.test"]
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	owner.VerifyDomain(ctx, testHostedName)
@@ -1257,7 +1257,7 @@ func TestHiddenCacheNeutral(t *testing.T) {
 			a.CheckDueDomains(ctx)
 		}
 		hd, _ := a.store.Domain(ctx, testHostedName, "mallory@a.test")
-		ho, _ := a.store.Domain(ctx, testHostedName, "owner@a.test")
+		ho, _ := a.store.Domain(ctx, testHostedName, "holder@a.test")
 		if hd.State != store.DomainPending || hd.StreakChecks != 0 || hd.Problem != problemTakeoverWait || ho.State != store.DomainSuspended {
 			t.Fatalf("a record the zone no longer serves counted: claimant %+v, owner %s", hd, ho.State)
 		}
@@ -1297,7 +1297,7 @@ func TestHiddenCacheNeutral(t *testing.T) {
 		rd, rl := newRecursiveDNS(t, p.dns, w.clk.Now, 0), newRecursiveDNS(t, p.dns, w.clk.Now, 0)
 		rd.setHidden(keep)
 		a.cfg.DNS, a.cfg.LookupDNS = rd.resolver(t), rl.resolver(t)
-		owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+		owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 		st, _ := owner.AddDomain(ctx, testHostedName)
 		p.dns.set(st)
 		if s, err := owner.VerifyDomain(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive {
@@ -1378,7 +1378,7 @@ func TestDeadCountingResolverKeepsRun(t *testing.T) {
 func TestCheckDNSUnreachable(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	a := w.offices["a.test"]
-	hd := store.HostedDomain{Domain: testHostedName, Owner: "owner@a.test", State: store.DomainActive}
+	hd := store.HostedDomain{Domain: testHostedName, Owner: "holder@a.test", State: store.DomainActive}
 	p.dns.setFail(true)
 	if res := a.checkDNS(context.Background(), hd, true, true); !res.transient || res.officeSide {
 		t.Fatalf("a failing zone behind a live resolver: %+v", res)
@@ -1478,11 +1478,11 @@ func TestCheckDeadline(t *testing.T) {
 	ctx := context.Background()
 	w, p := newAttestedWorld(t, 0, "a.test")
 	a := w.offices["a.test"]
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	owner.VerifyDomain(ctx, testHostedName)
-	hd, _ := a.store.Domain(ctx, testHostedName, "owner@a.test")
+	hd, _ := a.store.Domain(ctx, testHostedName, "holder@a.test")
 	d := &deadlineDNS{fakeDNS: p.dns, fresh: true, deadlines: map[string]time.Time{}}
 	a.cfg.DNS = d
 
@@ -1611,11 +1611,11 @@ func TestChecksSharedOutByAccount(t *testing.T) {
 	ctx := context.Background()
 	w, p := newAttestedWorld(t, 0, "a.test")
 	a := w.offices["a.test"]
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	owner.VerifyDomain(ctx, testHostedName)
-	hd, _ := a.store.Domain(ctx, testHostedName, "owner@a.test")
+	hd, _ := a.store.Domain(ctx, testHostedName, "holder@a.test")
 	addTarpitDomains(t, a, p, 100, w.clk.Now().Add(-time.Hour))
 	d := &tarpitDNS{fakeDNS: p.dns, clk: w.clk, slow: ".tarpit.test", watch: testHostedName}
 	a.cfg.DNS = d
@@ -1655,7 +1655,7 @@ func TestTarpitZonesTakeNoSlot(t *testing.T) {
 	w, p := newAttestedWorld(t, 0, "a.test")
 	a := w.offices["a.test"]
 	a.jitter = func(d time.Duration) time.Duration { return d / 2 } // the attackers' checks all fall due together
-	owner, _ := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, _ := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	st, _ := owner.AddDomain(ctx, testHostedName)
 	p.dns.set(st)
 	owner.VerifyDomain(ctx, testHostedName)

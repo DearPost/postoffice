@@ -566,7 +566,7 @@ func (ra *recordAnswers) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestRegisterAdoptsHostedAddress(t *testing.T) {
 	ctx := context.Background()
 	w, p := newAttestedWorld(t, 0, "a.test")
-	owner, err := w.register("owner@a.test", p.ios(w.clk, "owner-apple"), nil)
+	owner, err := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

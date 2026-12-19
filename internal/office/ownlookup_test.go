@@ -233,9 +233,9 @@ func TestOwnLookupAnswersLikeUnsigned(t *testing.T) {
 	}{
 		"badly signed by a device":     {"alice@a.test", forged},
 		"another identity key":         {"alice@a.test", asIdentity(t, "alice@a.test", stranger, now)},
-		"no such address":              {"nobody@a.test", asIdentity(t, "nobody@a.test", stranger, now)},
-		"no such address, her key":     {"nobody@a.test", asIdentity(t, "nobody@a.test", alice.Device.Identity, now)},
-		"another signer":               {"alice@a.test", asIdentity(t, "nobody@a.test", alice.Device.Identity, now)},
+		"no such address":              {"absent@a.test", asIdentity(t, "absent@a.test", stranger, now)},
+		"no such address, her key":     {"absent@a.test", asIdentity(t, "absent@a.test", alice.Device.Identity, now)},
+		"another signer":               {"alice@a.test", asIdentity(t, "absent@a.test", alice.Device.Identity, now)},
 		"an address of another office": {"bob@b.test", asIdentity(t, "bob@b.test", stranger, now)},
 		"too old":                      {"alice@a.test", asIdentity(t, "alice@a.test", alice.Device.Identity, now.Add(-time.Hour))},
 		"not a valid address":          {"al@a.test", asIdentity(t, "al@a.test", stranger, now)},
@@ -425,7 +425,7 @@ func TestRebindCancelWithIdentityKeyOnly(t *testing.T) {
 	for name, sign := range map[string]func(*http.Request, []byte){
 		"another key":            as(addr, stranger),
 		"the new identity key":   as(addr, thief.Device.Identity),
-		"no such address":        as("nobody@a.test", identity),
+		"no such address":        as("absent@a.test", identity),
 		"an address in capitals": as("Alice@a.test", identity),
 		"no body hash": func(req *http.Request, b []byte) {
 			as(addr, identity)(req, b)

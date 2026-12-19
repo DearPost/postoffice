@@ -402,10 +402,10 @@ func TestLookupAnswers(t *testing.T) {
 	w := newWorld(t, 64<<20, "a.test", "b.test")
 	ctx := context.Background()
 	alice := w.user("alice@a.test")
-	if _, err := alice.Lookup(ctx, "nobody@b.test"); !client.IsCode(err, dearpost.ErrCodeNoSuchAddress) {
+	if _, err := alice.Lookup(ctx, "absent@b.test"); !client.IsCode(err, dearpost.ErrCodeNoSuchAddress) {
 		t.Fatalf("remote unknown address: %v", err)
 	}
-	if _, err := alice.Lookup(ctx, "nobody@a.test"); !client.IsCode(err, dearpost.ErrCodeNoSuchAddress) {
+	if _, err := alice.Lookup(ctx, "absent@a.test"); !client.IsCode(err, dearpost.ErrCodeNoSuchAddress) {
 		t.Fatalf("local unknown address: %v", err)
 	}
 	if _, err := alice.Lookup(ctx, "someone@no-office.invalid"); !client.IsCode(err, dearpost.ErrCodeNoPostOffice) {

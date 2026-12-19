@@ -16,7 +16,7 @@ import (
 // The people in these tests are made up.
 const testPeopleFile = `# mailboxes on the mail server
 Owner.Name@fruity.email
-sales
+bakery
 
 # people
 person: ivan vanya vania | sidorov sidorova sidoroff
@@ -50,7 +50,7 @@ func TestReservedPeople(t *testing.T) {
 		{"a given name's initial before a family name", []string{"isidorov", "i.sidorov", "i-sidorov", "v_sidorova", "vsidoroff", "apetrova", "a.petrov"}},
 		{"after it, behind a separator", []string{"sidorov.i", "sidorova_v", "sidoroff-v", "petrova.a", "petrov_a"}},
 		{"folded as every reserved name", []string{"iv4n.sidorov", "1van.sidorov", "s1d0rov", "i.v.a.n", "p3trova", "4nna-petrov4", "lvan"}},
-		{"the operator's mailboxes, as before", []string{"owner.name", "ownername", "sales"}},
+		{"the operator's mailboxes, as before", []string{"owner.name", "ownername", "bakery"}},
 	} {
 		for _, name := range c.names {
 			if !n.Reserved(name+"@writeme.here", true) {
@@ -182,7 +182,7 @@ func TestPersonInitialAsWritten(t *testing.T) {
 // part of the first line.
 func TestReservedFileBOM(t *testing.T) {
 	n := newNames()
-	if err := n.read(strings.NewReader("\ufeffperson: anna | kolar\n\ufeffsales\n"), "f"); err == nil {
+	if err := n.read(strings.NewReader("\ufeffperson: anna | kolar\n\ufeffbakery\n"), "f"); err == nil {
 		t.Fatal("a byte order mark after line 1 is read")
 	}
 	n = newNames()
@@ -289,7 +289,7 @@ func TestReservedPeopleAtRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	issued := refusal("boris.novak@a.test")
-	for _, name := range []string{"ivan.sidorov@a.test", "i.sidorov@a.test", "sid0rov-vanya@a.test", "sales@a.test"} {
+	for _, name := range []string{"ivan.sidorov@a.test", "i.sidorov@a.test", "sid0rov-vanya@a.test", "bakery@a.test"} {
 		if got := refusal(name); got.Status != issued.Status || got.Code != issued.Code || got.Message != issued.Message || got.Code != dearpost.ErrCodeNameTaken {
 			t.Errorf("%s: %+v, an issued name gets %+v", name, got, issued)
 		}
@@ -313,7 +313,7 @@ func TestOpenRegistrationListsNoPeople(t *testing.T) {
 		t.Fatal(err)
 	}
 	names := filepath.Join(t.TempDir(), "reserved")
-	if err := os.WriteFile(names, []byte("sales\nfront.desk@a.test\n"), 0o600); err != nil {
+	if err := os.WriteFile(names, []byte("bakery\nfront.desk@a.test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg := testConfig(t, "a.test")

@@ -24,6 +24,16 @@ func TestNamesReserved(t *testing.T) {
 		"no-reply": true, "no_reply": true, "noreply": true, "mailer-daemon": true, "support": true,
 		// The example address of the sites and apps.
 		"yourname": true, "your.name": true, "your_name": true, "y0urname": true,
+		// Names for tests and examples, with digits around them, but not
+		// family names that only look like them.
+		"test": true, "t3st": true, "test1": true, "test4": true, "test.123": true, "123test": true,
+		"tester": true, "test-user": true, "test_user_7": true, "demo": true, "demo2": true, "demo-2024": true,
+		"example": true, "sample": true, "user": true, "user001": true, "guest": true, "nobody": true,
+		"john.doe": true, "jane_doe": true, "temp": true, "qwerty123": true, "my.name": true,
+		"testino": false, "testarossa": false, "demos.k": false, "demosthenes": false, "demon": false,
+		"user.anna": false, "guestbook": false, "dev": false, "beta": false, "john": false, "name.anna": false,
+		// Names the operator may need, or that would pass for the service.
+		"privacy": true, "legal": true, "billing": true, "login": true, "owner": true, "mail": true,
 		// Project names, inside names and made to look like them: folded
 		// characters and separators, doubled letters, swapped neighbours,
 		// "vv" and "cl" for "w" and "d".

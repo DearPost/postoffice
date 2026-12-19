@@ -233,7 +233,7 @@ func TestOldEmailRefusals(t *testing.T) {
 	d := dialMail(t, w.startReceiver("b.test", smtpd.SMTP, nil))
 	d.cmd("EHLO mx.example.org", 250)
 	d.cmd("MAIL FROM:<friend@example.org>", 250)
-	d.cmd("RCPT TO:<nobody@b.test>", 550)
+	d.cmd("RCPT TO:<absent@b.test>", 550)
 	d.cmd("RCPT TO:<anna@other.test>", 550)
 	d.cmd("RCPT TO:<postmaster@b.test>", 550) // no postmaster here: the front server keeps it
 	text := d.cmd("RCPT TO:<Boris@B.test>", 550)
@@ -270,7 +270,7 @@ func TestOldEmailRefusals(t *testing.T) {
 	// front server write a notice, often to a forged sender.
 	l := dialMail(t, w.startReceiver("b.test", smtpd.LMTP, nil))
 	l.cmd("LHLO front.b.test", 250)
-	r := l.send("friend@example.org", []string{"nobody@b.test", "anna@other.test", "postmaster@b.test", "Boris@B.test", "anna@b.test"}, "Subject: hi\n\nhello", true)
+	r := l.send("friend@example.org", []string{"absent@b.test", "anna@other.test", "postmaster@b.test", "Boris@B.test", "anna@b.test"}, "Subject: hi\n\nhello", true)
 	// Recipients that are not DearPost addresses were routed here by
 	// mistake: the front server keeps their mail (regression: it was
 	// dropped).
@@ -319,8 +319,8 @@ func TestOldEmailRefusals(t *testing.T) {
 
 func TestPostmasterRouting(t *testing.T) {
 	w := newWorld(t, 1<<30, "b.test")
-	pm := w.user("owner@b.test")
-	w.offices["b.test"].om.cfg.Postmaster = "owner@b.test"
+	pm := w.user("holder@b.test")
+	w.offices["b.test"].om.cfg.Postmaster = "holder@b.test"
 	d := dialMail(t, w.startReceiver("b.test", smtpd.SMTP, nil))
 	d.cmd("EHLO mx.example.org", 250)
 	// Complaint reports are automatic mail, but the postmaster takes them.
@@ -442,7 +442,7 @@ func TestPolicyAndSocketmap(t *testing.T) {
 	if !regexp.MustCompile(`^550 5\.7\.1 boris@b\.test receives letters only through DearPost, .* it is free: https://dearpost\.app/invite#[A-Za-z0-9_-]+$`).MatchString(a) {
 		t.Fatalf("refusal: %q", a)
 	}
-	if a := ask("friend@example.org", "nobody@b.test", "192.0.2.1"); !strings.HasPrefix(a, "550 5.1.1") {
+	if a := ask("friend@example.org", "absent@b.test", "192.0.2.1"); !strings.HasPrefix(a, "550 5.1.1") {
 		t.Fatalf("unknown: %q", a)
 	}
 	// A client that tries many unknown addresses is told to wait, for
@@ -466,7 +466,7 @@ func TestPolicyAndSocketmap(t *testing.T) {
 		{"recipient", "anna@b.test", "OK", "dearpost"},
 		{"recipient", "boris@b.test", "OK", "dearpost"},
 		{"transport", "Anna@B.test", "OK", "lmtp:inet:127.0.0.1:2424"},
-		{"recipient", "nobody@b.test", "NOTFOUND", ""},
+		{"recipient", "absent@b.test", "NOTFOUND", ""},
 		{"recipient", "@b.test", "NOTFOUND", ""},
 		{"transport", "b.test", "NOTFOUND", ""},
 		{"recipient", "anna@other.test", "NOTFOUND", ""},

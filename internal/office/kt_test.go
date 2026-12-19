@@ -562,7 +562,7 @@ func TestKTFormerDevice(t *testing.T) {
 			keep = append(keep, d)
 		}
 	}
-	next, _ := dearpost.NewRecord(alice.Device.Identity, rec.Address, rec.Version+1, keep, nil)
+	next, _ := dearpost.NewRecord(alice.Device.Identity, rec.Address, rec.Version+1, keep, [][]byte{tablet.ID})
 	if err := alice.UpdateRecord(ctx, next); err != nil {
 		t.Fatal(err)
 	}
@@ -605,6 +605,74 @@ func (tp *tamper) wrap(h http.Handler) http.Handler {
 		w.WriteHeader(status)
 		w.Write(body)
 	})
+}
+
+// Every post office keeps a log, so a client accepts no answer without a
+// proof, from its first contact with a domain on (PROTOCOL.md, section
+// 16.7). The sender's own post office, which relays lookups and claims,
+// cannot make up a record for a domain the client has never met, or say
+// that an address there does not exist, by leaving the proof out: the
+// letter waits, and goes once the answers carry their proofs again.
+func TestKTNoProofAtFirstContact(t *testing.T) {
+	var drop atomic.Bool
+	evil, _ := dearpost.NewDevice("alice@a.test", nil, time.Unix(1_900_000_000, 0))
+	forged, _ := dearpost.NewRecord(evil.Identity, "alice@a.test", 1, []dearpost.DeviceCertificate{evil.Cert}, nil)
+	wrap := func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !drop.Load() || !strings.HasPrefix(r.URL.Path, "/v0/address/") || !strings.Contains(r.URL.Path, "@a.test") {
+				h.ServeHTTP(w, r)
+				return
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, r)
+			var out []byte
+			switch {
+			case rec.Code == http.StatusNotFound:
+				var er dearpost.ErrorResponse
+				dearpost.Unmarshal(rec.Body.Bytes(), &er)
+				er.KTProof = nil
+				out = dearpost.MustMarshal(er)
+			case strings.HasSuffix(r.URL.Path, "/prekeys"):
+				keys, _ := evil.MakePrekeys(1, false, time.Unix(1_900_000_000, 0))
+				out = dearpost.MustMarshal(dearpost.PrekeyBundle{Record: forged, Prekeys: keys})
+			default:
+				out = dearpost.MustMarshal(dearpost.LookupResponse{Record: forged})
+			}
+			w.Header().Set("Content-Type", dearpost.ContentType)
+			w.WriteHeader(rec.Code)
+			w.Write(out)
+		})
+	}
+	w := newKTWorld(t, ktSpec{name: "a.test", domain: "a.test"}, ktSpec{name: "b.test", domain: "b.test", wrap: wrap})
+	ctx := context.Background()
+	alice := w.userAt("a.test", "alice@a.test", nil)
+	bob := w.userAt("b.test", "bob@b.test", nil)
+	w.epoch("a.test", "b.test")
+
+	drop.Store(true)
+	noProof := func(what string, err error) {
+		t.Helper()
+		if !errors.Is(err, client.ErrKTDown) || !errors.Is(err, kt.ErrNoProof) || client.IsCode(err, dearpost.ErrCodeNoSuchAddress) {
+			t.Fatalf("%s without proof at first contact: %v", what, err)
+		}
+	}
+	_, err := bob.Lookup(ctx, "alice@a.test")
+	noProof("record", err)
+	_, err = bob.Claim(ctx, "alice@a.test")
+	noProof("claim", err)
+	_, err = bob.Lookup(ctx, "nobody@a.test")
+	noProof("no-such-address", err)
+	_, err = bob.Send(ctx, "alice@a.test", "Hello", client.SendOptions{})
+	noProof("send", err)
+	if bob.KT.KnowsDomain("a.test") {
+		t.Fatal("the domain became known by answers without proof")
+	}
+
+	drop.Store(false)
+	if _, err := bob.Send(ctx, "alice@a.test", "Hello", client.SendOptions{}); err != nil {
+		t.Fatalf("with proofs again: %v", err)
+	}
+	wantLetter(t, alice, "Hello")
 }
 
 func TestKTKeyNotInTree(t *testing.T) {
@@ -1301,7 +1369,7 @@ func TestKTNewGeneration(t *testing.T) {
 			return kt.Policy{}
 		}
 		keys := map[string]dearpost.HybridPublicKey{"w.test": w.offices["w.test"].DomainKey(), "w2.test": w.offices["w2.test"].DomainKey()}
-		return kt.Policy{Require: true, Witnesses: kt.WitnessPolicy{Keys: keys, Quorum: kt.Majority(len(keys))}}
+		return kt.Policy{Witnesses: kt.WitnessPolicy{Keys: keys, Quorum: kt.Majority(len(keys))}}
 	}
 	alice := w.userAt("a.test", "alice@a.test", nil)
 	bob := w.userAt("b.test", "bob@b.test", pol)
@@ -1607,7 +1675,7 @@ func TestKTQuorumHead(t *testing.T) {
 			return kt.Policy{}
 		}
 		keys := map[string]dearpost.HybridPublicKey{"w.test": w.offices["w.test"].DomainKey(), "w2.test": w.offices["w2.test"].DomainKey()}
-		return kt.Policy{Require: true, Witnesses: kt.WitnessPolicy{Keys: keys, Quorum: kt.Majority(len(keys))}}
+		return kt.Policy{Witnesses: kt.WitnessPolicy{Keys: keys, Quorum: kt.Majority(len(keys))}}
 	}
 	w.userAt("a.test", "alice@a.test", nil)
 	bob := w.userAt("b.test", "bob@b.test", pol)

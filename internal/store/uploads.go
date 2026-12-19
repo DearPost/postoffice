@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 // Uploads: bodies stream into the cache area as they arrive.
@@ -126,9 +128,9 @@ func (s *Store) BeginUpload(ctx context.Context, spec UploadSpec) (*Upload, erro
 	}
 	res.expires = spec.Expires.Unix()
 	if spec.Expires.IsZero() {
-		res.expires = s.now().Add(ReturnKeep).Unix()
+		res.expires = s.now().Add(dearpost.EnvelopeTTL).Unix()
 	}
-	res.keys = append(occupancyKeys(KindUpload, false, q.Remote), s.reservationKeys(spec.Sender, res.domain, q.Remote)...)
+	res.keys = append(occupancyKeys(false, q.Remote), s.reservationKeys(spec.Sender, res.domain, q.Remote)...)
 	res.ref = s.newRef()
 	if err := s.reserve(ctx, res, q, s.now()); err != nil {
 		return nil, err
@@ -477,6 +479,10 @@ type Commit struct {
 	Tags int64
 	// Meta is kept with the item for its devices (Item.Meta).
 	Meta []byte
+	// NoReturn keeps the item from ever being returned to its sender, as
+	// for old email (PROTOCOL.md, section 12.6): it is charged to its
+	// sender like any envelope, but stored without one.
+	NoReturn bool
 }
 
 // Commit makes the complete body durable, then stores it for the devices
@@ -557,8 +563,14 @@ func (u *Upload) Commit(ctx context.Context, c Commit) error {
 		if err := w.remember(tag, s.senderTags(m.sender, m.domain, m.remote, c.Tags), c.Expires); err != nil {
 			return err
 		}
+		// The recipient may have changed the address while the body was
+		// written, or deleted it.
+		address, gone, err := w.placeOf(c.Address)
+		if err != nil {
+			return err
+		}
 		var cur itemMeta
-		err = scanMeta(w.row(s.ws.itemByKey, c.Kind, c.Address, c.ID), &cur)
+		err = scanMeta(w.row(s.ws.itemByKey, c.Kind, address, c.ID), &cur)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -573,8 +585,9 @@ func (u *Upload) Commit(ctx context.Context, c Commit) error {
 		if meta == nil {
 			meta = []byte{}
 		}
-		res, err := w.tx.ExecContext(w.ctx, `UPDATE items SET kind = ?, id = ?, address = ?, expires = ?, data = x'', written = 0, state = 1, seq = ?, meta = ? WHERE ref = ? AND state IN (0, 3)`,
-			c.Kind, c.ID, c.Address, c.Expires, seq, meta, u.ref)
+		res, err := w.tx.ExecContext(w.ctx, `UPDATE items SET kind = ?, id = ?, address = ?, expires = ?, data = x'', written = 0, state = 1, seq = ?, meta = ?,
+			sender = CASE WHEN ? THEN '' ELSE sender END WHERE ref = ? AND state IN (0, 3)`,
+			c.Kind, c.ID, address, c.Expires, seq, meta, c.NoReturn, u.ref)
 		if err != nil {
 			return err
 		}
@@ -582,9 +595,11 @@ func (u *Upload) Commit(ctx context.Context, c Commit) error {
 			return errors.New("store: reserved item vanished")
 		}
 		// A device may have been removed while the body was written.
-		present, err := w.presentDevices(c.Address, c.Devices)
-		if err != nil {
-			return err
+		var present [][]byte
+		if !gone {
+			if present, err = w.presentDevices(address, c.Devices); err != nil {
+				return err
+			}
 		}
 		if len(present) == 0 {
 			// Every device it was for is gone: the envelope is lost, and
@@ -595,7 +610,7 @@ func (u *Upload) Commit(ctx context.Context, c Commit) error {
 			}
 			return w.markLost(m)
 		}
-		return w.addPending(c.Kind, c.Address, c.ID, present, seq)
+		return w.addPending(c.Kind, address, c.ID, present, seq)
 	})
 	if err != nil {
 		return u.fail(wctx, err)
@@ -687,46 +702,6 @@ func (s *Store) MarkUploadDone(ctx context.Context, id []byte, sender string, ex
 		_, err := w.exec(s.ws.uploadDoneInsert, s.uploadTag(sender, id), expires.Unix())
 		return err
 	})
-}
-
-// convertFinishedUploads names the finished uploads that migration 0503
-// kept by sender and id with keyed hashes instead (migration 0506 left
-// them for the key), and drops the old table.
-func (w *wtx) convertFinishedUploads() error {
-	var n int
-	if err := w.tx.QueryRowContext(w.ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'uploads_done'`).Scan(&n); err != nil || n == 0 {
-		return err
-	}
-	rows, err := w.tx.QueryContext(w.ctx, `SELECT upload_id, sender, expires FROM uploads_done`)
-	if err != nil {
-		return err
-	}
-	type done struct {
-		tag     []byte
-		expires int64
-	}
-	var all []done
-	for rows.Next() {
-		var id []byte
-		var sender string
-		var expires int64
-		if err := rows.Scan(&id, &sender, &expires); err != nil {
-			rows.Close()
-			return err
-		}
-		all = append(all, done{w.s.uploadTag(sender, id), expires})
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, d := range all {
-		if _, err := w.exec(w.s.ws.uploadDoneInsert, d.tag, d.expires); err != nil {
-			return err
-		}
-	}
-	_, err = w.tx.ExecContext(w.ctx, `DROP TABLE uploads_done`)
-	return err
 }
 
 // chunkReader opens a body chunk by chunk.

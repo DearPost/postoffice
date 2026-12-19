@@ -63,7 +63,12 @@ func TestStanding(t *testing.T) {
 		t.Fatal(first, err)
 	}
 	s.PinDomainKey(ctx, "c.test", []byte{1}, now)
-	if first, _ := s.DomainFirstSeen(ctx, "c.test"); !first.Equal(now) {
+	day := now.UTC().Truncate(24 * time.Hour)
+	if first, _ := s.DomainFirstSeen(ctx, "c.test"); !first.Equal(day) || day.Equal(now) {
+		t.Fatal(first, now)
+	}
+	s.EndKeyWait(ctx, "c.test") // any write stores the key
+	if first, _ := s.DomainFirstSeen(ctx, "c.test"); !first.Equal(day) {
 		t.Fatal(first)
 	}
 	if err := s.PruneAbuse(ctx, now.Add(time.Duration(standingKeepDays+1)*24*time.Hour)); err != nil {

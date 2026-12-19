@@ -153,7 +153,7 @@ func TestKTWitnessOutageNoAlarm(t *testing.T) {
 			for _, name := range names {
 				keys[name] = w.offices[name].DomainKey()
 			}
-			return kt.Policy{Require: true, Witnesses: kt.WitnessPolicy{Keys: keys, Quorum: kt.Majority(len(keys))}}
+			return kt.Policy{Witnesses: kt.WitnessPolicy{Keys: keys, Quorum: kt.Majority(len(keys))}}
 		}
 		alice := w.userAt("a.test", "alice@a.test", nil)
 		w.epoch()

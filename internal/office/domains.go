@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,9 +24,8 @@ import (
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
-// Domains hosted for their owners (PROTOCOL.md, section 5.3; the brief,
-// "Свой домен в нашем отделении"). The owner of a domain publishes two DNS
-// records and needs no server of their own:
+// Domains hosted for their owners (PROTOCOL.md, section 5.3). The owner of
+// a domain publishes two DNS records and needs no server of their own:
 //
 //	_dearpost-owner.<domain> TXT "v=dearpost1; office=<fingerprint>; token=<token>"
 //	_dearpost._tcp.<domain>  SRV 0 0 <port> <this office's API host>
@@ -293,13 +293,13 @@ func (o *Office) handleAddDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claim := store.HostedDomain{
-		Domain: d, Owner: a.address, Token: token, State: store.DomainPending,
+		Domain: d, Owner: a.person, Token: token, State: store.DomainPending,
 		Created: now.Unix(), NextCheck: now.Add(domainRetryPending).Unix(),
 	}
 	// While another owner holds the domain, the claim shows from the start
 	// what its checks will show, and the first check falls at a random
 	// time: nothing tells the claimant when the office looks.
-	other, err := o.store.OtherClaim(r.Context(), d, a.address)
+	other, err := o.store.OtherClaim(r.Context(), d, a.person)
 	if err != nil {
 		o.internal(w, err)
 		return
@@ -341,7 +341,7 @@ func (o *Office) handleListDomains(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		return
 	}
-	ds, err := o.store.OwnerDomains(r.Context(), a.address)
+	ds, err := o.store.OwnerDomains(r.Context(), a.person)
 	if err != nil {
 		o.internal(w, err)
 		return
@@ -360,7 +360,7 @@ func (o *Office) ownedDomain(w http.ResponseWriter, r *http.Request, a *deviceAu
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "invalid domain")
 		return store.HostedDomain{}, false
 	}
-	hd, err := o.store.Domain(r.Context(), d, a.address)
+	hd, err := o.store.Domain(r.Context(), d, a.person)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoSuchDomain, "")
 		return hd, false
@@ -391,7 +391,7 @@ func (o *Office) handleVerifyDomain(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if ok, wait := o.domainLimit.allow(a.address, o.cfg.Now()); !ok {
+	if ok, wait := o.domainLimit.allow(a.person, o.cfg.Now()); !ok {
 		retryAfter(w, wait)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return
@@ -440,11 +440,6 @@ func (o *Office) handleGrant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeNameReserved, "")
 		return
 	}
-	if !o.skeletonsReady.Load() {
-		retryAfter(w, time.Minute)
-		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeUnavailable, "the post office is starting; retry in a minute")
-		return
-	}
 	taken, err := o.store.NameIssued(r.Context(), dearpost.AddressHash(addr))
 	if err == nil && !taken {
 		taken, err = o.store.SkeletonTaken(r.Context(), dearpost.SkeletonHash(addr))
@@ -457,7 +452,7 @@ func (o *Office) handleGrant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeNameTaken, "")
 		return
 	}
-	if n, err := o.store.HostedAddresses(r.Context(), hd.Domain, a.address); err != nil {
+	if n, err := o.store.HostedAddresses(r.Context(), hd.Domain, a.person); err != nil {
 		o.internal(w, err)
 		return
 	} else if n >= o.cfg.MaxHostedAddresses {
@@ -470,7 +465,7 @@ func (o *Office) handleGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	exp := now.Add(grantTTL)
-	err = o.store.AddGrant(r.Context(), grantHash(grant), hd.Domain, a.address, addr, exp.Unix(), maxOpenGrants, now)
+	err = o.store.AddGrant(r.Context(), grantHash(grant), hd.Domain, a.person, addr, exp.Unix(), maxOpenGrants, now)
 	if errors.Is(err, store.ErrDomainFull) {
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "too many open grants; wait until some are used or expire")
 		return
@@ -496,7 +491,7 @@ func (o *Office) handleRemoveDomain(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	err := o.store.DeleteDomainClaim(r.Context(), hd.Domain, a.address)
+	err := o.store.DeleteDomainClaim(r.Context(), hd.Domain, a.person)
 	switch {
 	case errors.Is(err, store.ErrDomainInUse):
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "the domain still has addresses")
@@ -629,14 +624,16 @@ func (o *Office) checkDNS(round context.Context, hd store.HostedDomain, counting
 	}
 	// The owner sees the records of other claims of the domain, here or at
 	// another post office: someone may be waiting to take it over.
-	ours := o.key.Public().Fingerprint()
+	ours := func(fp []byte) bool {
+		return slices.ContainsFunc(o.ownFingerprints(), func(own []byte) bool { return hmac.Equal(fp, own) })
+	}
 	found := false
 	var others []string
 	for _, t := range txts {
 		fp, tok, err := dearpost.ParseDomainOwnerTXT(t)
 		switch {
 		case err != nil:
-		case hmac.Equal(fp, ours) && hmac.Equal(tok, hd.Token):
+		case ours(fp) && hmac.Equal(tok, hd.Token):
 			found = true
 		case len(others) < maxOtherClaims:
 			others = append(others, dearpost.DomainOwnerTXT(fp, tok))
@@ -1052,9 +1049,6 @@ func (o *Office) domainAlerts(ctx context.Context, before store.HostedDomain, af
 		owner, event = before.Owner, dearpost.DomainEventSuspended
 	case other.State == store.DomainSuspended && after.State == store.DomainActive:
 		owner, event = other.Owner, dearpost.DomainEventPassed
-		if _, d := dearpost.SplitAddress(owner); d == before.Domain {
-			return nil, nil // the owner's own address is closed with the domain
-		}
 	case other.State == store.DomainSuspended && after.StreakChecks == 1 && after.StreakFirst == now.Unix() &&
 		now.Sub(time.Unix(before.Alerted, 0)) >= domainAlertEvery:
 		owner, event = other.Owner, dearpost.DomainEventTakeover
@@ -1062,12 +1056,17 @@ func (o *Office) domainAlerts(ctx context.Context, before store.HostedDomain, af
 	default:
 		return nil, nil
 	}
-	rec, err := o.localRecord(ctx, owner)
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, errAddressClosed) {
+	// The claim names its owner by the person (person.go); a domain whose
+	// owner deleted the address has nobody to tell.
+	rec, err := o.mailboxRecord(ctx, owner)
+	if noMailbox(err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if _, d := dearpost.SplitAddress(rec.Address); event == dearpost.DomainEventPassed && d == before.Domain {
+		return nil, nil // the owner's own address is closed with the domain
 	}
 	var devices [][]byte
 	for _, d := range rec.ActiveDevices(now) {
@@ -1082,7 +1081,7 @@ func (o *Office) domainAlerts(ctx context.Context, before store.HostedDomain, af
 	}
 	alert := dearpost.DomainAlert{ID: id, Domain: before.Domain, Event: event, At: uint64(now.Unix())}
 	return []store.Alert{{
-		Item:    store.Item{ID: id, Address: owner, Expires: now.Add(dearpost.EnvelopeTTL).Unix(), Data: dearpost.MustMarshal(alert)},
+		Item:    store.Item{ID: id, Address: rec.Address, Expires: now.Add(dearpost.EnvelopeTTL).Unix(), Data: dearpost.MustMarshal(alert)},
 		Devices: devices,
 	}}, nil
 }
@@ -1329,61 +1328,4 @@ func (q *fairQueue) started(account string, now time.Time) {
 	}
 	q.seq++
 	q.last[account] = fairTurn{q.seq, now}
-}
-
-// ----- closed addresses -----
-
-// handleMove keeps the move pointer a device of a closed address leaves
-// for the address its owner moved to (PROTOCOL.md, section 6.8). It is the
-// only request the devices of a closed address may still make, and only
-// for dearpost.MovePointerWindow after the closure.
-func (o *Office) handleMove(w http.ResponseWriter, r *http.Request) {
-	now := o.cfg.Now()
-	// readDevice lets a device of a closed address through to here only,
-	// and refuses a device on hold.
-	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
-	if !ok {
-		return
-	}
-	switch {
-	case a.closed.IsZero():
-		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "the address is not closed")
-		return
-	case now.Sub(a.closed) > dearpost.MovePointerWindow:
-		writeErr(w, http.StatusGone, dearpost.ErrCodeAddressClosed, "the time to leave a move pointer is over")
-		return
-	}
-	if ok, wait := o.domainLimit.allow("move:"+a.address, now); !ok {
-		retryAfter(w, wait)
-		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
-		return
-	}
-	var m dearpost.MovePointer
-	if !decode(w, body, &m) {
-		return
-	}
-	// The identity key whose devices act for the address now signs it.
-	identity := a.record.IdentityKey
-	if a.record.RebindPending(now) {
-		identity = a.record.Rebind.Previous.IdentityKey
-	}
-	if m.Address != a.address || m.Verify(identity) != nil {
-		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "the pointer is not signed by the identity key of the address")
-		return
-	}
-	if time.Unix(int64(m.Issued), 0).After(now.Add(dearpost.MaxClockSkew)) {
-		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "the pointer is issued in the future")
-		return
-	}
-	err := o.store.SaveMovePointer(r.Context(), a.address, dearpost.MustMarshal(m), int64(m.Issued), dearpost.MovePointerWindow, now)
-	switch {
-	case errors.Is(err, store.ErrNotClosed):
-		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "the address is not closed")
-	case errors.Is(err, store.ErrMoveWindow):
-		writeErr(w, http.StatusGone, dearpost.ErrCodeAddressClosed, "the time to leave a move pointer is over")
-	case err != nil:
-		o.internal(w, err)
-	default:
-		w.WriteHeader(http.StatusNoContent)
-	}
 }

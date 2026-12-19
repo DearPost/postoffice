@@ -22,7 +22,7 @@ func invalidAbove(x *gwTest, from byte) *atomic.Int64 {
 	return &calls
 }
 
-// The review attack on push services: domains made for the purpose sent
+// An attack on push services: domains made for the purpose sent
 // signals for handles of made-up tokens, and the gateway called APNs or
 // FCM with every one. A domain that is not established now gets
 // unprovenPerHour pushes to tokens no push service accepted yet, of which

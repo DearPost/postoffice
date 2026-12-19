@@ -128,6 +128,9 @@ type Resolver struct {
 	tried     time.Time     // when the last probe ended, with a verdict or not
 	probing   chan struct{} // closed when the running probe ends; nil if none runs
 	walkFails int           // probes in a row whose walk failed
+	// unanswered: the last probe got no answer from the resolver at all
+	// (the connection refused, or nothing came back in time).
+	unanswered bool
 }
 
 // New parses a resolver address: "host:port" or "host" (port 53) over UDP
@@ -281,9 +284,12 @@ func (r *Resolver) LookupSRVAnswer(ctx context.Context, service, proto, name str
 
 // Counts reports whether the resolver's answers may count toward changing
 // who holds a domain: whether it validates DNSSEC and keeps nothing in its
-// cache. A probe checks that it sets the AD bit on the signed root zone
-// with a TTL of 0 (the root SOA record has a TTL of a day, so a resolver
-// with a cache shows itself); that it answers a name that does not exist
+// cache. A probe checks that it sets the AD bit on the signed root zone's
+// DNSKEY records with a TTL of 0 (they have a TTL of two days, so a
+// resolver with a cache shows itself; BIND keeps the root SOA record that
+// comes with a validated negative answer for its full TTL whatever its
+// max-cache-ttl, so the SOA record would fail every probe after the
+// first); that it answers a name that does not exist
 // (a random label under the root) validated and with an SOA record with a
 // TTL of 0, so it keeps no negative answers either; that it answers
 // SERVFAIL for a name whose signatures are deliberately broken (a resolver
@@ -348,15 +354,57 @@ func (r *Resolver) probe(done chan struct{}) {
 			r.verdict, r.decided = false, r.tried
 		}
 	case err == nil:
-		if r.walkFails >= probeWalkFailures && v {
+		switch {
+		case r.walkFails >= probeWalkFailures && v:
 			r.log.Info("the walk from the root servers works again; hosted domain checks count", "after_failed_probes", r.walkFails)
+		case v && !r.verdict:
+			r.log.Info("the counting DNS resolver validates DNSSEC and keeps nothing in its cache; hosted domain checks count")
 		}
 		r.walkFails = 0
 		r.verdict, r.decided = v, r.tried
 	}
+	r.unanswered = err != nil && walkErr == nil
 	r.probing = nil
 	r.mu.Unlock()
 	close(done)
+}
+
+// AtStart probes the resolver when the office starts, at the same time
+// as the resolver may be starting: while a probe gets no answer from it
+// at all (the connection refused, or nothing back in time), it probes
+// again a second later, until ctx ends. It returns the verdict, and
+// whether a probe got an answer before ctx ended.
+func (r *Resolver) AtStart(ctx context.Context) (counts, answered bool) {
+	for {
+		r.mu.Lock()
+		if r.probing == nil {
+			r.probing = make(chan struct{})
+			go r.probe(r.probing)
+		}
+		wait := r.probing
+		r.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			// The probe goes on; what it finds counts from then on.
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return r.verdict, false
+		}
+		r.mu.Lock()
+		counts, answered = r.verdict, !r.unanswered
+		r.mu.Unlock()
+		if answered {
+			return counts, true
+		}
+		t := time.NewTimer(time.Second)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return counts, false
+		}
+	}
 }
 
 // probeWalkError is a probe that could not walk from the root servers.
@@ -372,11 +420,11 @@ func (r *Resolver) runProbe(ctx context.Context) (bool, error) {
 	if r.source == nil {
 		return false, nil
 	}
-	h, p, err := r.exchange(ctx, ".", dnsmessage.TypeSOA, r.probeQ)
+	h, p, err := r.exchange(ctx, ".", typeDNSKEY, r.probeQ)
 	if err != nil {
 		return false, err
 	}
-	if h.RCode != dnsmessage.RCodeSuccess || !h.AuthenticData || !rootTTLZero(p) {
+	if h.RCode != dnsmessage.RCodeSuccess || !h.AuthenticData || !rootKeysTTLZero(p) {
 		return false, nil
 	}
 	var label [8]byte
@@ -511,16 +559,26 @@ func negativeTTL(p *dnsmessage.Parser) (uint32, bool) {
 	}
 }
 
-// rootTTLZero reports whether the root SOA record in the answer that p is
-// positioned at has a TTL of 0.
-func rootTTLZero(p *dnsmessage.Parser) bool {
+// typeDNSKEY is the type of DNSKEY records (RFC 4034).
+const typeDNSKEY = dnsmessage.Type(48)
+
+// rootKeysTTLZero reports whether the answer that p is positioned at has
+// DNSKEY records of the root zone, all with a TTL of 0.
+func rootKeysTTLZero(p *dnsmessage.Parser) bool {
+	found := false
 	for {
 		ah, err := p.AnswerHeader()
+		if errors.Is(err, dnsmessage.ErrSectionDone) {
+			return found
+		}
 		if err != nil {
 			return false
 		}
-		if ah.Type == dnsmessage.TypeSOA && canonical(ah.Name.String()) == "." {
-			return ah.TTL == 0
+		if ah.Type == typeDNSKEY && canonical(ah.Name.String()) == "." {
+			if ah.TTL != 0 {
+				return false
+			}
+			found = true
 		}
 		if err := p.SkipAnswer(); err != nil {
 			return false

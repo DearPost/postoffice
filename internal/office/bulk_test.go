@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/DearPost/postoffice/internal/smtpd"
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 func header(t *testing.T, s string) smtpd.Header {
@@ -140,24 +141,28 @@ func TestBulkRules(t *testing.T) {
 	}
 }
 
-func TestRefusalCatalog(t *testing.T) {
-	for _, lang := range refusalLanguages() {
-		text := refusalText(lang, "anna@example.org", "https://dearpost.app/invite#x")
+// TestRefusalText: the refusal is printable US-ASCII in every language the
+// owner may choose, names the address and ends with the link, which names
+// the language for the page.
+func TestRefusalText(t *testing.T) {
+	inv := dearpost.Invitation{Address: "anna@example.org", IdentityFingerprint: make([]byte, 32)}
+	for _, lang := range []string{"en", "ru", "uk", "ar", "he", "zh-hant", "ja", "pt-br"} {
+		link := inv.RefusalLink("", lang)
+		text := refusalText("anna@example.org", link)
 		for _, c := range []byte(text) {
 			if c < 32 || c > 126 {
 				t.Fatalf("%s: not printable US-ASCII: %q", lang, text)
 			}
 		}
-		if !strings.HasPrefix(text, "anna@example.org ") || !strings.HasSuffix(text, ": https://dearpost.app/invite#x") {
+		if !strings.HasPrefix(text, "anna@example.org ") || !strings.HasSuffix(text, ": "+dearpost.InviteLinkBase+"?lang="+lang+"#"+dearpost.B64(dearpost.MustMarshal(inv))) {
 			t.Fatalf("%s: %q", lang, text)
 		}
+		if back, err := dearpost.ParseInvitationLink(link); err != nil || back.Address != inv.Address {
+			t.Fatalf("%s: %+v %v", lang, back, err)
+		}
 	}
-	ru := refusalText("ru", "a@b.test", "L")
-	if refusalText("ru-ua", "a@b.test", "L") != ru {
-		t.Error("no fallback to the primary language")
-	}
-	if refusalText("xx", "a@b.test", "L") != refusalText("en", "a@b.test", "L") {
-		t.Error("no fallback to English")
+	if l := dearpost.LanguageLink("https://example.org/invite?from=refusal", "de"); l != "https://example.org/invite?from=refusal&lang=de" {
+		t.Fatalf("own page with a query: %q", l)
 	}
 }
 

@@ -15,12 +15,19 @@ import (
 // It fails with ErrNotFound if the device is no longer in its address
 // record (it may have been removed while the gateway was asked).
 func (s *Store) SetPushHandle(ctx context.Context, deviceID []byte, gateway string, handle []byte, expires time.Time) error {
-	res, err := s.execW(ctx, `INSERT INTO push_handles(device_id, handle, gateway, expires)
-		SELECT device_id, ?, ?, ? FROM devices WHERE device_id = ?
-		ON CONFLICT(device_id) DO UPDATE SET handle = excluded.handle, gateway = excluded.gateway, expires = excluded.expires`,
+	return s.SetPushHandleOf(ctx, deviceID, "", gateway, handle, expires)
+}
+
+// SetPushHandleOf is SetPushHandle for a handle issued to domain, which
+// stays the domain of its signals if the person changes the address to
+// another domain (PROTOCOL.md, section 6.8).
+func (s *Store) SetPushHandleOf(ctx context.Context, deviceID []byte, domain, gateway string, handle []byte, expires time.Time) error {
+	res, err := s.execW(ctx, `INSERT INTO push_handles(device_id, handle, gateway, expires, domain)
+		SELECT device_id, ?, ?, ?, ? FROM devices WHERE device_id = ?
+		ON CONFLICT(device_id) DO UPDATE SET handle = excluded.handle, gateway = excluded.gateway, expires = excluded.expires, domain = excluded.domain`,
 		// An expiry: in whole seconds as the gateway gives it; were it
 		// finer, rounding down would end the handle early, never late.
-		handle, gateway, expires.Unix(), deviceID)
+		handle, gateway, expires.Unix(), domain, deviceID)
 	if err != nil {
 		return err
 	}
@@ -71,6 +78,7 @@ func (s *Store) QueueRefill(ctx context.Context, deviceIDs [][]byte) error {
 type PushTarget struct {
 	DeviceID []byte
 	Address  string
+	Domain   string // the domain the handle was issued to
 	Gateway  string
 	Handle   []byte
 	Expires  time.Time
@@ -87,7 +95,7 @@ type PushTarget struct {
 // DuePushes returns up to limit devices whose wake-up is due. lowPrekeys is
 // the one-time prekey count below which a refill wake-up still matters.
 func (s *Store) DuePushes(ctx context.Context, now time.Time, lowPrekeys, limit int) ([]PushTarget, error) {
-	rows, err := s.rdb.QueryContext(ctx, `SELECT o.device_id, d.address, h.gateway, h.handle, h.expires,
+	rows, err := s.rdb.QueryContext(ctx, `SELECT o.device_id, d.address, h.domain, h.gateway, h.handle, h.expires,
 			o.gen, o.attempts, o.since,
 			EXISTS (SELECT 1 FROM item_pending p WHERE p.device_id = o.device_id),
 			o.refill = 1 AND (SELECT COUNT(*) FROM prekeys k WHERE k.device_id = o.device_id AND k.kind = 'one-time') < ?
@@ -104,10 +112,13 @@ func (s *Store) DuePushes(ctx context.Context, now time.Time, lowPrekeys, limit 
 	for rows.Next() {
 		var t PushTarget
 		var exp, since int64
-		if err := rows.Scan(&t.DeviceID, &t.Address, &t.Gateway, &t.Handle, &exp, &t.Gen, &t.Attempts, &since, &t.Pending, &t.Refill); err != nil {
+		if err := rows.Scan(&t.DeviceID, &t.Address, &t.Domain, &t.Gateway, &t.Handle, &exp, &t.Gen, &t.Attempts, &since, &t.Pending, &t.Refill); err != nil {
 			return nil, err
 		}
 		t.Expires = time.Unix(exp, 0)
+		if t.Domain == "" {
+			t.Domain = domainOf(t.Address)
+		}
 		if since > 0 {
 			t.Since = time.Unix(since, 0)
 		}

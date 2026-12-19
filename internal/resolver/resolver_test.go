@@ -37,6 +37,7 @@ type answer struct {
 	unrelated bool      // add a TXT record of another name
 	ttl       uint32    // of the TXT and SRV records; 60 if zero
 	cnameTTL  uint32    // of the CNAME records; 60 if zero
+	rootKeys  uint32    // if set, two root DNSKEY records with this TTL in the answer
 	rootSOA   uint32    // if set, a root SOA record with this TTL in the answer
 	negSOA    [2]uint32 // if set, an SOA record (TTL, minimum) in the authority section
 	dname     [2]string // if set, a DNAME record (owner, target) before the CNAMEs
@@ -151,6 +152,16 @@ func build(t *testing.T, h dnsmessage.Header, q dnsmessage.Question, a answer) [
 		h := rh(".", dnsmessage.TypeSOA)
 		h.TTL = ttl(a.rootSOA)
 		must(b.SOAResource(h, soa))
+	}
+	if a.rootKeys != 0 {
+		// The flags, protocol and algorithm of a key signing key and a
+		// zone signing key, with stand-ins for the keys.
+		for _, flags := range []uint16{257, 256} {
+			h := rh(".", typeDNSKEY)
+			h.TTL = ttl(a.rootKeys)
+			data := append(binary.BigEndian.AppendUint16(nil, flags), 3, 8)
+			must(b.UnknownResource(h, dnsmessage.UnknownResource{Type: typeDNSKEY, Data: append(data, bytes.Repeat([]byte{byte(flags)}, 32)...)}))
+		}
 	}
 	if a.dname[0] != "" {
 		// RFC 6672: the DNAME record, then the CNAME record it synthesizes
@@ -420,17 +431,22 @@ func TestCounts(t *testing.T) {
 	if r.Counts(ctx) {
 		t.Fatal("a resolver that does not set AD counts")
 	}
-	// The root SOA record has a TTL of a day: a resolver that answers it
-	// with any TTL but 0 answers from a cache.
+	// The root DNSKEY records have a TTL of two days: a resolver that
+	// answers them with any TTL but 0 answers from a cache. Their absence
+	// shows nothing.
 	f.set("broken.test.", dnsmessage.TypeA, answer{rcode: dnsmessage.RCodeServerFailure})
-	for _, ttl := range []uint32{86400, 300, 1} {
-		f.set(".", dnsmessage.TypeSOA, answer{ad: true, rootSOA: ttl})
+	for _, a := range []answer{{ad: true, rootKeys: 172800}, {ad: true, rootKeys: 300}, {ad: true, rootKeys: 1}, {ad: true}, {ad: true, rootSOA: zero}} {
+		f.set(".", typeDNSKEY, a)
 		advance(probeBad)
 		if r.Counts(ctx) {
-			t.Fatalf("a resolver that keeps the root SOA record for %d s counts", ttl)
+			t.Fatalf("a resolver that answers the root DNSKEY records with %+v counts", a)
 		}
 	}
-	f.set(".", dnsmessage.TypeSOA, answer{ad: true, rootSOA: zero})
+	// The root SOA record is not asked for: BIND keeps the one that comes
+	// with a validated negative answer for its full TTL, however short
+	// max-cache-ttl is.
+	f.set(".", dnsmessage.TypeSOA, answer{ad: true, rootSOA: 86400})
+	f.set(".", typeDNSKEY, answer{ad: true, rootKeys: zero})
 	// A name that does not exist: a resolver that keeps negative answers
 	// gives the SOA record a TTL above 0, even if the zone's minimum is 0.
 	for _, a := range []answer{
@@ -462,7 +478,7 @@ func TestCounts(t *testing.T) {
 	}
 	// A good verdict is kept for an hour; then it stands while the next
 	// probe runs, which nobody waits for.
-	f.set(".", dnsmessage.TypeSOA, answer{ad: true, rootSOA: 300})
+	f.set(".", typeDNSKEY, answer{ad: true, rootKeys: 300})
 	advance(probeGood - time.Second)
 	if !r.Counts(ctx) {
 		t.Fatal("a good verdict was not kept")
@@ -477,7 +493,7 @@ func TestCounts(t *testing.T) {
 	}
 	// A probe that reaches no verdict keeps the last one, good or bad,
 	// and is tried again after a minute.
-	f.set(".", dnsmessage.TypeSOA, answer{ad: true, rootSOA: zero})
+	f.set(".", typeDNSKEY, answer{ad: true, rootKeys: zero})
 	advance(probeBad)
 	if !r.Counts(ctx) {
 		t.Fatal("the resolver did not count again")
@@ -571,7 +587,7 @@ func TestCountsWalkFailures(t *testing.T) {
 	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
 	r.probeQ = 300 * time.Millisecond
 	ctx := context.Background()
-	f.set(".", dnsmessage.TypeSOA, answer{ad: true, rootSOA: zero})
+	f.set(".", typeDNSKEY, answer{ad: true, rootKeys: zero})
 	f.set(probeLabel+".", dnsmessage.TypeSOA, answer{rcode: dnsmessage.RCodeNameError, ad: true, negSOA: [2]uint32{zero, 86400}})
 	f.set("broken.test.", dnsmessage.TypeA, answer{rcode: dnsmessage.RCodeServerFailure})
 	if !r.Counts(ctx) {
@@ -639,11 +655,11 @@ func TestCountsWalkFailuresAfterBadVerdict(t *testing.T) {
 	r.probeQ = 300 * time.Millisecond
 	ctx := context.Background()
 	good := func(on bool) {
-		ad := answer{ad: true, rootSOA: zero}
+		ad := answer{ad: true, rootKeys: zero}
 		if !on {
 			ad.ad = false
 		}
-		f.set(".", dnsmessage.TypeSOA, ad)
+		f.set(".", typeDNSKEY, ad)
 	}
 	good(true)
 	f.set(probeLabel+".", dnsmessage.TypeSOA, answer{rcode: dnsmessage.RCodeNameError, ad: true, negSOA: [2]uint32{zero, 86400}})
@@ -674,6 +690,89 @@ func TestCountsWalkFailuresAfterBadVerdict(t *testing.T) {
 	logMu.Unlock()
 	if !strings.Contains(out, "in_a_row=2") || strings.Count(out, "in_a_row=1") != 2 || strings.Contains(out, "in_a_row=3") {
 		t.Fatalf("logs:\n%s", out)
+	}
+}
+
+// TestAtStart: when the office starts, the probe is made again while the
+// resolver does not answer at all, which it does while it starts too, and
+// the resolver's first good verdict is logged once; later probes that
+// pass log nothing.
+func TestAtStart(t *testing.T) {
+	f := newFake(t)
+	roots := world()
+	var logs bytes.Buffer
+	var logMu sync.Mutex
+	log := slog.New(slog.NewTextHandler(&lockedWriter{w: &logs, mu: &logMu}, nil))
+	r, _ := New(f.udp.LocalAddr().String(), Options{BrokenName: "broken.test", Source: roots.source("192.0.2.1"), Log: log})
+	var mu sync.Mutex
+	now := time.Unix(1_800_000_000, 0)
+	r.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	r.probeQ = 300 * time.Millisecond
+	f.set(".", typeDNSKEY, answer{ad: true, rootKeys: zero})
+	f.set(probeLabel+".", dnsmessage.TypeSOA, answer{rcode: dnsmessage.RCodeNameError, ad: true, negSOA: [2]uint32{zero, 86400}})
+	f.set("broken.test.", dnsmessage.TypeA, answer{rcode: dnsmessage.RCodeServerFailure})
+	f.setSilent(true)
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		f.setSilent(false)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if counts, answered := r.AtStart(ctx); !counts || !answered {
+		t.Fatalf("a resolver that answered a second late: counts %v, answered %v", counts, answered)
+	}
+	for range 3 {
+		advance(probeGood)
+		r.Counts(ctx)
+		r.settle()
+		if !r.Counts(ctx) {
+			t.Fatal("a later probe failed")
+		}
+	}
+	logMu.Lock()
+	out := logs.String()
+	logMu.Unlock()
+	if strings.Count(out, "level=INFO msg=\"the counting DNS resolver validates DNSSEC") != 1 {
+		t.Fatalf("logs:\n%s", out)
+	}
+
+	// A resolver that answers but does not validate is a verdict: it is
+	// not asked again at start.
+	f.set(".", typeDNSKEY, answer{rootKeys: zero})
+	f.mu.Lock()
+	f.queries = nil
+	f.mu.Unlock()
+	bad, _ := New(f.udp.LocalAddr().String(), Options{BrokenName: "broken.test", Source: roots.source("192.0.2.1")})
+	bad.probeQ = 300 * time.Millisecond
+	if counts, answered := bad.AtStart(ctx); counts || !answered {
+		t.Fatalf("a resolver that does not validate: counts %v, answered %v", counts, answered)
+	}
+	f.mu.Lock()
+	n := len(f.queries)
+	f.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d queries to a resolver that does not validate, not 1", n)
+	}
+
+	// Nothing listening: refused at once, and asked again every second
+	// until the time is up.
+	l, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.LocalAddr().String()
+	l.Close()
+	down, _ := New(addr, Options{BrokenName: "broken.test", Source: roots.source("192.0.2.1")})
+	down.probeQ = 300 * time.Millisecond
+	short, cancelShort := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancelShort()
+	start := time.Now()
+	if counts, answered := down.AtStart(short); counts || answered {
+		t.Fatalf("a resolver that is not there: counts %v, answered %v", counts, answered)
+	}
+	if took := time.Since(start); took < 2*time.Second || took > 4*time.Second {
+		t.Fatalf("the start probe gave up after %v, not when its time was up", took)
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 // Answers on a step (PROTOCOL.md, section 8.2).
@@ -94,6 +96,9 @@ var steppedRoutes = map[string]bool{
 	"POST /v0/domains/{domain}/grants":              true,
 	"POST /v0/domains/{domain}/remove":              true,
 	"POST /v0/move":                                 true,
+	"POST " + dearpost.PathAddressChange:            true,
+	"POST " + dearpost.PathAddressDelete:            true,
+	"POST " + dearpost.PathDeletionCancel:           true,
 	"POST /v0/federation/address/{address}/prekeys": true,
 	"POST /v0/federation/envelopes":                 true,
 	"POST /v0/federation/returns":                   true,

@@ -187,7 +187,7 @@ func TestPushDueIsNeverEarly(t *testing.T) {
 
 // The since of a wake-up is rounded up too: a later round measures the
 // stream grace from it, and pruning the age it is given up at, so both
-// must not end early (the review found it truncated).
+// must not end early.
 func TestPushSinceIsNeverEarly(t *testing.T) {
 	ctx := context.Background()
 	s := openPushTest(t)

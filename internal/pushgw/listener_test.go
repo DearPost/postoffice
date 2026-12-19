@@ -184,7 +184,7 @@ func (l *Listener) trustedOf(group string) int {
 	return 0
 }
 
-// The review attack on trusted connections: they were bounded per
+// An attack on trusted connections: they were bounded per
 // registrable domain only, so a few domains filled the gateway with them
 // and every new connection was refused. Now they are at most half of
 // MaxConns, and new connections always find room.
@@ -423,7 +423,7 @@ func connFrom(t *testing.T, ip string) net.Conn {
 	return addrConn{Conn: a, addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: 1234}}
 }
 
-// The review attack on a full gateway: connections churned from a few
+// An attack on a full gateway: connections churned from a few
 // networks evicted the oldest untrusted connection of any network, so the
 // one new connection of a post office elsewhere was closed before its
 // first request. A full gateway now closes the oldest connection of the
@@ -463,7 +463,7 @@ func TestListenerFullEvictsFromTheBusiestNetwork(t *testing.T) {
 	}
 }
 
-// The review attack on the eviction above: with connections spread one per
+// An attack on the eviction above: with connections spread one per
 // network, every network held as many, and the one that came to that
 // count last was closed, so a post office's new connection went at the
 // next connection of the flood. Spread over networks of one or two
@@ -573,7 +573,7 @@ func settleHandshakes(t *testing.T, l *Listener, want int) {
 	t.Fatalf("handshakes %d, untrusted connections %d, want %d", hs, u, want)
 }
 
-// The review attack on the eviction of a full gateway: handshake slots
+// An attack on the eviction of a full gateway: handshake slots
 // were fewer than connections, so a post office's new connection behind
 // a flood of stalled handshakes got its slot just before it was closed,
 // with a few arrivals for its TLS handshake and first request. There are
@@ -835,7 +835,7 @@ func clientHello(t *testing.T, cfg *tls.Config) []byte {
 	return buf[:n]
 }
 
-// The review attack on the eviction of a full gateway by a neighbour: in
+// An attack on the eviction of a full gateway by a neighbour: in
 // the post office's IPv6 /48, three connections of another /64 kept open
 // while a spread flood fills the gateway made the /48 the busiest network,
 // whose oldest connection, the post office's, went at once. A /48 now

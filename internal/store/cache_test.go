@@ -621,50 +621,6 @@ func TestConcurrentUse(t *testing.T) {
 	checkInvariants(t, s)
 }
 
-// An office upgraded from the schema before the area keeps its items.
-func TestUpgradeFromInlineItems(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "postoffice.db")
-	// Build a database the way the first release left it.
-	old := migrations
-	migrations = []migration{{"0001_initial", schemaInitial}}
-	s0 := openAtRaw(t, path)
-	migrations = old
-	s0.Exec(`INSERT INTO items(kind, id, address, sender, size, expires, data) VALUES ('envelope', X'01', 'bob@b.test', 'a@a.test', 5, 2000000000, X'0102030405')`)
-	s0.Exec(`INSERT INTO item_pending(kind, id, device_id) VALUES ('envelope', X'01', ?)`, dev1)
-	s0.Exec(`INSERT INTO outbox_returns(envelope_id, sender, reason, next_try, expires) VALUES (X'02', 'carol@c.test', 'expired', 1800000000, 1900000000)`)
-	s0.Close()
-
-	clk := newClock()
-	s := openAt(t, dir, testArea, clk)
-	defer s.Close()
-	checkInvariants(t, s)
-	got := pending(t, s, dev1)
-	if len(got) != 1 || !bytes.Equal(got[0].Data, []byte{1, 2, 3, 4, 5}) {
-		t.Fatalf("upgraded item: %+v", got)
-	}
-	// It stays in the database, not in the area, and apart from the return
-	// notices: their reservation does not count it.
-	if st, _ := s.Stats(ctx); st.Used != 0 || st.LegacyItems != 1 || st.InlineItems != 0 || st.InlineBytes != 0 {
-		t.Fatalf("upgraded item charged: %+v", st)
-	}
-	var held int
-	s.Ack(ctx, KindEnvelope, []byte{1}, dev1)
-	s.db.QueryRow(`SELECT COUNT(*) FROM cache_held`).Scan(&held)
-	if st, _ := s.Stats(ctx); st.Used != 0 || st.LegacyItems != 0 || st.InlineItems != 0 || held != 0 {
-		t.Fatalf("charged after ack: %+v, %d held", st, held)
-	}
-	checkInvariants(t, s)
-	// A queued return moves to its sender domain's queue.
-	if d, err := s.ReturnDomains(ctx, clk.Now(), 10, nil); err != nil || len(d) != 1 || d[0] != "c.test" {
-		t.Fatalf("queues %v, %v", d, err)
-	}
-	due, err := s.DueReturnsFor(ctx, "c.test", clk.Now(), 10)
-	if err != nil || len(due) != 1 || due[0].Sender != "carol@c.test" || due[0].Reason != "expired" {
-		t.Fatalf("upgraded return %+v, %v", due, err)
-	}
-}
-
 // Callers that pass no options get the smallest area next to the database.
 func TestOpenWithoutOptions(t *testing.T) {
 	dir := t.TempDir()

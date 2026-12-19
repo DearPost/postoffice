@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -1176,69 +1175,5 @@ func TestRegistrationKeySurvivesRestart(t *testing.T) {
 	st, err := os.Stat(filepath.Join(dir, "registration.key"))
 	if err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("registration.key: %v %v", st.Mode(), err)
-	}
-}
-
-// TestSkeletonBackfill: an office with addresses from before skeletons
-// were kept starts at once and stores them in the background; until it is
-// done, registration asks to retry instead of missing a look-alike.
-func TestSkeletonBackfill(t *testing.T) {
-	cfg := testConfig(t, "a.test")
-	o, err := New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	n := 2*skeletonBatch + 10
-	for i := range n {
-		addr := fmt.Sprintf("old.user.%d@a.test", i)
-		id := make([]byte, dearpost.DeviceIDSize)
-		rand.Read(id)
-		if err := o.store.CreateAddress(ctx, addr, dearpost.AddressHash(addr), []byte("record"), id, time.Now()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	o.Close()
-	db, err := sql.Open("sqlite", filepath.Join(cfg.DataDir, "postoffice.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`DELETE FROM reg_meta`); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-
-	o, err = New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer o.Close()
-	deadline := time.Now().Add(10 * time.Second)
-	for !o.skeletonsReady.Load() {
-		if time.Now().After(deadline) {
-			t.Fatal("backfill did not finish")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if _, err := o.store.Meta(ctx, skeletonsDoneKey); err != nil {
-		t.Fatalf("backfill not recorded: %v", err)
-	}
-	// While a backfill runs, registration asks to retry.
-	d, _ := dearpost.NewDevice("olduser5@a.test", nil, time.Now())
-	rec, _ := dearpost.NewRecord(d.Identity, d.Address, 1, []dearpost.DeviceCertificate{d.Cert}, nil)
-	keys, _ := d.MakePrekeys(1, true, time.Now())
-	req := &dearpost.RegisterRequest{Record: rec, Prekeys: keys}
-	o.skeletonsReady.Store(false)
-	if _, e := o.register(ctx, req); e == nil || e.code != dearpost.ErrCodeUnavailable || e.retry == 0 {
-		t.Fatalf("registration during the backfill: %v", e)
-	}
-	o.skeletonsReady.Store(true)
-	for _, i := range []int{0, n / 2, n - 1} {
-		if taken, err := o.store.SkeletonTaken(ctx, dearpost.SkeletonHash(fmt.Sprintf("olduser%d@a.test", i))); err != nil || !taken {
-			t.Fatalf("skeleton of address %d missing: %v", i, err)
-		}
-	}
-	if _, e := o.register(ctx, req); e == nil || e.code != dearpost.ErrCodeNameTaken {
-		t.Fatalf("look-alike of an old address: %v", e)
 	}
 }

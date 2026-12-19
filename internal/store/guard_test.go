@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 // A second post office on the same database stops at the start, even when
@@ -396,14 +398,37 @@ func TestExpiryQueuesReturns(t *testing.T) {
 	if len(due) != 1 || due[0].Reason != "rejected" || due[0].Attempts != 1 {
 		t.Fatalf("rescheduled: %+v", due)
 	}
-	// Kept for a week, then given up.
-	if due, _ := s.DueReturns(ctx, now.Add(ReturnKeep), 10); len(due) != 0 {
+	// Kept for a week after the envelope expired, then given up.
+	until := time.Unix(remote.Expires, 0).Add(ReturnKeep)
+	if due, _ := s.DueReturns(ctx, until.Add(-time.Second), 10); len(due) != 1 {
+		t.Fatalf("within a week: %+v", due)
+	}
+	if due, _ := s.DueReturns(ctx, until, 10); len(due) != 0 {
 		t.Fatalf("after a week: %+v", due)
 	}
-	if n, err := s.ExpireReturns(ctx, now.Add(ReturnKeep), 10); err != nil || n != 1 {
+	if n, err := s.ExpireReturns(ctx, until, 10); err != nil || n != 1 {
 		t.Fatalf("given up %d, %v", n, err)
 	}
 	checkInvariants(t, s)
+}
+
+// Every return is delivered or given up before the sender's device deletes
+// its copy of the letter, unless the office was down for more than a week
+// after the envelope expired.
+func TestReturnsEndBeforeTheSendersCopy(t *testing.T) {
+	accepted := time.Unix(1_900_000_000, 0)
+	expires := accepted.Add(dearpost.EnvelopeTTL)
+	copyEnds := accepted.Add(dearpost.SentCopyKeep)
+	for down := time.Duration(0); down <= 7*24*time.Hour; down += time.Hour {
+		made := expires.Add(down)
+		until := time.Unix(returnUntil(expires.Unix(), made), 0)
+		if until.After(copyEnds) {
+			t.Fatalf("made %v after the expiry: tried until %v after the copy is gone", down, until.Sub(copyEnds))
+		}
+		if until.Sub(made) < dearpost.ReturnLeastTTL {
+			t.Fatalf("made %v after the expiry: tried for only %v", down, until.Sub(made))
+		}
+	}
 }
 
 // The write-ahead log, which keeps old images of deleted rows, is emptied.

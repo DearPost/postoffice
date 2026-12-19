@@ -7,7 +7,6 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -19,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/DearPost/protocol/go/dearpost"
 	_ "modernc.org/sqlite"
 )
 
@@ -34,6 +34,9 @@ var (
 	ErrCacheFull = errors.New("store: cache full")
 	ErrNameTaken = errors.New("store: name was issued before")
 	ErrConflict  = errors.New("store: version conflict")
+	// ErrDeviceInUse means a device id of a new record stands for a device
+	// of another address.
+	ErrDeviceInUse = errors.New("store: device id of another address")
 	// ErrTooLarge means an item can never fit: it is larger than the
 	// whole cache or than the share its sender may hold.
 	ErrTooLarge = errors.New("store: item larger than the cache allows")
@@ -370,15 +373,11 @@ func (s *Store) execW(ctx context.Context, query string, args ...any) (sql.Resul
 
 // ----- Addresses -----
 
-// Record returns the current encoded address record and its version.
+// Record returns the current encoded address record and its version; for an
+// address its person left, the last one (see Address).
 func (s *Store) Record(ctx context.Context, address string) ([]byte, uint64, error) {
-	var rec []byte
-	var v uint64
-	err := s.rs.record.QueryRowContext(ctx, address).Scan(&rec, &v)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, 0, ErrNotFound
-	}
-	return rec, v, err
+	r, err := s.Address(ctx, address)
+	return r.Record, r.Version, err
 }
 
 // CreateAddress registers a new address with its first record and device.
@@ -418,11 +417,12 @@ func (s *Store) NameIssued(ctx context.Context, nameHash []byte) (bool, error) {
 
 // UpdateRecord replaces the record of an address if the stored version is
 // prevVersion. devices is the full list of device ids in the new record;
-// removed devices lose their prekeys and pending items.
+// removed devices lose their prekeys and pending items. A device id that
+// belongs to another address gives ErrDeviceInUse.
 func (s *Store) UpdateRecord(ctx context.Context, address string, prevVersion, newVersion uint64, record []byte, devices [][]byte, now time.Time) error {
 	return s.wtx(ctx, func(w *wtx) error {
 		tx := w.tx
-		res, err := tx.ExecContext(ctx, `UPDATE addresses SET version = ?, record = ? WHERE address = ? AND version = ?`, newVersion, record, address, prevVersion)
+		res, err := tx.ExecContext(ctx, `UPDATE addresses SET version = ?, record = ? WHERE address = ? AND version = ? AND left_at = 0`, newVersion, record, address, prevVersion)
 		if err != nil {
 			return err
 		}
@@ -438,7 +438,7 @@ func (s *Store) UpdateRecord(ctx context.Context, address string, prevVersion, n
 		keep := map[string]bool{}
 		for _, d := range devices {
 			keep[string(d)] = true
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO devices(device_id, address) VALUES (?, ?)`, d, address); err != nil {
+			if err := registerDevice(ctx, tx, d, address); err != nil {
 				return err
 			}
 		}
@@ -474,6 +474,22 @@ func (s *Store) UpdateRecord(ctx context.Context, address string, prevVersion, n
 		}
 		return nil
 	})
+}
+
+// registerDevice registers a device id for an address. An id that stands for a
+// device of another address gives ErrDeviceInUse.
+func registerDevice(ctx context.Context, tx *sql.Tx, id []byte, address string) error {
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO devices(device_id, address) VALUES (?, ?)`, id, address); err != nil {
+		return err
+	}
+	var owner string
+	if err := tx.QueryRowContext(ctx, `SELECT address FROM devices WHERE device_id = ?`, id).Scan(&owner); err != nil {
+		return err
+	}
+	if owner != address {
+		return ErrDeviceInUse
+	}
+	return nil
 }
 
 // DeviceAddress returns the address a device belongs to.
@@ -556,87 +572,50 @@ func (s *Store) OneTimeCount(ctx context.Context, deviceID []byte) (int, error) 
 
 // ----- Blocks -----
 
-// Block adds a sender hash to an address's block list.
-func (s *Store) Block(ctx context.Context, address string, senderHash []byte) error {
+// Block adds a sender hash to the block list of a person (PersonOf). One
+// that comes while the person's address is being deleted is dropped: it
+// would be left behind.
+func (s *Store) Block(ctx context.Context, person string, senderHash []byte) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blocks(address, sender_hash) VALUES (?, ?)`, address, senderHash)
+		if known, err := knownTx(ctx, tx, person); err != nil || !known {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blocks(address, sender_hash) VALUES (?, ?)`, person, senderHash)
 		return err
 	})
 }
 
-// Unblock removes a sender hash from an address's block list.
-func (s *Store) Unblock(ctx context.Context, address string, senderHash []byte) error {
+// Unblock removes the hashes of a sender's addresses from the block list
+// of a person.
+func (s *Store) Unblock(ctx context.Context, person string, senderHashes ...[]byte) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM blocks WHERE address = ? AND sender_hash = ?`, address, senderHash)
-		return err
+		for _, h := range senderHashes {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM blocks WHERE address = ? AND sender_hash = ?`, person, h); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
-// IsBlocked reports whether address blocked the sender.
-func (s *Store) IsBlocked(ctx context.Context, address string, senderHash []byte) (bool, error) {
-	var x int
-	err := s.rs.isBlocked.QueryRowContext(ctx, address, senderHash).Scan(&x)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+// IsBlocked reports whether a person blocked the sender, under any of the
+// sender's addresses. It looks for all of them whatever it finds, so the
+// time it takes depends on the sender alone.
+func (s *Store) IsBlocked(ctx context.Context, person string, senderHashes ...[]byte) (bool, error) {
+	blocked := false
+	for _, h := range senderHashes {
+		var x int
+		err := s.rs.isBlocked.QueryRowContext(ctx, person, h).Scan(&x)
+		if err == nil {
+			blocked = true
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
 	}
-	return err == nil, err
+	return blocked, nil
 }
 
 // ----- Federation -----
-
-// PinDomainKey remembers a domain key on first contact (trust on first use).
-// It returns false if a different key was pinned before.
-//
-// It runs before the request's body is read, so it does not wait for the
-// database writer: a key seen for the first time is pinned in memory at
-// once, where every later contact finds it, and written in the
-// background. A crash before that write loses only the pin of a domain
-// that was first seen in the moment before. While maxPendingPins keys
-// wait, a new one gets ErrPinsBusy.
-func (s *Store) PinDomainKey(ctx context.Context, domain string, fingerprint []byte, now time.Time) (bool, error) {
-	pinned := func() ([]byte, error) {
-		var fp []byte
-		err := s.rdb.QueryRowContext(ctx, `SELECT fingerprint FROM domain_keys WHERE domain = ?`, domain).Scan(&fp)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return fp, err
-	}
-	fp, err := pinned()
-	if err != nil || fp != nil {
-		return err == nil && string(fp) == string(fingerprint), err
-	}
-	s.pinMu.Lock()
-	defer s.pinMu.Unlock()
-	if p, ok := s.pins[domain]; ok {
-		return string(p.fingerprint) == string(fingerprint), nil
-	}
-	// A pin written and taken out of memory since the first look.
-	if fp, err := pinned(); err != nil || fp != nil {
-		return err == nil && string(fp) == string(fingerprint), err
-	}
-	if len(s.pins) >= maxPendingPins {
-		s.kick(&s.pinJob)
-		return false, ErrPinsBusy
-	}
-	s.pins[domain] = pendingPin{fingerprint: bytes.Clone(fingerprint), firstSeen: now.Unix()}
-	s.pinsWaiting.Store(int32(len(s.pins)))
-	s.kick(&s.pinJob)
-	return true, nil
-}
-
-// ForgetDomainKey removes a pinned domain key (operator action after a
-// confirmed key change).
-func (s *Store) ForgetDomainKey(ctx context.Context, domain string) error {
-	s.pinMu.Lock()
-	delete(s.pins, domain)
-	s.pinsWaiting.Store(int32(len(s.pins)))
-	s.pinMu.Unlock()
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM domain_keys WHERE domain = ?`, domain)
-		return err
-	})
-}
 
 // OutboundReturn is a return notice waiting in the outbox. It does not
 // name the envelope's recipient: the notice carries only the envelope id
@@ -651,8 +630,15 @@ type OutboundReturn struct {
 }
 
 // ReturnKeep is how long a return waits in the outbox for delivery, from
-// when it became due.
-const ReturnKeep = 7 * 24 * time.Hour
+// the expiry of its envelope.
+const ReturnKeep = dearpost.ReturnTTL
+
+// returnUntil is when the outbox gives up a return, made at now for an
+// envelope that expires at expires. A sender's device relies on it: it
+// deletes its copy of the letter after dearpost.SentCopyKeep.
+func returnUntil(expires int64, now time.Time) int64 {
+	return max(expires+int64(ReturnKeep/time.Second), now.Add(dearpost.ReturnLeastTTL).Unix())
+}
 
 // The outbox is one queue per sender domain: outbox_domains says when each
 // queue is due, so a post office that is slow or down holds up only its
@@ -750,7 +736,7 @@ func (s *Store) ExpireReturns(ctx context.Context, now time.Time, limit int) (in
 // OutboxStats describes the outbox, for metrics.
 type OutboxStats struct {
 	Queued int64         // returns waiting
-	Oldest time.Duration // how long the oldest has waited since it became due
+	Oldest time.Duration // how long ago the envelope of the oldest expired
 }
 
 // OutboxStats returns figures of the outbox. It counts the whole outbox,

@@ -147,7 +147,7 @@ func TestRestoreWithIdentityKeyOnly(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := c.UpdateRecord(ctx, next); !client.IsCode(err, dearpost.ErrCodeForbidden) {
+		if err := c.UpdateRecord(ctx, next); !client.IsCode(err, dearpost.ErrCodeDeviceWaiting) {
 			t.Fatalf("%s before the device is active: %v", name, err)
 		}
 	}

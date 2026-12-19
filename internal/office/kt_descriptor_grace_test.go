@@ -3,7 +3,6 @@ package office
 import (
 	"io"
 	"net/http"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -75,7 +74,7 @@ func leakWorld(t *testing.T) (*ktWorld, *descriptorAnswer, *dearpost.SigningKey)
 	)
 	w.userAt("a.test", "alice@a.test", nil)
 	w.epoch()
-	k1, err := loadOrCreateKey(filepath.Join(w.dirs["a.test"], "domain.key"))
+	k1, err := readDomainKey(w.dirs["a.test"])
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -249,12 +249,14 @@ func (o *Office) standingKey(address string) []byte {
 	return mac(o.sec.standing, []byte(address))[:16]
 }
 
-// personKey names a local person in the hashes that make a report or a
-// reply count once. Today it is the address. A post office that knows
+// personKey names a person in the standing and in the hashes that make a
+// report or a reply count once: the first address of a person here, so
+// that a change of address sheds nothing (section 6.8), and the address
+// itself of a person at another post office. A post office that knows
 // which addresses share one registration account returns the keyed hash
 // of the account instead, so that the three addresses of one account count
 // as one person (sections 13.2 and 13.3).
-func (o *Office) personKey(address string) string { return address }
+func (o *Office) personKey(ctx context.Context, address string) string { return o.person(ctx, address) }
 
 // ----- acceptances and first letters (section 13.2) -----
 
@@ -280,11 +282,13 @@ func (o *Office) ownAcceptance(a dearpost.Acceptance) bool { return o.isLocal(a.
 // accepted reports whether list holds a current acceptance issued here
 // that from wrote to to. It needs no records and no requests: the tag
 // proves it, checked in constant time with the key of the epoch the tag
-// names, which must be the epoch of its expiry.
+// names, which must be the epoch of its expiry. It names the addresses of
+// its time: any address of a person here stands for the person (sections
+// 6.8 and 13.2).
 func (o *Office) accepted(ctx context.Context, list []dearpost.Acceptance, from, to string, now time.Time) bool {
 	ok := false
 	for _, a := range list {
-		if a.From != from || a.To != to || !o.ownAcceptance(a) || !a.Current(now) || a.CheckShape() != nil ||
+		if !o.ownAcceptance(a) || !a.Current(now) || a.CheckShape() != nil ||
 			len(a.Tag) != 4+dearpost.TagMACSize {
 			continue
 		}
@@ -300,7 +304,8 @@ func (o *Office) accepted(ctx context.Context, list []dearpost.Acceptance, from,
 		if key == nil {
 			continue
 		}
-		if hmac.Equal(dearpost.ReferenceAcceptanceTag(key, epoch, a.From, a.To, a.Office, a.Expires), a.Tag) {
+		if hmac.Equal(dearpost.ReferenceAcceptanceTag(key, epoch, a.From, a.To, a.Office, a.Expires), a.Tag) &&
+			o.samePerson(ctx, a.From, from) && o.samePerson(ctx, a.To, to) {
 			ok = true
 		}
 	}
@@ -350,10 +355,8 @@ func (o *Office) acceptancesFor(ctx context.Context, from, to string, remote *de
 // other post office add at most remoteReplySlots to a sender.
 func (o *Office) countReply(ctx context.Context, sender, correspondent, remoteDomain string, now time.Time) {
 	_, cDomain := dearpost.SplitAddress(correspondent)
-	person := correspondent
-	if o.isLocal(cDomain) {
-		person = o.personKey(correspondent)
-	}
+	person := o.personKey(ctx, correspondent)
+	sender = o.personKey(ctx, sender)
 	e := store.ReplyEffect{
 		Sender:     o.standingKey(sender),
 		SenderOnce: mac(o.sec.reportSeen, []byte("reply-pair"), []byte(person), []byte(sender))[:16],
@@ -385,18 +388,18 @@ func (o *Office) countReply(ctx context.Context, sender, correspondent, remoteDo
 // on nothing the recipient or another post office controls. It reports
 // whether the letter to to is a first letter and whether it may go on; the
 // caller calls settle once, when it knows whether the letter was taken.
-func (o *Office) admitLetter(w http.ResponseWriter, ctx context.Context, sender, to string, acceptances []dearpost.Acceptance) (first bool, settle func(taken bool), ok bool) {
+func (o *Office) admitLetter(w http.ResponseWriter, ctx context.Context, snd envelopeSender, to string) (first bool, settle func(taken bool), ok bool) {
 	now := o.cfg.Now()
-	if o.accepted(ctx, acceptances, to, sender, now) {
-		o.countReply(ctx, sender, to, "", now)
+	if o.accepted(ctx, snd.acceptances, to, snd.address, now) {
+		o.countReply(ctx, snd.person, to, "", now)
 		return false, func(bool) {}, true
 	}
-	st, err := o.store.SenderStanding(ctx, o.standingKey(sender), now)
+	st, err := o.store.SenderStanding(ctx, o.standingKey(snd.person), now)
 	if err != nil {
 		o.internal(w, err)
 		return false, nil, false
 	}
-	key, target := keyedName(o.sec.memory, "first", sender), keyedHash64(o.sec.memory, to)
+	key, target := keyedName(o.sec.memory, "first", snd.person), keyedHash64(o.sec.memory, o.person(ctx, to))
 	if ok, wait := o.ab.firstLetters.begin(key, target, firstLetterLimit(st), now); !ok {
 		o.tooMany(w, dearpost.ErrCodeFirstLetterLimit, wait, "too many first letters today; the letter waits")
 		return false, nil, false
@@ -440,7 +443,8 @@ func (o *Office) admitRemoteLetter(w http.ResponseWriter, ctx context.Context, f
 	}
 	age := time.Duration(0)
 	if !firstSeen.IsZero() {
-		age = now.Sub(firstSeen)
+		// Only the day is known: the age counts from its end.
+		age = max(0, now.Sub(firstSeen)-dayWindow)
 	}
 	// The domain's share is taken first and given back if the sender's
 	// budget is spent, so concurrent letters never take more than the
@@ -450,7 +454,7 @@ func (o *Office) admitRemoteLetter(w http.ResponseWriter, ctx context.Context, f
 		o.tooMany(w, dearpost.ErrCodeFirstLetterLimit, wait, "too many first letters from this domain today")
 		return false, nil, false
 	}
-	key, target := keyedName(o.sec.memory, "remote-first", from), keyedHash64(o.sec.memory, to)
+	key, target := keyedName(o.sec.memory, "remote-first", from), keyedHash64(o.sec.memory, o.person(ctx, to))
 	if ok, wait := o.ab.firstLetters.begin(key, target, remoteFirstLetters, now); !ok {
 		o.ab.domains.give(domain, 1)
 		o.tooMany(w, dearpost.ErrCodeFirstLetterLimit, wait, "too many first letters from this sender today")
@@ -477,6 +481,8 @@ func (o *Office) admitLookup(w http.ResponseWriter, requester, target string) bo
 	return true
 }
 
+// claimKey names a writer and a recipient, both as persons (person.go), in
+// the claim guard.
 func (o *Office) claimKey(writer, recipient string) string {
 	return keyedName(o.sec.memory, "claim", writer, recipient)
 }
@@ -811,37 +817,64 @@ func (o *Office) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := o.cfg.Now()
-	if ok, wait := o.ab.reportLimit.allow(a.address, now); !ok {
+	if ok, wait := o.ab.reportLimit.allow(a.person, now); !ok {
 		o.tooMany(w, dearpost.ErrCodeRateLimited, wait, "")
 		return
 	}
-	remote, _, ok := o.checkReportTag(rep.ReportTag, rep.EnvelopeID, rep.Sender, a.address, now)
-	if !ok {
+	// The tag names the address the letter came to, which the reporter may
+	// have left since.
+	names, err := o.namesOf(r.Context(), a.address)
+	if err != nil {
+		o.internal(w, err)
+		return
+	}
+	var remote []byte
+	var name string
+	for _, n := range names {
+		if rest, _, ok := o.checkReportTag(rep.ReportTag, rep.EnvelopeID, rep.Sender, n, now); ok {
+			name, remote = n, rest
+			break
+		}
+	}
+	if name == "" {
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "the report tag does not match")
 		return
 	}
+	_, senderDomain := dearpost.SplitAddress(rep.Sender)
+	if o.isLocal(senderDomain) {
+		if deleted, err := o.store.Deleted(r.Context(), rep.Sender); err != nil {
+			o.internal(w, err)
+			return
+		} else if deleted {
+			w.WriteHeader(http.StatusNoContent) // nobody is left to count it against
+			return
+		}
+	}
+	sender := o.personKey(r.Context(), rep.Sender)
 	// The envelope counts once for its recipient: an id names one
 	// envelope for one recipient, so a sender that reuses the id of a
 	// letter to an accomplice cannot use the accomplice's report to spend
 	// its victim's. The reporter counts once per sender and once per
 	// sending domain in reportDays, however many letters it reports.
 	e := store.ReportEffect{
-		Envelope:   mac(o.sec.reportSeen, []byte("envelope"), rep.EnvelopeID, []byte(rep.Sender), []byte(a.address))[:16],
+		Envelope:   mac(o.sec.reportSeen, []byte("envelope"), rep.EnvelopeID, []byte(rep.Sender), []byte(name))[:16],
 		Expires:    now.Add(reportDays * dayWindow),
 		Weight:     reportWeight(rep.Reason),
-		Sender:     o.standingKey(rep.Sender),
-		SenderOnce: [][]byte{mac(o.sec.reportSeen, []byte("reporter-sender"), []byte(o.personKey(a.address)), []byte(rep.Sender))[:16]},
+		Sender:     o.standingKey(sender),
+		SenderOnce: [][]byte{mac(o.sec.reportSeen, []byte("reporter-sender"), []byte(a.person), []byte(sender))[:16]},
 		Now:        now,
 	}
-	_, signer := dearpost.SplitAddress(a.address)
-	if _, domain := dearpost.SplitAddress(rep.Sender); !o.isLocal(domain) {
+	// The sender's post office checks its tag against the domain the
+	// letter went to.
+	_, signer := dearpost.SplitAddress(name)
+	if domain := senderDomain; !o.isLocal(domain) {
 		e.Domain = domain
-		e.DomainOnce = mac(o.sec.reportSeen, []byte("reporter-domain"), []byte(o.personKey(a.address)), []byte(domain))[:16]
+		e.DomainOnce = mac(o.sec.reportSeen, []byte("reporter-domain"), []byte(a.person), []byte(domain))[:16]
 		if len(remote) > 0 {
 			next := now.Add(reportDelay())
 			fr := dearpost.FederatedReport{Sender: rep.Sender, EnvelopeID: rep.EnvelopeID, Reason: rep.Reason, ReportTag: remote}
 			e.Outbox = &store.OutboundReport{
-				ID:      mac(o.sec.reportSeen, []byte("outbox"), rep.EnvelopeID, []byte(rep.Sender), []byte(a.address))[:16],
+				ID:      mac(o.sec.reportSeen, []byte("outbox"), rep.EnvelopeID, []byte(rep.Sender), []byte(name))[:16],
 				Domain:  domain,
 				Signer:  signer,
 				Body:    dearpost.MustMarshal(fr),
@@ -879,9 +912,17 @@ func (o *Office) handleFedReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "the report tag does not match")
 		return
 	}
+	if deleted, err := o.store.Deleted(r.Context(), fr.Sender); err != nil {
+		o.internal(w, err)
+		return
+	} else if deleted {
+		w.WriteHeader(http.StatusAccepted) // nobody is left to count it against
+		return
+	}
+	sender := o.personKey(r.Context(), fr.Sender)
 	once := make([][]byte, fedReportSlots)
 	for i := range once {
-		once[i] = mac(o.sec.reportSeen, []byte("office-sender"), []byte(domain), []byte(fr.Sender), []byte{byte(i)})[:16]
+		once[i] = mac(o.sec.reportSeen, []byte("office-sender"), []byte(domain), []byte(sender), []byte{byte(i)})[:16]
 	}
 	// The envelope counts once per reporting post office: the delivery tag
 	// names that post office's domain, and another post office's report of
@@ -890,7 +931,7 @@ func (o *Office) handleFedReport(w http.ResponseWriter, r *http.Request) {
 		Envelope:   mac(o.sec.reportSeen, []byte("federated"), fr.EnvelopeID, []byte(fr.Sender), []byte(domain))[:16],
 		Expires:    now.Add(reportDays * dayWindow),
 		Weight:     reportWeight(fr.Reason),
-		Sender:     o.standingKey(fr.Sender),
+		Sender:     o.standingKey(sender),
 		SenderOnce: once,
 		Now:        now,
 	}

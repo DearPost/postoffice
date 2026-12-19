@@ -16,6 +16,7 @@ import (
 	"github.com/DearPost/postoffice/internal/smtpd"
 	"github.com/DearPost/postoffice/internal/store"
 	"github.com/DearPost/protocol/go/dearpost"
+	"github.com/DearPost/protocol/go/kt"
 )
 
 // Old email (PROTOCOL.md, section 12): ordinary email to a DearPost address
@@ -143,6 +144,9 @@ type oldMail struct {
 	instances  *instanceSet   // Postfix message instances with DearPost recipients
 	sealers    chan struct{}
 	locks      [64]sync.Mutex // per address, striped: room is checked and taken together
+	// kt verifies the key transparency proofs of the service address at
+	// another post office that role mail is forwarded to (rolemail.go).
+	kt *kt.Verifier
 }
 
 func newOldMail(cfg OldMailConfig, served []string, cacheBytes int64) (*oldMail, error) {
@@ -317,6 +321,9 @@ type rcptResult struct {
 type roomCheck struct {
 	skip bool  // the caller checks room itself
 	own  int64 // room reserved for this message already
+	// received is when the front server took the message, if it did
+	// (oldMailbox).
+	received time.Time
 }
 
 // decideRcpt decides on a recipient of old email. The same decision serves
@@ -329,14 +336,14 @@ type roomCheck struct {
 // taken: a recipient costs nothing until the message is there.
 func (o *Office) decideRcpt(ctx context.Context, from, to smtpd.Path, size int64, rc roomCheck) rcptResult {
 	if to.Postmaster {
-		return o.roleResult()
+		return o.roleResult(ctx)
 	}
 	if !o.oldMailDomain(to.Domain) {
 		return rcptResult{}
 	}
 	local := strings.ToLower(to.Local)
 	if slices.Contains(roleNames, local) {
-		return o.roleResult()
+		return o.roleResult(ctx)
 	}
 	addr, err := dearpost.NormalizeAddress(local + "@" + strings.ToLower(to.Domain))
 	if err != nil {
@@ -345,15 +352,17 @@ func (o *Office) decideRcpt(ctx context.Context, from, to smtpd.Path, size int64
 	if o.keptInFront(addr) {
 		return rcptResult{}
 	}
-	rec, err := o.localRecord(ctx, addr)
-	if errors.Is(err, store.ErrNotFound) {
-		if o.reservedName(addr) {
-			return rcptResult{} // a mailbox of the front mail server, or nothing
-		}
+	rec, err := o.oldMailbox(ctx, addr, rc.received)
+	if errors.Is(err, store.ErrNotFound) && o.reservedName(addr) {
+		return rcptResult{} // a mailbox of the front mail server, or nothing
+	}
+	if noMailbox(err) {
+		// Never issued, or closed, left or deleted: one answer.
 		return rcptResult{reply: replyNoSuchUser, unknown: true}
 	} else if err != nil {
 		return rcptResult{reply: replyLocal}
 	}
+	addr = rec.Address // the one the person has now
 	if r := o.checkSender(from); r != nil {
 		return rcptResult{reply: *r}
 	}
@@ -409,11 +418,11 @@ func (o *Office) reservedName(address string) bool {
 	return o.names.Reserved(address, o.isOwnDomain(domain))
 }
 
-func (o *Office) roleResult() rcptResult {
+func (o *Office) roleResult(ctx context.Context) rcptResult {
 	if o.om.cfg.Postmaster == "" {
 		return rcptResult{}
 	}
-	return rcptResult{reply: replyRecipientOK, to: o.om.cfg.Postmaster, role: true}
+	return rcptResult{reply: replyRecipientOK, to: o.postmaster(ctx), role: true}
 }
 
 // isRole tells whether a recipient is a role address taken by this post
@@ -451,7 +460,7 @@ func (o *Office) checkSender(from smtpd.Path) *smtpd.Reply {
 // one.
 func (o *Office) oldMailRoom(ctx context.Context, rec dearpost.AddressRecord, size, own int64) *smtpd.Reply {
 	now := o.cfg.Now()
-	if _, blocked := o.om.recipients.blocked(o.oldMailKey(rec.Address), now); blocked {
+	if _, blocked := o.om.recipients.blocked(o.oldMailKey(ctx, rec.Address), now); blocked {
 		return &replyFlood
 	}
 	if r := o.oldMailFits(ctx, rec.Address, size+envelopeOverhead, own); r != nil {
@@ -465,9 +474,10 @@ func (o *Office) oldMailRoom(ctx context.Context, rec dearpost.AddressRecord, si
 	return nil
 }
 
-// oldMailKey is the key of an address in the hourly limit of old email.
-func (o *Office) oldMailKey(address string) string {
-	return keyedName(o.sec.memory, "old-email", address)
+// oldMailKey is the key of the person of an address in the hourly limit of
+// old email.
+func (o *Office) oldMailKey(ctx context.Context, address string) string {
+	return keyedName(o.sec.memory, "old-email", o.person(ctx, address))
 }
 
 // oldMailFits checks that need more bytes fit in the cache share of the
@@ -498,14 +508,15 @@ func (o *Office) oldEmailShare() int64 {
 }
 
 // refusal is the text for old email to an address that turned it off: an
-// invitation to write through DearPost, in the owner's language.
+// invitation to write through DearPost, whose page is in the owner's
+// language.
 func (o *Office) refusal(ctx context.Context, address, language string) string {
-	link := o.om.cfg.InviteBase
+	link := dearpost.LanguageLink(o.om.cfg.InviteBase, language)
 	if rec, err := o.localRecord(ctx, address); err == nil {
 		inv := dearpost.Invitation{Address: address, IdentityFingerprint: rec.IdentityKey.Fingerprint()}
-		link = inv.Link(o.om.cfg.InviteBase)
+		link = inv.RefusalLink(o.om.cfg.InviteBase, language)
 	}
-	return refusalText(language, address, link)
+	return refusalText(address, link)
 }
 
 // ----- SMTP and LMTP -----
@@ -592,8 +603,10 @@ func (b oldMailBackend) Data(ctx context.Context, t *smtpd.Transaction, m smtpd.
 	// held the message (section 12.7).
 	var queue string
 	var final bool
+	var received time.Time
 	if lmtp {
 		tr := readFrontTrace(h)
+		received = tr.at
 		final = tr.age(now) > queuedTooLong
 		for i, id := range frontQueueIDs(h) {
 			// Admitted under this id, before a filter of the front
@@ -610,7 +623,7 @@ func (b oldMailBackend) Data(ctx context.Context, t *smtpd.Transaction, m smtpd.
 	}
 	done := map[string]smtpd.Reply{}
 	for i, rcpt := range t.Rcpts {
-		res := o.decideRcpt(ctx, t.From, rcpt, int64(len(m.Data)), roomCheck{skip: true})
+		res := o.decideRcpt(ctx, t.From, rcpt, int64(len(m.Data)), roomCheck{skip: true, received: received})
 		if lmtp && o.misrouted(ctx, rcpt, res) {
 			// Not a DearPost address: the front server keeps the mail,
 			// however long it has held it.
@@ -635,7 +648,11 @@ func (b oldMailBackend) Data(ctx context.Context, t *smtpd.Transaction, m smtpd.
 				own = o.om.holds.bytes(holdKey(queue, res.to), now)
 				admitted = o.om.admitted.has(queue, res.to, now)
 			}
-			replies[i] = o.deliverOldEmail(ctx, res.to, t.From, fromText, m.Raw, digest[:], network, own, admitted)
+			if res.role && o.roleMailAway() {
+				replies[i] = o.forwardRoleMail(ctx, o.writtenTo(rcpt), t.From, fromText, m.Raw, digest[:], network, admitted)
+			} else {
+				replies[i] = o.deliverOldEmail(ctx, res.to, t.From, fromText, m.Raw, digest[:], network, own, admitted)
+			}
 			if queue != "" && !replies[i].Temporary() {
 				o.om.holds.release(holdKey(queue, res.to))
 				o.om.admitted.done(queue, res.to)
@@ -674,12 +691,13 @@ func (b oldMailBackend) Unkept(ctx context.Context, t *smtpd.Transaction, head [
 	}
 	h, _ := smtpd.ParseHeader(head, maxHeaderFields, maxHeaderField)
 	defer h.Wipe()
-	if !t.Session.LMTP || readFrontTrace(h).age(o.cfg.Now()) <= queuedTooLong {
+	tr := readFrontTrace(h)
+	if !t.Session.LMTP || tr.age(o.cfg.Now()) <= queuedTooLong {
 		return replies
 	}
 	digest := sha256.Sum256(head)
 	for i, rcpt := range t.Rcpts {
-		res := o.decideRcpt(ctx, t.From, rcpt, 0, roomCheck{skip: true})
+		res := o.decideRcpt(ctx, t.From, rcpt, 0, roomCheck{skip: true, received: tr.at})
 		switch {
 		case o.misrouted(ctx, rcpt, res):
 			replies[i] = replyMisrouted
@@ -724,7 +742,13 @@ func (o *Office) contentRefusal(data []byte) *smtpd.Reply {
 func (o *Office) deliverOldEmail(ctx context.Context, to string, from smtpd.Path, fromText, raw, digest []byte, network string, own int64, admitted bool) smtpd.Reply {
 	now := o.cfg.Now()
 	mailFrom := string(dearpost.SanitizeHeaderText([]byte(from.Address())))
-	id := mac(o.sec.oldEmailID, []byte(to), []byte(mailFrom), digest)[:dearpost.EnvelopeIDSize]
+	// By person, so that a message retried across a change of address is
+	// still the same one.
+	person, err := o.personOf(ctx, to)
+	if err != nil {
+		return replyLocal
+	}
+	id := mac(o.sec.oldEmailID, []byte(person), []byte(mailFrom), digest)[:dearpost.EnvelopeIDSize]
 	seen := mac(o.sec.delivered, id)[:16]
 	if done, err := o.store.OldEmailDelivered(ctx, seen, now); err != nil {
 		return replyLocal
@@ -736,20 +760,21 @@ func (o *Office) deliverOldEmail(ctx context.Context, to string, from smtpd.Path
 	}
 	limits := !admitted
 	if limits {
-		if _, blocked := o.om.recipients.blocked(o.oldMailKey(to), now); blocked {
+		if _, blocked := o.om.recipients.blocked(o.oldMailKey(ctx, to), now); blocked {
 			return replyFlood
 		}
 		if network != "" && !o.om.netBytes.peekN(network, float64(len(raw)), int(o.om.cfg.NetworkBytesPerDay), now) {
 			return replyNetwork
 		}
 	}
-	rec, err := o.localRecord(ctx, to)
-	if errors.Is(err, store.ErrNotFound) {
+	rec, err := o.mailboxRecord(ctx, to)
+	if noMailbox(err) {
 		return replyNoSuchUser
 	}
 	if err != nil {
 		return replyLocal
 	}
+	to = rec.Address // changed since it was decided on
 	need := int64(len(raw)) + envelopeOverhead
 	// A first look at the room, so that nothing is sealed in vain; it is
 	// checked again under the lock before the message is stored.
@@ -807,7 +832,7 @@ func (o *Office) deliverOldEmail(ctx context.Context, to string, from smtpd.Path
 		return *refused
 	}
 	if limits {
-		o.om.recipients.allow(o.oldMailKey(to), now)
+		o.om.recipients.allow(o.oldMailKey(ctx, to), now)
 		if network != "" {
 			o.om.netBytes.takeN(network, float64(len(raw)), int(o.om.cfg.NetworkBytesPerDay), now)
 		}
@@ -1012,7 +1037,7 @@ func (o *Office) policyEndOfMessage(ctx context.Context, attrs map[string]string
 		return smtpd.PolicyDunno
 	}
 	for addr := range ad.addrs {
-		o.om.recipients.allow(o.oldMailKey(addr), now)
+		o.om.recipients.allow(o.oldMailKey(ctx, addr), now)
 	}
 	if network != "" {
 		ad.bytes = float64(size * int64(len(ad.addrs)))
@@ -1029,7 +1054,7 @@ func (o *Office) admitOldEmail(ctx context.Context, queue, address, network stri
 	mu := o.om.lock(address)
 	mu.Lock()
 	defer mu.Unlock()
-	if _, blocked := o.om.recipients.blocked(o.oldMailKey(address), now); blocked {
+	if _, blocked := o.om.recipients.blocked(o.oldMailKey(ctx, address), now); blocked {
 		return &replyFlood
 	}
 	need := size + envelopeOverhead
@@ -1050,7 +1075,7 @@ func (o *Office) admitOldEmail(ctx context.Context, queue, address, network stri
 
 // releaseMessage gives back what the policy server reserved and counted
 // for a queued message that was refused or aborted after all.
-func (o *Office) releaseMessage(queue string) {
+func (o *Office) releaseMessage(ctx context.Context, queue string) {
 	if queue == "" {
 		return
 	}
@@ -1060,7 +1085,7 @@ func (o *Office) releaseMessage(queue string) {
 	}
 	for addr := range ad.addrs {
 		o.om.holds.release(holdKey(queue, addr))
-		o.om.recipients.refund(o.oldMailKey(addr))
+		o.om.recipients.refund(o.oldMailKey(ctx, addr))
 	}
 	if ad.network != "" {
 		o.om.netBytes.give(ad.network, ad.bytes)
@@ -1085,7 +1110,7 @@ func (o *Office) MilterHandler() smtpd.MilterHandler {
 func (o *Office) MilterAbort() func(queueID string) {
 	return func(queueID string) {
 		if isQueueIDText(queueID) {
-			o.releaseMessage(keyedName(o.sec.memory, "queue", queueID))
+			o.releaseMessage(context.Background(), keyedName(o.sec.memory, "queue", queueID))
 		}
 	}
 }
@@ -1137,10 +1162,10 @@ func (o *Office) milterEnd(ctx context.Context, m *smtpd.MilterMessage) smtpd.Re
 	}
 	switch {
 	case temp != nil:
-		o.releaseMessage(queue)
+		o.releaseMessage(ctx, queue)
 		return *temp // the sending server tries the whole message again
 	case perm != nil && !delivered:
-		o.releaseMessage(queue)
+		o.releaseMessage(ctx, queue)
 		return *perm
 	}
 	// Delivered to some recipients and refused for others, which happens
@@ -1174,7 +1199,15 @@ func (o *Office) SocketmapHandler() smtpd.SocketmapHandler {
 			return smtpd.SocketmapNotFound, ""
 		}
 		if !o.isRole(smtpd.Path{Local: local, Domain: domain}) {
-			if _, err := o.localRecord(ctx, addr); errors.Is(err, store.ErrNotFound) {
+			_, err := o.homeRecord(ctx, addr)
+			if wasIssued(err) && name == "transport" {
+				// Closed, left or deleted: nobody can write there, but
+				// the front server may hold mail it took before. It
+				// hands that to the post office, which decides, rather
+				// than write a notice to a sender that may be forged.
+				err = nil
+			}
+			if noMailbox(err) {
 				return smtpd.SocketmapNotFound, ""
 			} else if err != nil {
 				return smtpd.SocketmapTemp, "database"

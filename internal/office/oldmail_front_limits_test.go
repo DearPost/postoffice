@@ -12,7 +12,7 @@ import (
 	"github.com/DearPost/postoffice/internal/smtpd"
 )
 
-// Regression (S3): RCPT reserved room for the declared size, so one
+// Regression: RCPT reserved room for the declared size, so one
 // network that never sent DATA held an address's share, and the share of
 // all old email, against everybody else. Now RCPT only looks, the room is
 // reserved at the end of data with the real size, and the holds of one
@@ -68,7 +68,7 @@ func TestReservationDoS(t *testing.T) {
 	}
 }
 
-// Regression (S4, S5): over LMTP a message with a bare CR was dropped, and a sender Postfix accepts but RFC 5321 does
+// Regression: over LMTP a message with a bare CR was dropped, and a sender Postfix accepts but RFC 5321 does
 // not was refused at MAIL, so Postfix bounced it.
 func TestLMTPFrontQuirks(t *testing.T) {
 	w := newWorld(t, 1<<30, "b.test")
@@ -109,7 +109,7 @@ func TestLMTPFrontQuirks(t *testing.T) {
 	}
 }
 
-// Regression (S7): a recipient the policy server admitted was held to the
+// Regression: a recipient the policy server admitted was held to the
 // hourly and network limits again at LMTP, so the front server retried a
 // message it had accepted for a day and then dropped it. Now only the room
 // in the cache can defer it.
@@ -146,7 +146,7 @@ func TestAdmittedSkipsLimitsAtLMTP(t *testing.T) {
 	}
 }
 
-// Regression (N2): the hourly count and the network's bytes were spent
+// Regression: the hourly count and the network's bytes were spent
 // before the steps that can still fail, so a message deferred for room
 // used up the hour of the address.
 func TestDeferredMessageSpendsNoLimit(t *testing.T) {
@@ -168,7 +168,7 @@ func TestDeferredMessageSpendsNoLimit(t *testing.T) {
 	}
 }
 
-// Regression (N5): a message the LMTP receiver could not keep in memory
+// Regression: a message the LMTP receiver could not keep in memory
 // was deferred forever. A message the front server has held for 3 days
 // ends like any other.
 func TestUnkeptMessageEnds(t *testing.T) {

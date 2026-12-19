@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,12 +21,13 @@ import (
 
 	"github.com/DearPost/postoffice/internal/store"
 	"github.com/DearPost/protocol/go/dearpost"
+	"github.com/DearPost/protocol/go/kt"
 )
 
 // Registration modes (PROTOCOL.md, section 9.1), named as the descriptor
 // states them (section 5.1).
 const (
-	RegistrationClosed   = dearpost.RegistrationClosed   // no new addresses
+	RegistrationClosed   = dearpost.RegistrationClosed   // new addresses only with the operator's grant
 	RegistrationOpen     = dearpost.RegistrationOpen     // anyone may register; for tests and private offices
 	RegistrationAttested = dearpost.RegistrationAttested // the office's app on a real device, signed in with Apple or Google
 )
@@ -67,6 +67,16 @@ type Config struct {
 	MaxAddressesPerAccount int               // addresses ever issued per account; default 3
 	DeviceLimit            int               // registrations per device within DeviceWindow, 1 to 3; 0 = no limit
 	DeviceWindow           time.Duration     // default 365 days
+
+	// MaxAddressChanges is how often a person may change the address here
+	// (PROTOCOL.md, section 6.8), counted per registration account for
+	// good. 0 means the default of 3, below 0 no limit. Every change uses
+	// up a name.
+	MaxAddressChanges int
+	// DeletionDelay is how long an address stays in use after its owner
+	// asked to delete it, while any of their devices can cancel (section
+	// 6.9). Default and least 7 days.
+	DeletionDelay time.Duration
 
 	// Domains hosted for their owners (section 5.3). DNS is the counting
 	// resolver: only its answers suspend a domain, bring it back or pass
@@ -118,6 +128,11 @@ type Config struct {
 	// (PROTOCOL.md, section 5.4); "" if none does. It may be at another
 	// post office, and need not exist yet.
 	ServiceAddress string
+	// RoleMailFrom names the domains of other post offices whose role
+	// mail this office takes for its ServiceAddress, one of its own
+	// (PROTOCOL.md, section 12.10): the operator's other offices that
+	// name the same address.
+	RoleMailFrom []string
 
 	SweepEvery  time.Duration // housekeeping (history, limiters) and retries of returns
 	ExpireEvery time.Duration // expiry of cached items, in bounded batches
@@ -243,6 +258,25 @@ func (c Config) Validate() error {
 			errs = append(errs, fmt.Errorf("service address %s is a service name itself: name the address of a person who answers", c.ServiceAddress))
 		}
 	}
+	if len(c.RoleMailFrom) > 0 {
+		// Role mail arrives only for the service address, which must
+		// live here and take old email (section 12.10).
+		_, domain := dearpost.SplitAddress(c.ServiceAddress)
+		if c.ServiceAddress == "" || !slices.Contains(c.Domains, domain) {
+			errs = append(errs, errors.New("role mail from other post offices needs a service address on one of the domains served here"))
+		}
+		if _, err := ktDomainList(c.RoleMailFrom, c.Domains); err != nil {
+			errs = append(errs, fmt.Errorf("role mail from: %w", err))
+		}
+	}
+	if pm, err := dearpost.NormalizeAddress(c.OldMail.Postmaster); err == nil {
+		// Role mail goes to another post office only as mail for the
+		// service address: it takes it for no other (section 12.10).
+		sa, _ := dearpost.NormalizeAddress(c.ServiceAddress)
+		if _, domain := dearpost.SplitAddress(pm); !slices.Contains(c.Domains, domain) && pm != sa {
+			errs = append(errs, fmt.Errorf("old email postmaster %s is at another post office: it must be the service address", pm))
+		}
+	}
 	for d, u := range c.Peers {
 		if p, err := url.Parse(u); err != nil || (p.Scheme != "https" && p.Scheme != "http") || p.Host == "" {
 			errs = append(errs, fmt.Errorf("peer %s: %q is not an absolute http(s) URL", d, u))
@@ -253,24 +287,27 @@ func (c Config) Validate() error {
 
 // Office is a running post office.
 type Office struct {
-	cfg      Config
-	store    *store.Store
-	key      *dearpost.SigningKey
-	secrets  *secrets
-	names    *Names
-	hosted   *hostedSet
-	resolver *Resolver
-	fed      *fedClient // calls for senders: lookups, claims, deliveries
-	retFed   *fedClient // calls of the return workers, apart from senders'
-	ktFed    *fedClient // calls of key transparency, apart from both
-	twins    twins      // identical envelopes in flight wait for each other
-	hub      *hub
-	nonces   *nonceCache
-	log      *slog.Logger
-	push     *pushState
-	sec      *officeSecrets // keys of report tags, standing and acceptances
-	ab       *abuse
-	om       *oldMail
+	cfg   Config
+	store *store.Store
+	key   *dearpost.SigningKey
+	// keyChange is the statement of the domain key before this one that it
+	// was replaced, or nil.
+	keyChange *dearpost.KeyChange
+	secrets   *secrets
+	names     *Names
+	hosted    *hostedSet
+	resolver  *Resolver
+	fed       *fedClient // calls for senders: lookups, claims, deliveries
+	retFed    *fedClient // calls of the return workers, apart from senders'
+	ktFed     *fedClient // calls of key transparency, apart from both
+	twins     twins      // identical envelopes in flight wait for each other
+	hub       *hub
+	nonces    *nonceCache
+	log       *slog.Logger
+	push      *pushState
+	sec       *officeSecrets // keys of report tags, standing and acceptances
+	ab        *abuse
+	om        *oldMail
 
 	acceptKeys *acceptanceKeys
 
@@ -281,6 +318,7 @@ type Office struct {
 	lookupLimit    *limiter
 	fedLimit       *limiter
 	domainLimit    *limiter
+	changeLimit    *limiter // changes, moves and deletions of an address, per device (change.go)
 	registerLimit  *netLimiter
 	challengeLimit *netLimiter
 	rebindLimit    *netLimiter
@@ -290,14 +328,13 @@ type Office struct {
 	beforeStore    func(address string)              // tests: runs just before a registration is stored
 	hostedSync     sync.Mutex
 
-	stats          regStats
-	domainStats    domainStats
-	fair           fairQueue // shares the hosted domain checks out between accounts
-	checks         domainCheckLimits
-	skeletonsReady atomic.Bool // registration waits until old addresses have skeletons
-	stop           context.CancelFunc
-	background     sync.WaitGroup
-	metrics        *metrics
+	stats       regStats
+	domainStats domainStats
+	fair        fairQueue // shares the hosted domain checks out between accounts
+	checks      domainCheckLimits
+	stop        context.CancelFunc
+	background  sync.WaitGroup
+	metrics     *metrics
 
 	// Memory for bodies: senders, pickups and the return workers have
 	// budgets of their own, so nothing a sender is told depends on a
@@ -353,6 +390,9 @@ func New(cfg Config) (*Office, error) {
 	for i, d := range cfg.Domains {
 		cfg.Domains[i] = strings.ToLower(strings.TrimSpace(d))
 	}
+	if err := checkChangeConfig(&cfg); err != nil {
+		return nil, err
+	}
 	if err := checkRegistrationConfig(&cfg); err != nil {
 		return nil, err
 	}
@@ -378,10 +418,13 @@ func New(cfg Config) (*Office, error) {
 	if cfg.KTWitnessFor, err = ktDomainList(cfg.KTWitnessFor, cfg.Domains); err != nil {
 		return nil, fmt.Errorf("office: witnessed logs: %w", err)
 	}
+	if cfg.RoleMailFrom, err = ktDomainList(cfg.RoleMailFrom, cfg.Domains); err != nil {
+		return nil, fmt.Errorf("office: role mail from: %w", err)
+	}
 	if err := prepareDataDir(cfg.DataDir, cfg.Logger); err != nil {
 		return nil, err
 	}
-	key, err := loadOrCreateKey(filepath.Join(cfg.DataDir, "domain.key"))
+	key, change, err := loadDomainKey(cfg.DataDir, cfg.Logger)
 	if err != nil {
 		return nil, err
 	}
@@ -398,7 +441,7 @@ func New(cfg Config) (*Office, error) {
 		// anyone could learn the people listed by trying their names.
 		return nil, errors.New("office: the reserved file lists people (person: lines), which open registration would let anyone learn by trying names; list them only with -registration attested or closed")
 	}
-	st, err := store.Open(filepath.Join(cfg.DataDir, "postoffice.db"), store.Options{
+	st, err := store.Open(filepath.Join(cfg.DataDir, databaseFile), store.Options{
 		AreaPath:    cfg.CachePath,
 		AreaBytes:   cfg.CacheBytes,
 		Now:         cfg.Now,
@@ -418,6 +461,8 @@ func New(cfg Config) (*Office, error) {
 		st.Close()
 		return nil, err
 	}
+	om.kt = kt.NewVerifier()
+	om.kt.Now = cfg.Now
 	decoy, err := dearpost.NewSigningKey()
 	if err != nil {
 		st.Close()
@@ -428,6 +473,7 @@ func New(cfg Config) (*Office, error) {
 		cfg:          cfg,
 		store:        st,
 		key:          key,
+		keyChange:    change,
 		secrets:      sec,
 		names:        names,
 		hosted:       &hostedSet{m: map[string]bool{}},
@@ -447,6 +493,7 @@ func New(cfg Config) (*Office, error) {
 		lookupLimit: newLimiter(300, 100),
 		fedLimit:    newLimiter(20000, 2000),
 		domainLimit: newLimiter(30, 10),
+		changeLimit: newLimiter(changesPerHour, changesBurst),
 		// Per network: many people share one IPv4 address behind carrier
 		// NAT, so the narrow limit leaves room for them. Rebinds have a
 		// budget of their own, so a flood of registrations from the same
@@ -490,17 +537,12 @@ func New(cfg Config) (*Office, error) {
 	}
 	o.sendMem, o.pickMem, o.retMem, o.unauthMem = newMemory(cfg.MemoryBytes)
 	o.fed.mem = o.sendMem
-	o.retFed = &fedClient{resolver: res, client: o.fed.client, key: key, now: cfg.Now, gate: newOutGate(returnWorkers, 2), mem: o.retMem}
-	o.ktFed = &fedClient{resolver: res, client: o.fed.client, key: key, now: cfg.Now, gate: newOutGate(ktOutGlobal, ktOutPerDomain), mem: newBudget(ktOutMemory)}
+	o.fed.keyCounts = o.domainKeyCounts
+	o.retFed = &fedClient{resolver: res, client: o.fed.client, key: key, now: cfg.Now, gate: newOutGate(returnWorkers, 2), mem: o.retMem, keyCounts: o.domainKeyCounts}
+	o.ktFed = &fedClient{resolver: res, client: o.fed.client, key: key, now: cfg.Now, gate: newOutGate(ktOutGlobal, ktOutPerDomain), mem: newBudget(ktOutMemory), keyCounts: o.domainKeyCounts}
 	ctx, stop := context.WithCancel(context.Background())
 	o.stop = stop
 	if err := o.loadHosted(ctx); err != nil {
-		stop()
-		o.acks.close()
-		st.Close()
-		return nil, err
-	}
-	if err := o.startSkeletonBackfill(ctx); err != nil {
 		stop()
 		o.acks.close()
 		st.Close()
@@ -555,89 +597,6 @@ func checkRegistrationConfig(cfg *Config) error {
 	return nil
 }
 
-// Skeletons of addresses issued before skeletons were kept are stored in
-// the background, in bounded batches, so a large office starts at once.
-// Until they are all stored, registration answers "retry in a minute":
-// a name could otherwise slip past an older look-alike.
-const (
-	skeletonsDoneKey   = "skeletons_backfilled"
-	skeletonBatch      = 1000
-	skeletonBatchPause = 10 * time.Millisecond
-)
-
-func (o *Office) startSkeletonBackfill(ctx context.Context) error {
-	if _, err := o.store.Meta(ctx, skeletonsDoneKey); err == nil {
-		o.skeletonsReady.Store(true)
-		return nil
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return err
-	}
-	// A small office is done with the first batch, before New returns.
-	after, done, err := o.backfillBatch(ctx, "")
-	if err != nil {
-		return err
-	}
-	if done {
-		o.skeletonsReady.Store(true)
-		return nil
-	}
-	o.background.Add(1)
-	go func() {
-		defer o.background.Done()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(skeletonBatchPause):
-			}
-			next, done, err := o.backfillBatch(ctx, after)
-			switch {
-			case err != nil && ctx.Err() != nil:
-				return
-			case err != nil:
-				o.log.Error("skeleton backfill", "err", err)
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(time.Minute):
-				}
-			case done:
-				o.skeletonsReady.Store(true)
-				return
-			default:
-				after = next
-			}
-		}
-	}()
-	return nil
-}
-
-// backfillBatch stores the skeletons of the next batch of addresses after
-// the given one, in one transaction, and marks the backfill done after the
-// last batch. Stopping between batches is safe: the next start begins
-// again from the first address, and storing a skeleton twice is harmless.
-func (o *Office) backfillBatch(ctx context.Context, after string) (next string, done bool, err error) {
-	page, err := o.store.AddressesAfter(ctx, after, skeletonBatch)
-	if err != nil {
-		return after, false, err
-	}
-	hashes := make([][]byte, 0, len(page))
-	for _, a := range page {
-		hashes = append(hashes, dearpost.SkeletonHash(a))
-	}
-	key := ""
-	if len(page) < skeletonBatch {
-		key = skeletonsDoneKey
-	}
-	if err := o.store.AddSkeletons(ctx, hashes, key); err != nil {
-		return after, false, err
-	}
-	if key != "" {
-		return "", true, nil
-	}
-	return page[len(page)-1], false, nil
-}
-
 // noTimeout copies an HTTP client without its overall timeout: a call to
 // another post office carries its own deadline, as long as its body needs.
 func noTimeout(c *http.Client) *http.Client {
@@ -657,24 +616,6 @@ func (o *Office) Close() error {
 
 // DomainKey returns the public domain key.
 func (o *Office) DomainKey() dearpost.HybridPublicKey { return o.key.Public() }
-
-func loadOrCreateKey(path string) (*dearpost.SigningKey, error) {
-	seed, err := os.ReadFile(path)
-	if err == nil {
-		return dearpost.SigningKeyFromSeed(seed)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	k, err := dearpost.NewSigningKey()
-	if err != nil {
-		return nil, err
-	}
-	if err := writeFileAtomic(path, k.Seed(), 0o600); err != nil {
-		return nil, err
-	}
-	return k, nil
-}
 
 // isOwnDomain reports whether the domain is one of the office's own.
 func (o *Office) isOwnDomain(domain string) bool { return slices.Contains(o.cfg.Domains, domain) }
@@ -703,8 +644,9 @@ func (o *Office) Descriptor(domain string) (dearpost.OfficeDescriptor, error) {
 		Registration: o.cfg.Registration, // apps ask for a sign-in only where it is needed
 		ValidUntil:   uint64(o.cfg.Now().Add(30 * 24 * time.Hour).Unix()),
 	}
+	d.KeyChange = o.keyChange
 	if o.isOwnDomain(domain) {
-		d.ServiceAddress = o.cfg.ServiceAddress
+		d.ServiceAddress = o.serviceAddress(context.Background())
 	}
 	if len(o.push.gateways) > 0 {
 		d.PushGateway = o.push.gateways[0] // informative; devices ask GET /v0/push/gateways
@@ -715,61 +657,15 @@ func (o *Office) Descriptor(domain string) (dearpost.OfficeDescriptor, error) {
 
 // ----- Records -----
 
-// localRecord returns the record of an address served here. An address
-// closed when its hosted domain passed to another owner is not served
-// (PROTOCOL.md, section 5.3): errAddressClosed.
-func (o *Office) localRecord(ctx context.Context, address string) (dearpost.AddressRecord, error) {
-	closed, err := o.addressClosed(ctx, address)
-	if err != nil {
-		return dearpost.AddressRecord{}, err
-	}
-	if !closed.IsZero() {
-		return dearpost.AddressRecord{}, errAddressClosed
-	}
-	return o.storedRecord(ctx, address)
-}
-
-// addressClosed returns when an address on a hosted domain was closed, or
-// the zero time.
-func (o *Office) addressClosed(ctx context.Context, address string) (time.Time, error) {
-	if _, domain := dearpost.SplitAddress(address); o.isOwnDomain(domain) {
-		return time.Time{}, nil
-	}
-	return o.store.AddressClosed(ctx, address)
-}
-
-// storedRecord returns the stored record of an address, served or not.
-func (o *Office) storedRecord(ctx context.Context, address string) (dearpost.AddressRecord, error) {
-	raw, _, err := o.store.Record(ctx, address)
-	if err != nil {
-		return dearpost.AddressRecord{}, err
-	}
-	var r dearpost.AddressRecord
-	err = dearpost.Unmarshal(raw, &r)
-	return r, err
-}
-
-// writeClosed answers for a closed address: 410 address-closed, never "no
-// such address", so senders do not fall back to ordinary email, with the
-// move pointer its owner left, if any (PROTOCOL.md, sections 5.3 and 6.8).
-func (o *Office) writeClosed(w http.ResponseWriter, ctx context.Context, address string) {
-	e := dearpost.ErrorResponse{Error: dearpost.ErrCodeAddressClosed, Message: "the address is closed"}
-	raw, err := o.store.MovePointer(ctx, address, o.cfg.Now().Add(-dearpost.MovePointerKept))
-	if err != nil {
-		o.log.Warn("move pointer", "err", err)
-	}
-	var m dearpost.MovePointer
-	if raw != nil && dearpost.Unmarshal(raw, &m) == nil {
-		e.Move = &m
-	}
-	writeCBOR(w, http.StatusGone, e)
-}
-
 // claimant is who claims prekeys of a local address (section 13.5).
 type claimant struct {
-	writer  string // the address that will write
+	writer  string // who will write: the person of a local address (person.go)
 	domain  string // the requesting post office; "" for a local writer
 	history bool   // the claim carries a valid acceptance from the recipient
+	// roleMail marks the claim of a post office that forwards role mail
+	// to its service address here (section 12.10): it gets the
+	// last-resort prekeys only, outside the claim limits.
+	roleMail bool
 }
 
 // claimLocalPrekeys hands out one prekey per active device of a local
@@ -840,7 +736,7 @@ func (o *Office) shareOf(c claimant, device string) []shareKey {
 	if c.domain != "" {
 		return []shareKey{{o.ab.domainShares, keyedName(o.sec.memory, "domain-share", device, c.domain)}}
 	}
-	return []shareKey{{o.ab.writerShares, keyedName(o.sec.memory, "writer-share", device, o.personKey(c.writer))}}
+	return []shareKey{{o.ab.writerShares, keyedName(o.sec.memory, "writer-share", device, c.writer)}}
 }
 
 // allowOneTime takes a token from the device limiter and from every share
@@ -894,5 +790,6 @@ var (
 	errNoAddress     = errors.New("no such address")
 	errNoDevices     = errors.New("no active device")
 	errAddressClosed = errors.New("address closed")
+	errAddressMoved  = errors.New("address changed")
 	errStaleRecord   = errors.New("envelope sealed to devices that are not active")
 )

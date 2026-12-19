@@ -2,7 +2,6 @@ package pushgw
 
 import (
 	"bytes"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -70,7 +69,7 @@ func from(req *http.Request, ip string) *http.Request {
 	return req
 }
 
-// The review attack on the lookup pool: many addresses keep slow lookups
+// An attack on the lookup pool: many addresses keep slow lookups
 // of subdomains of one wildcard domain running. One registrable domain gets
 // one lookup at a time, so an office the gateway has never seen is still
 // looked up, and known offices need no lookup at all.
@@ -181,7 +180,7 @@ func TestGatewayFirstTimeLookupRate(t *testing.T) {
 	}
 }
 
-// The review attack on the subdomain rule: requests for random subdomains
+// An attack on the subdomain rule: requests for random subdomains
 // that have no post office must not lock out a real post office of the same
 // registrable domain that the gateway has not seen yet. Failures count per
 // connecting address, so only the address that keeps failing is refused.
@@ -221,7 +220,7 @@ func TestGatewayFailedSubdomainsLockOutOnlyTheirAddress(t *testing.T) {
 	}
 }
 
-// The review attack on the global rate of first-time lookups: one address
+// An attack on the global rate of first-time lookups: one address
 // names a new nonexistent registrable domain in every request, a burst and
 // then one a second, so that no failure counter ever trips. Its network
 // runs out of lookups after a few, and a new post office elsewhere is
@@ -579,7 +578,7 @@ func TestGatewayKeepsRecentlyUsedOfficeKeys(t *testing.T) {
 	}
 }
 
-// The review attack on the table of known keys: the subdomains of one
+// An attack on the table of known keys: the subdomains of one
 // registrable domain, each with a descriptor, fill it. One registrable
 // domain gets at most MaxOfficesPerDomain known keys; the rest of its
 // offices still work, with a lookup an hour, and other offices become
@@ -764,7 +763,7 @@ func (x *gwTest) knownOffices(n int, format string) []testOffice {
 	return out
 }
 
-// The review attack on the pool of known lookups: requests naming the
+// An attack on the pool of known lookups: requests naming the
 // attacker's own known offices, whose descriptors ran out and whose lookups
 // hang, from 8 addresses. Those lookups take 8 of the slots kept for known
 // offices; a known office whose descriptor ran out is looked up at once.
@@ -969,7 +968,7 @@ func hasKey(keys []dearpost.HybridPublicKey, k dearpost.HybridPublicKey) bool {
 	return slices.ContainsFunc(keys, k.Equal)
 }
 
-// The review attack on key changes: someone who controls the DNS or web
+// An attack on key changes: someone who controls the DNS or web
 // server of a known post office for a while publishes their own key and
 // signs with it. The gateway has to accept that key, which the domain
 // publishes, but it keeps accepting the office's own key, also across a
@@ -1190,7 +1189,7 @@ func (x *gwTest) revertTo(o testOffice) {
 	}
 }
 
-// The review case of a short hijack: two changes of key that the office
+// A short hijack: two changes of key that the office
 // undid by going back to its own key took the changes it may make for a
 // week, so it could not move to a new key, the prudent step after a
 // hijack. Going back undoes them: the new key is accepted at once. Taking
@@ -1235,7 +1234,7 @@ func TestGatewayRevertUndoesTheChanges(t *testing.T) {
 	}
 }
 
-// The review attack on past keys: a takeover soon after a real change made
+// An attack on past keys: a takeover soon after a real change made
 // two changes of its own and so pushed out the key the office had just
 // changed to and kept signing with, for the rest of the takeover. Its
 // second change is now refused, and the office's key stays accepted.
@@ -1305,7 +1304,7 @@ func TestKeepPastDropsTheLeastRecentlyUsed(t *testing.T) {
 	}
 }
 
-// The review attack on a real change of key: a takeover within keyOverlap
+// An attack on a real change of key: a takeover within keyOverlap
 // of it must not lock the office out of its new key, and when the domain
 // publishes that key again, the key of the takeover goes at once while the
 // key from before the real change stays for the rest of its week.
@@ -1390,39 +1389,28 @@ func TestKeyWarningsAreThrottledPerDomain(t *testing.T) {
 	}
 }
 
-// A store written by the version before key changes were kept gets the
-// new columns, and its keys load.
-func TestOfficeDBAddsColumns(t *testing.T) {
+// Keys saved come back as they were, past keys included.
+func TestOfficeDBKeepsKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "offices.db")
-	old, err := sql.Open("sqlite", "file:"+path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := old.Exec(`CREATE TABLE offices (domain TEXT PRIMARY KEY, key BLOB NOT NULL, valid_until INTEGER NOT NULL,
-		fetched INTEGER NOT NULL, last_used INTEGER NOT NULL) WITHOUT ROWID;
-		INSERT INTO offices VALUES ('a.example', x'0102', 10, 5, 7)`); err != nil {
-		t.Fatal(err)
-	}
-	old.Close()
 	db, err := OpenOfficeDB(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	got, err := db.LoadOffices()
-	if err != nil || len(got) != 1 || got[0].Past != nil || got[0].Since != 0 || got[0].FirstSeen != 0 || got[0].ProofOfName {
-		t.Fatalf("%+v %v", got, err)
-	}
 	b := StoredOffice{Domain: "b.example", Key: []byte{3}, ValidUntil: 20, Fetched: 6, LastUsed: 8, Since: 5,
 		Past: []StoredPastKey{{Key: []byte{4}, Since: 1, Ended: 5, Until: 99}}, FirstSeen: 4}
-	if err := db.SaveOffices([]StoredOffice{b}, nil); err != nil {
+	if err := db.SaveOffices([]StoredOffice{{Domain: "a.example", Key: []byte{1, 2}, ValidUntil: 10, Fetched: 5, LastUsed: 7}, b}, nil); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = db.LoadOffices()
-	if len(got) != 2 || !slices.ContainsFunc(got, func(o StoredOffice) bool {
+	db.Close()
+	if db, err = OpenOfficeDB(path); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	got, err := db.LoadOffices()
+	if err != nil || len(got) != 2 || !slices.ContainsFunc(got, func(o StoredOffice) bool {
 		return o.Domain == "b.example" && o.Since == 5 && o.FirstSeen == 4 && len(o.Past) == 1 && o.Past[0].Until == 99 && slices.Equal(o.Past[0].Key, []byte{4})
-	}) {
-		t.Fatalf("%+v", got)
+	}) || !slices.ContainsFunc(got, func(o StoredOffice) bool { return o.Domain == "a.example" && o.Past == nil && o.Since == 0 }) {
+		t.Fatalf("%+v, %v", got, err)
 	}
 }
 
@@ -1510,7 +1498,7 @@ func devToken(i byte) dearpost.PushToken {
 	return t
 }
 
-// The review attack on establishment: the three devices of one operator
+// An attack on establishment: the three devices of one operator
 // made every domain whose post office pushed to them established. A device
 // counts for the first registrable domain that reached it only, also for
 // its days, until that domain is forgotten.

@@ -382,35 +382,6 @@ func TestChargesKeepNoNames(t *testing.T) {
 	}
 }
 
-// Items stored before the charges existed are charged once, at the first
-// start after the upgrade.
-func TestUpgradeChargesStoredItems(t *testing.T) {
-	dir := t.TempDir()
-	clk := newClock()
-	s := openAt(t, dir, testArea, clk)
-	c := ChargeOf(1000)
-	q := Quota{SenderShare: 2 * c}
-	for range 2 {
-		put(t, s, envelope("a@a.test", 1000, clk.Now().Add(week)), q)
-	}
-	// As migration 0504 leaves a database with items and no charges.
-	if _, err := s.db.Exec(`DELETE FROM cache_charges; INSERT INTO cache_meta(key, value) VALUES ('charges_from_items', x'01')`); err != nil {
-		t.Fatal(err)
-	}
-	s.Close()
-	for range 2 {
-		s = openAt(t, dir, testArea, clk)
-		if full := fullErr(t, s.PutItem(ctx, envelope("a@a.test", 1000, clk.Now().Add(week)), [][]byte{dev1}, q)); full.Scope != ScopeSender {
-			t.Fatalf("stored items not charged: %+v", full)
-		}
-		if st, _ := s.Stats(ctx); st.Charged != 2*c {
-			t.Fatalf("charged %d, want %d (once)", st.Charged, 2*c)
-		}
-		checkInvariants(t, s)
-		s.Close()
-	}
-}
-
 // The senders of another post office are charged in remoteBuckets buckets
 // of its domain: a post office that names a new sender for every envelope
 // adds no charge rows beyond them. Rows per hour: the buckets, the domain

@@ -86,10 +86,11 @@ func (o *Office) ktUnavailable(w http.ResponseWriter, err error) {
 }
 
 // writeLocalLookup answers a lookup of one of our addresses with its proof
-// (section 16.7), or no-such-address with the proof of an empty index.
-func (o *Office) writeLocalLookup(w http.ResponseWriter, r *http.Request, address string, since uint64) {
+// (section 16.7), or no-such-address with the proof of an empty index. own
+// says that the person of the address asks (answeredGone).
+func (o *Office) writeLocalLookup(w http.ResponseWriter, r *http.Request, address string, since uint64, own bool) {
 	ctx := r.Context()
-	if o.answeredClosed(w, ctx, address) {
+	if o.answeredGone(w, ctx, address, since, own) {
 		return
 	}
 	rec, p, err := o.kt.proof(ctx, address, since)
@@ -106,11 +107,12 @@ func (o *Office) writeLocalLookup(w http.ResponseWriter, r *http.Request, addres
 
 // writeLocalClaim hands out prekeys of one of our addresses to c with the
 // proof of the record they belong to, within the claim limits of section
-// 13.5. The proof comes first, so that no one-time prekey is used up for
-// an answer that cannot be proven.
+// 13.5; a claim for role mail gets the last-resort prekeys, outside them
+// (section 12.10). The proof comes first, so that no one-time prekey is
+// used up for an answer that cannot be proven.
 func (o *Office) writeLocalClaim(w http.ResponseWriter, r *http.Request, address string, since uint64, c claimant) {
 	ctx := r.Context()
-	if o.answeredClosed(w, ctx, address) {
+	if o.answeredGone(w, ctx, address, since, false) {
 		return
 	}
 	rec, p, err := o.kt.proof(ctx, address, since)
@@ -122,13 +124,21 @@ func (o *Office) writeLocalClaim(w http.ResponseWriter, r *http.Request, address
 		writeCBOR(w, http.StatusNotFound, dearpost.ErrorResponse{Error: dearpost.ErrCodeNoSuchAddress, KTProof: p})
 		return
 	}
-	if !o.admitClaim(w, c.writer, address) {
+	recipient := o.person(ctx, address)
+	if !c.roleMail && !o.admitClaim(w, c.writer, recipient) {
 		return
 	}
 	anchor(r) // the prekeys handed out are a write
-	b, err := o.claimLocalPrekeys(ctx, address, c)
+	var b dearpost.PrekeyBundle
+	if c.roleMail {
+		var cur dearpost.AddressRecord
+		if cur, err = o.localRecord(ctx, address); err == nil {
+			b, err = o.lastResortBundle(ctx, cur)
+		}
+	} else if b, err = o.claimLocalPrekeys(ctx, address, c); err == nil {
+		o.handedOut(c.writer, recipient, b)
+	}
 	if err == nil {
-		o.handedOut(c.writer, address, b)
 		// The proof must be for the very record the prekeys come with. The
 		// record changed in between only if a device changed it just now.
 		for attempt := 0; rec.Version != b.Record.Version; attempt++ {
@@ -152,24 +162,7 @@ func (o *Office) writeLocalClaim(w http.ResponseWriter, r *http.Request, address
 		}
 		b.KTProof = p
 	}
-	o.writeBundle(w, r, address, b, err)
-}
-
-// answeredClosed answers 410 address-closed for an address closed when its
-// hosted domain passed to another owner (section 5.3), and reports
-// whether it did. A closed address keeps its leaf in the log, but it gets
-// no proof: senders are told it is closed, never that it does not exist.
-func (o *Office) answeredClosed(w http.ResponseWriter, ctx context.Context, address string) bool {
-	closed, err := o.addressClosed(ctx, address)
-	if err != nil {
-		o.internal(w, err)
-		return true
-	}
-	if closed.IsZero() {
-		return false
-	}
-	o.writeClosed(w, ctx, address)
-	return true
+	o.writeBundle(w, r, address, since, b, err)
 }
 
 // ----- client endpoints -----
@@ -177,8 +170,9 @@ func (o *Office) answeredClosed(w http.ResponseWriter, ctx context.Context, addr
 // authHistoryDevice accepts a request signed by a device listed in the
 // current record, revoked or not, or by a device removed from the address
 // less than 30 days ago (section 16.8): a device that was removed behind
-// the owner's back must still be able to see how. The work is one record,
-// one lookup and one signature.
+// the owner's back must still be able to see how. For an address the
+// person left, so does a device of the address they have now. The work is
+// one record, two lookups and one signature.
 func (o *Office) authHistoryDevice(r *http.Request, address string) ([]byte, error) {
 	now := o.cfg.Now()
 	ctx := r.Context()
@@ -186,7 +180,7 @@ func (o *Office) authHistoryDevice(r *http.Request, address string) ([]byte, err
 		// guardConn checked the signature and used up the nonce: a
 		// current device of an address. A former device is not one, so
 		// its request is checked below.
-		if ha.device.address != address || ha.p.Body(nil) != nil {
+		if ha.p.Body(nil) != nil || !o.samePerson(ctx, ha.device.address, address) {
 			return nil, errUnauthorized
 		}
 		return ha.device.deviceID, nil
@@ -217,13 +211,33 @@ func (o *Office) authHistoryDevice(r *http.Request, address string) ([]byte, err
 		return nil, err
 	} else if ok {
 		key = k
-	} else {
+	} else if key, ok, err = o.homeDeviceKey(ctx, id, address); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, errUnauthorized
 	}
 	if p.Verify(key) != nil || !o.nonces.use(p.Signer, p.Nonce, now, 2*dearpost.MaxClockSkew) {
 		return nil, errUnauthorized
 	}
 	return id, nil
+}
+
+// homeDeviceKey returns the key of a device of the address its person has
+// now, for a request about an address they left.
+func (o *Office) homeDeviceKey(ctx context.Context, id []byte, left string) (dearpost.HybridPublicKey, bool, error) {
+	cur, err := o.store.DeviceAddress(ctx, id)
+	if errors.Is(err, store.ErrNotFound) || err == nil && (cur == left || !o.samePerson(ctx, cur, left)) {
+		return dearpost.HybridPublicKey{}, false, nil
+	}
+	if err != nil {
+		return dearpost.HybridPublicKey{}, false, err
+	}
+	rec, err := o.storedRecord(ctx, cur)
+	if err != nil {
+		return dearpost.HybridPublicKey{}, false, err
+	}
+	c, ok := rec.Device(id)
+	return c.DeviceKey, ok, nil
 }
 
 func (o *Office) handleKTHistory(w http.ResponseWriter, r *http.Request) {
@@ -316,7 +330,7 @@ func (o *Office) serveKTLog(w http.ResponseWriter, r *http.Request, requester st
 	var resp dearpost.KTLogResponse
 	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
 	defer cancel()
-	if raw, ok := o.remoteRaw(w, r, ctx, log, outbound{method: http.MethodGet, path: "/v0/federation/kt/log/" + url.PathEscape(log), signer: o.cfg.Domains[0], limit: maxLookupAnswer}, &resp); ok {
+	if raw, ok := o.remoteRaw(w, r, ctx, log, outbound{method: http.MethodGet, path: "/v0/federation/kt/log/" + url.PathEscape(log), signer: o.cfg.Domains[0], limit: maxLookupAnswer, lookup: true}, &resp); ok {
 		writeRaw(w, http.StatusOK, raw)
 	}
 }
@@ -359,7 +373,7 @@ func (o *Office) serveKTHeads(w http.ResponseWriter, r *http.Request, requester 
 	var resp dearpost.KTHeadsResponse
 	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
 	defer cancel()
-	if raw, ok := o.remoteRaw(w, r, ctx, log, outbound{method: http.MethodGet, path: "/v0/federation/kt/log/" + url.PathEscape(log) + "/heads?" + q.Encode(), signer: o.cfg.Domains[0], limit: maxLookupAnswer}, &resp); ok {
+	if raw, ok := o.remoteRaw(w, r, ctx, log, outbound{method: http.MethodGet, path: "/v0/federation/kt/log/" + url.PathEscape(log) + "/heads?" + q.Encode(), signer: o.cfg.Domains[0], limit: maxLookupAnswer, lookup: true}, &resp); ok {
 		writeRaw(w, http.StatusOK, raw)
 	}
 }
@@ -485,7 +499,7 @@ func (o *Office) handleFedKTCosign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.ContentLength > ktMaxUpdateBody {
-		writeErr(w, http.StatusRequestEntityTooLarge, dearpost.ErrCodeBadRequest, "body too large")
+		writeErr(w, http.StatusRequestEntityTooLarge, dearpost.ErrCodeTooLarge, "body too large")
 		return
 	}
 	// Requests that fail authentication are limited per network, in memory
@@ -506,14 +520,11 @@ func (o *Office) handleFedKTCosign(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var err error
-		domain, err = o.verifyOffice(r.Context(), p)
-		switch {
-		case errors.Is(err, errUnauthorized):
-			writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
-			return
-		case err != nil:
-			o.kt.cosignFailures.refund(client)
-			o.internal(w, err)
+		if domain, err = o.verifyOffice(r.Context(), p); err != nil {
+			if !errors.Is(err, errUnauthorized) {
+				o.kt.cosignFailures.refund(client)
+			}
+			o.authFailed(w, err)
 			return
 		}
 		o.kt.cosignFailures.refund(client)

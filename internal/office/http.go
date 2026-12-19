@@ -34,6 +34,9 @@ func (o *Office) Handler() http.Handler {
 	mux.HandleFunc("POST /v0/domains/{domain}/verify", o.handleVerifyDomain)
 	mux.HandleFunc("POST /v0/domains/{domain}/grants", o.handleGrant)
 	mux.HandleFunc("POST /v0/domains/{domain}/remove", o.handleRemoveDomain)
+	mux.HandleFunc("POST "+dearpost.PathAddressChange, o.handleChange)
+	mux.HandleFunc("POST "+dearpost.PathAddressDelete, o.handleDelete)
+	mux.HandleFunc("POST "+dearpost.PathDeletionCancel, o.handleDeleteCancel)
 	mux.HandleFunc("GET /v0/address/{address}", o.handleLookup)
 	mux.HandleFunc("POST /v0/address/{address}", o.handleLookup)
 	mux.HandleFunc("POST /v0/address/{address}/prekeys", o.handleClaim)
@@ -218,7 +221,7 @@ func (o *Office) requestCaps(r *http.Request) ([]capKey, *headAuth, string) {
 		switch {
 		case ha != nil && ha.device != nil:
 			id := string(ha.device.deviceID)
-			return []capKey{{&o.requests, "d:" + id, deviceRequests}, {&o.requests, "a:" + ha.device.address, addressRequests}},
+			return []capKey{{&o.requests, "d:" + id, deviceRequests}, {&o.requests, "a:" + ha.device.person, addressRequests}},
 				ha, "too many requests from your device at once"
 		case ha != nil:
 			return []capKey{{&o.requests, "o:" + registrable(ha.domain), 4 * n}},
@@ -439,16 +442,26 @@ func (o *Office) internal(w http.ResponseWriter, err error) {
 // ----- authentication -----
 
 type deviceAuth struct {
-	address  string
+	address string
+	// person is the name everything counted for or held for the person is
+	// kept under (person.go): the address, unless it changed.
+	person   string
 	deviceID []byte
 	cert     dearpost.DeviceCertificate
 	record   dearpost.AddressRecord
 	// onHold is set for a device of the new identity of a rebind whose
 	// hold has not ended (PROTOCOL.md, section 6.7).
 	onHold bool
+	// waiting is set for a device whose active_from has not come, by the
+	// office's clock with MaxClockSkew for the device's (section 6.5).
+	waiting bool
 	// closed is when the address was closed (PROTOCOL.md, section 5.3);
 	// deviceAllowed refuses such a device all but a move pointer.
 	closed time.Time
+	// away is set for a device of a person who moved to another post
+	// office (section 6.8): it takes what still waits for it, and little
+	// else (allowedAway).
+	away bool
 }
 
 var errUnauthorized = errors.New("unauthorized")
@@ -478,7 +491,22 @@ func (o *Office) signingDevice(ctx context.Context, p *dearpost.ParsedRequestAut
 	addr, err := o.store.DeviceAddress(ctx, id)
 	switch {
 	case err == nil:
-		rec, err := o.storedRecord(ctx, addr)
+		row, rec, err := o.storedAddress(ctx, addr)
+		if err == nil && row.Left() || errors.Is(err, store.ErrNotFound) {
+			// Either the person changed the address between the two reads,
+			// or they moved to another post office.
+			cur, derr := o.store.DeviceAddress(ctx, id)
+			if errors.Is(derr, store.ErrNotFound) {
+				return nil, errUnauthorized
+			}
+			if derr != nil {
+				return nil, derr
+			}
+			if cur != addr {
+				addr = cur
+				row, rec, err = o.storedAddress(ctx, addr)
+			}
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, errUnauthorized
 		}
@@ -489,17 +517,17 @@ func (o *Office) signingDevice(ctx context.Context, p *dearpost.ParsedRequestAut
 		if !ok {
 			return nil, errUnauthorized
 		}
-		return &deviceAuth{address: addr, deviceID: id, cert: c, record: rec, onHold: rec.OnHold(id, now)}, nil
+		return &deviceAuth{address: addr, person: row.Person, deviceID: id, cert: c, record: rec, onHold: rec.OnHold(id, now), waiting: notActive(c, now), away: row.Left()}, nil
 	case errors.Is(err, store.ErrNotFound) && pending != nil:
 		c, ok := pending.Device(id)
 		if !ok || pending.IsRevoked(id) {
 			return nil, errUnauthorized
 		}
-		rec, err := o.storedRecord(ctx, pending.Address)
+		row, rec, err := o.storedAddress(ctx, pending.Address)
 		if err != nil {
 			return nil, errUnauthorized
 		}
-		return &deviceAuth{address: pending.Address, deviceID: id, cert: c, record: rec}, nil
+		return &deviceAuth{address: pending.Address, person: row.Person, deviceID: id, cert: c, record: rec, waiting: notActive(c, now), away: row.Left()}, nil
 	case errors.Is(err, store.ErrNotFound):
 		return nil, errUnauthorized
 	default:
@@ -529,16 +557,39 @@ func (o *Office) verifyDevice(ctx context.Context, p *dearpost.ParsedRequestAuth
 
 // deviceAllowed answers a device that may not make this request: one of a
 // closed address (410 address-closed; only POST /v0/move is left to it),
-// and one on hold during a rebind, which may only prepare itself.
+// and one that is not active yet, on hold during a rebind or waiting for
+// its active_from, which may only prepare itself (allowedInactive).
 func (o *Office) deviceAllowed(w http.ResponseWriter, r *http.Request, a *deviceAuth) bool {
-	if !o.refuseClosed(w, r, a) {
+	if !o.refuseClosed(w, r, a) || !o.refuseAway(w, r, a) {
 		return false
 	}
-	if a.onHold && !allowedOnHold(r, a) {
+	switch {
+	case allowedInactive(r, a):
+	case a.onHold:
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "this device becomes active when the rebind hold ends")
+		return false
+	case a.waiting:
+		writeWaiting(w, a.cert)
 		return false
 	}
 	return true
+}
+
+// notActive reports whether a device is not active yet: its active_from
+// is more than MaxClockSkew ahead of the office's clock (section 6.5).
+func notActive(c dearpost.DeviceCertificate, now time.Time) bool {
+	return c.ActiveFrom > uint64(now.Add(dearpost.MaxClockSkew).Unix())
+}
+
+// writeWaiting refuses a request of a device that is not active yet with
+// device-waiting and the device's active_from, which the app shows as the
+// time its letters start to leave.
+func writeWaiting(w http.ResponseWriter, c dearpost.DeviceCertificate) {
+	writeCBOR(w, http.StatusForbidden, dearpost.ErrorResponse{
+		Error:      dearpost.ErrCodeDeviceWaiting,
+		Message:    "this device is not active yet; it acts for the address from active_from, or once another device confirms it",
+		ActiveFrom: c.ActiveFrom,
+	})
 }
 
 func (o *Office) requireDevice(w http.ResponseWriter, r *http.Request, body []byte) *deviceAuth {
@@ -572,14 +623,57 @@ func (o *Office) refuseClosed(w http.ResponseWriter, r *http.Request, a *deviceA
 	return true
 }
 
-// allowedOnHold lists what a device on hold may do: prepare prekeys and
-// push, read its own record, and keep its (empty) inbox open.
-func allowedOnHold(r *http.Request, a *deviceAuth) bool {
+// refuseAway answers 410 address-moved, as to anyone who knows the
+// address, to a device of a person who moved to another post office, for
+// anything but what allowedAway lists.
+func (o *Office) refuseAway(w http.ResponseWriter, r *http.Request, a *deviceAuth) bool {
+	if a.away && !allowedAway(r) {
+		o.writeMoved(w, r.Context(), a.address, 0)
+		return false
+	}
+	return true
+}
+
+// allowedAway lists what the devices of a person who moved to another post
+// office may still do here until they are forgotten (section 6.8): take
+// and acknowledge what waits for them, read the key history, and say what
+// becomes of the addresses left here.
+func allowedAway(r *http.Request) bool {
 	switch r.Method + " " + r.URL.Path {
-	case "POST /v0/prekeys", "POST /v0/push", "POST /v0/push/remove", "GET /v0/push/gateways", "GET /v0/inbox", "POST /v0/inbox/ack", "GET /v0/stream":
+	case "GET /v0/inbox", "POST /v0/inbox/ack", "GET /v0/stream",
+		"POST " + dearpost.PathMove, "POST " + dearpost.PathAddressDelete, "POST " + dearpost.PathDeletionCancel,
+		// The answer to a change that was lost (change.go).
+		"POST " + dearpost.PathAddressChange:
 		return true
 	}
-	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v0/address/") {
+	return r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/v0/items/") || strings.HasPrefix(r.URL.Path, "/v0/kt/"))
+}
+
+// allowedInactive lists what a device that is not active yet may do, on
+// hold during a rebind or waiting for its active_from (PROTOCOL.md,
+// section 6.5): prepare its prekeys and push, read its own record and the
+// key transparency log, and keep its inbox open, which holds nothing for
+// it until it is active. Whatever acts in the person's name is refused:
+// envelopes and uploads, prekey claims and lookups of other addresses,
+// blocks and reports, settings, domains and grants, changing, deleting or
+// moving the address, and cancelling a rebind (which the identity key
+// still can). Its record changes are refused in handleUpdateRecord.
+func allowedInactive(r *http.Request, a *deviceAuth) bool {
+	if !a.onHold && !a.waiting {
+		return true
+	}
+	switch r.Method + " " + r.URL.Path {
+	case "POST /v0/prekeys", "POST /v0/prekeys/replace", "POST /v0/push", "POST /v0/push/remove", "GET /v0/push/gateways",
+		"GET /v0/inbox", "POST /v0/inbox/ack", "GET /v0/stream":
+		return true
+	}
+	if r.Method != http.MethodGet {
+		return false
+	}
+	if strings.HasPrefix(r.URL.Path, "/v0/items/") || strings.HasPrefix(r.URL.Path, "/v0/kt/") {
+		return true
+	}
+	if strings.HasPrefix(r.URL.Path, "/v0/address/") {
 		addr, err := dearpost.NormalizeAddress(r.PathValue("address"))
 		return err == nil && addr == a.address
 	}
@@ -615,13 +709,15 @@ func (o *Office) verifyOffice(ctx context.Context, p *dearpost.ParsedRequestAuth
 			return "", errUnauthorized
 		}
 	}
+	if err := o.domainKeyCounts(ctx, domain, d, o.resolver.fetchedAt(domain, d)); err != nil {
+		return "", err
+	}
 	ok, err := o.store.PinDomainKey(ctx, domain, d.DomainKey.Fingerprint(), now)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
-		o.log.Warn("domain key changed; refusing until the operator confirms", "domain", domain)
-		return "", errUnauthorized
+		return "", errKeyWaits // the key changed while the request was checked
 	}
 	if !o.nonces.use("office:"+domain, p.Nonce, now, 2*dearpost.MaxClockSkew) {
 		return "", errUnauthorized

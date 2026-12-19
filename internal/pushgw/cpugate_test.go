@@ -263,10 +263,10 @@ func TestCPUGateCancel(t *testing.T) {
 // of handshakes from others: against 8,000 clients replaying their hellos
 // from 1, 256 or 2,048 networks, with 1 or 4 places to compute, it waits
 // for a few places granted to others, and under 50 ms in all at the gate,
-// both at the 99th percentile. The review found a gate that served
-// handshakes first come, first served, keeping them waiting 0.2 to 3.6 s;
-// plain turns among networks kept them waiting 0.2 to 1.7 s, for 500 to
-// 4,000 places granted to others.
+// both at the 99th percentile. A gate that serves handshakes first come,
+// first served keeps them waiting 0.2 to 3.6 s; plain turns among networks
+// keep them waiting 0.2 to 1.7 s, for 500 to 4,000 places granted to
+// others.
 //
 // The whole handshake's time is logged, not checked: on a machine loaded
 // by other work it follows the scheduling of the test's own goroutines,
@@ -315,10 +315,10 @@ func (r floodResult) String() string {
 		r.places, r.nets, r.p50.Round(time.Microsecond), r.p99.Round(time.Microsecond), r.failed, r.gate99.Round(time.Microsecond), r.waits, r.turns99, r.most, r.rate)
 }
 
-// A client that sends its hello a byte at a time waits for a place for each
-// read in its class, not ahead of everyone: the review found the honest
-// handshakes waiting 4.5 to 9 s behind 8 such clients per network when
-// every read of a started handshake came first.
+// A client that sends its hello a byte at a time waits for a place for
+// each read in its class, not ahead of everyone: when every read of a
+// started handshake came first, honest handshakes waited 4.5 to 9 s behind
+// 8 such clients per network.
 func TestListenerHandshakeUnderDribble(t *testing.T) {
 	if raceEnabled || testing.Short() {
 		t.Skip("floods the listener: not with the race detector or -short")

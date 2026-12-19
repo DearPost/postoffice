@@ -20,16 +20,7 @@ import (
 // SHA-256 of each applied migration is kept, and the store refuses to open
 // a database where an applied migration differs from the code's. A binary
 // also refuses a database that has a migration it does not know: a newer
-// version wrote it, and this one would read its tables wrongly. Of the
-// migrations applied before checksums were kept, only 0001_initial, the
-// one released then, gets the code's checksum on first sight; for any
-// other the store cannot tell which version was applied, so it refuses to
-// open the database rather than take the code's checksum for it and hide
-// a difference for good.
-
-// releasedBeforeChecksums is the one migration released before checksums
-// were kept.
-const releasedBeforeChecksums = "0001_initial"
+// version wrote it, and this one would read its tables wrongly.
 
 type migration struct {
 	name string
@@ -51,15 +42,6 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied INTEGER NOT NULL, checksum BLOB)`); err != nil {
 		return fmt.Errorf("store: migrations table: %w", err)
 	}
-	var has int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('schema_migrations') WHERE name = 'checksum'`).Scan(&has); err != nil {
-		return fmt.Errorf("store: migrations table: %w", err)
-	}
-	if has == 0 {
-		if _, err := db.ExecContext(ctx, `ALTER TABLE schema_migrations ADD COLUMN checksum BLOB`); err != nil {
-			return fmt.Errorf("store: migrations table: %w", err)
-		}
-	}
 	if err := refuseUnknown(ctx, db); err != nil {
 		return err
 	}
@@ -74,15 +56,6 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		var applied []byte
 		err = tx.QueryRowContext(ctx, `SELECT COALESCE(checksum, x'') FROM schema_migrations WHERE name = ?`, m.name).Scan(&applied)
 		switch {
-		case err == nil && len(applied) == 0 && m.name != releasedBeforeChecksums:
-			tx.Rollback()
-			return fmt.Errorf("store: migration %s was applied by a build from before checksums were kept, so whether it is the version in this build cannot be told; it was never released: move this data directory aside and start with an empty one", m.name)
-		case err == nil && len(applied) == 0:
-			// Applied before checksums were kept.
-			if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET checksum = ? WHERE name = ?`, sum[:], m.name); err != nil {
-				tx.Rollback()
-				return err
-			}
 		case err == nil && !bytes.Equal(applied, sum[:]):
 			tx.Rollback()
 			return fmt.Errorf("store: migration %s differs from the one applied to this database; a released migration must never change", m.name)

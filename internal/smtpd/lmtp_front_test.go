@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// Regression (S5): senders Postfix accepts with strict_rfc821_envelopes=no
+// Regression: senders Postfix accepts with strict_rfc821_envelopes=no
 // did not parse, and a parse failure at LMTP MAIL is a refusal and so a
 // bounce. ParseSender never fails: what does not parse is kept opaque,
 // with the domain after its last "@".
@@ -33,7 +33,7 @@ func TestParseSender(t *testing.T) {
 			t.Errorf("%q: %+v", c.in, p)
 		}
 	}
-	// The senders of the review probe: none fails, and each keeps the
+	// None of these senders fails, and each keeps the
 	// domain after its last "@".
 	for _, s := range []string{
 		"user@exa_mple.com", "user@domain.", "user@localhost", `"a b"@x.com`, `"a..b"@x.com`,
@@ -53,7 +53,7 @@ func TestParseSender(t *testing.T) {
 	}
 }
 
-// Regression (S4, S5): over LMTP a bare CR is read as Postfix reads it,
+// Regression: over LMTP a bare CR is read as Postfix reads it,
 // not refused, and a sender Postfix accepted is never refused at MAIL. A bare LF, which Postfix never sends, still drops the
 // message; over SMTP both are refused as before.
 func TestLMTPTakesWhatTheFrontAccepted(t *testing.T) {
@@ -112,7 +112,7 @@ func (b *unkeptBackend) Unkept(_ context.Context, t *Transaction, head []byte, w
 	return repeat(Discarded(why), len(t.Rcpts))
 }
 
-// Regression (N5): over LMTP a message the server could not keep in memory
+// Regression: over LMTP a message the server could not keep in memory
 // was deferred forever. A backend that implements UnkeptBackend decides on
 // it from the start of the message.
 func TestLMTPUnkept(t *testing.T) {
@@ -136,7 +136,7 @@ func TestLMTPUnkept(t *testing.T) {
 	}
 }
 
-// Regression (N6): milter packets were read into memory outside the
+// Regression: milter packets were read into memory outside the
 // budget; body chunks need none, and other large packets take it from the
 // budget or are skipped, leaving the message undecided.
 func TestMilterPacketsWithinBudget(t *testing.T) {

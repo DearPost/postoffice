@@ -816,6 +816,62 @@ func (s *Store) KTStart(ctx context.Context, m KTMeta, genesis KTHead) error {
 	})
 }
 
+// KTResign replaces the log's own signatures that are kept, after a change
+// of the domain key that the old one signed (PROTOCOL.md, section 16.12):
+// head signs a stored head again, and update one in its encoded update.
+// Nothing else of the log changes.
+func (s *Store) KTResign(ctx context.Context, head func(KTMeta, KTHead) ([]byte, error), update func([]byte) ([]byte, error)) error {
+	return s.durableTx(ctx, func(tx *sql.Tx) error {
+		m, err := ktMeta(ctx, tx)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT epoch, time, size, root, prev, chain FROM kt_heads WHERE sig IS NOT NULL`)
+		if err != nil {
+			return err
+		}
+		var heads []KTHead
+		for rows.Next() {
+			var h KTHead
+			if err := rows.Scan(&h.Epoch, &h.Time, &h.Size, &h.Root, &h.Prev, &h.Chain); err != nil {
+				rows.Close()
+				return err
+			}
+			heads = append(heads, h)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, h := range heads {
+			sig, err := head(m, h)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE kt_heads SET sig = ? WHERE epoch = ?`, sig, h.Epoch); err != nil {
+				return err
+			}
+		}
+		// One at a time: an update may take megabytes.
+		for epoch := int64(-1); ; {
+			var data []byte
+			err := tx.QueryRowContext(ctx, `SELECT epoch, data FROM kt_updates WHERE epoch > ? ORDER BY epoch LIMIT 1`, epoch).Scan(&epoch, &data)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if data, err = update(data); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE kt_updates SET data = ? WHERE epoch = ?`, data, epoch); err != nil {
+				return err
+			}
+		}
+	})
+}
+
 func insertHead(ctx context.Context, q querier, h KTHead) error {
 	_, err := q.ExecContext(ctx, `INSERT INTO kt_heads(epoch, time, size, root, prev, chain, sig, cosigs) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		h.Epoch, h.Time, h.Size, h.Root, h.Prev, h.Chain, h.Sig, h.Cosigs)

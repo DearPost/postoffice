@@ -15,14 +15,15 @@ import (
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
-const grantUsage = "usage: postoffice grant-name NAME[@DOMAIN] [-for 10m] [-data DIR] [-domains LIST]"
+const grantUsage = "usage: postoffice grant-name NAME[@DOMAIN] [-for 10m] [-data DIR] [-domains LIST] [-register-base URL]"
 
 // maxNameGrant is the longest an operator's grant of a name may last.
 const maxNameGrant = 7 * 24 * time.Hour
 
-// registerLink is the app's link for registering an address. The name and
-// the code go in the fragment, which browsers never send to a web server,
-// so neither shows up in a server's log.
+// registerLink is the DearPost app's link for registering an address, the
+// default of -register-base. The name and the code go in the fragment,
+// which browsers never send to a web server, so neither shows up in a
+// server's log.
 const registerLink = "https://dearpost.app/register"
 
 // grantName runs "postoffice grant-name": it prints a one-time code, and a
@@ -30,9 +31,11 @@ const registerLink = "https://dearpost.app/register"
 // the address NAME@DOMAIN carrying the code pass the reserved file, until
 // the grant expires (README, "How a listed person gets their own
 // address"). Service names the operator may need, such as postoffice, can
-// be granted too; the other public name rules still apply. A NAME without a domain is
-// on the first of -domains. It writes to the database of the office in
-// -data, which may be running.
+// be granted too; the other public name rules still apply. At a post
+// office whose registration is closed the grant is what lets the person
+// register at all, without a sign-in or an attestation. A NAME without a
+// domain is on the first of -domains. It writes to the database of the
+// office in -data, which may be running.
 func grantName(args []string, getenv func(string) string, out io.Writer, now time.Time) error {
 	fs := flag.NewFlagSet("grant-name", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -45,6 +48,7 @@ func grantName(args []string, getenv func(string) string, out io.Writer, now tim
 	data := fs.String("data", env("DEARPOST_DATA", "/var/lib/dearpost"), "data directory of the post office")
 	domains := fs.String("domains", env("DEARPOST_DOMAINS", ""), "domains the post office serves")
 	d := fs.Duration("for", 10*time.Minute, "how long the grant lasts")
+	base := fs.String("register-base", env("DEARPOST_REGISTER_BASE", registerLink), "link that opens registration in your app")
 	// Flags may come before or after the name.
 	var names []string
 	for rest := args; ; {
@@ -62,6 +66,9 @@ func grantName(args []string, getenv func(string) string, out io.Writer, now tim
 	}
 	if *d <= 0 || *d > maxNameGrant {
 		return fmt.Errorf("-for must be more than 0 and at most %v", maxNameGrant)
+	}
+	if *base == "" || strings.Contains(*base, "#") {
+		return errors.New("-register-base must be a link without #: the address and the code go after it")
 	}
 	var served []string
 	for _, s := range strings.Split(*domains, ",") {
@@ -88,8 +95,8 @@ func grantName(args []string, getenv func(string) string, out io.Writer, now tim
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Until %s the next registration of %s that carries this code passes the reserved file and the service names an operator may give out, once; the other public name rules still apply. A new grant of the name voids this one.\n\n", until.UTC().Format(time.RFC3339), addr)
+	fmt.Fprintf(out, "Until %s the next registration of %s that carries this code passes the reserved file and the service names an operator may give out, once; the other public name rules still apply. With -registration closed it is the only way in, and needs neither a sign-in nor an app check. A new grant of the name voids this one.\n\n", until.UTC().Format(time.RFC3339), addr)
 	fmt.Fprintf(out, "Code: %s\n", dearpost.B64(code))
-	fmt.Fprintf(out, "Link: %s#name=%s&grant=%s\n", registerLink, url.QueryEscape(addr), dearpost.B64(code))
+	fmt.Fprintf(out, "Link: %s#name=%s&grant=%s\n", *base, url.QueryEscape(addr), dearpost.B64(code))
 	return nil
 }

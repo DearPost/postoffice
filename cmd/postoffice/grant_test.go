@@ -25,7 +25,7 @@ type grantOutput struct {
 	code, linkName, linkCode string
 }
 
-func parseGrantOutput(t *testing.T, out string) grantOutput {
+func parseGrantOutput(t *testing.T, out, base string) grantOutput {
 	t.Helper()
 	var g grantOutput
 	for _, line := range strings.Split(out, "\n") {
@@ -37,7 +37,7 @@ func parseGrantOutput(t *testing.T, out string) grantOutput {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if u.Scheme+"://"+u.Host+u.Path != registerLink || u.RawQuery != "" {
+			if u.Scheme+"://"+u.Host+u.Path != base || u.RawQuery != "" {
 				t.Fatalf("link %q", line)
 			}
 			// The name and the code are in the fragment only.
@@ -91,7 +91,7 @@ func TestGrantName(t *testing.T) {
 	if err := grantName([]string{"Marta.Kolar", "-for", "2h", "-data", dir}, env, &out, now); err != nil {
 		t.Fatal(err)
 	}
-	first := parseGrantOutput(t, out.String())
+	first := parseGrantOutput(t, out.String(), registerLink)
 	if first.linkName != "marta.kolar@example.org" || !strings.Contains(out.String(), "2027-01-15T10:00:00Z") {
 		t.Fatalf("output %q", out.String())
 	}
@@ -100,9 +100,26 @@ func TestGrantName(t *testing.T) {
 	if err := grantName([]string{"-data", dir, "marta.kolar@example.org"}, env, &out, now); err != nil {
 		t.Fatal(err)
 	}
-	if again := parseGrantOutput(t, out.String()); again.code == first.code {
+	if again := parseGrantOutput(t, out.String(), registerLink); again.code == first.code {
 		t.Fatal("the same code twice")
 	}
+	// The link of another app, by flag or environment.
+	const own = "https://app.example.org/join"
+	out.Reset()
+	if err := grantName([]string{"-data", dir, "-register-base", own, "marta.kolar@example.org"}, env, &out, now); err != nil {
+		t.Fatal(err)
+	}
+	parseGrantOutput(t, out.String(), own)
+	out.Reset()
+	if err := grantName([]string{"-data", dir, "marta.kolar@example.org"}, func(k string) string {
+		if k == "DEARPOST_REGISTER_BASE" {
+			return own
+		}
+		return env(k)
+	}, &out, now); err != nil {
+		t.Fatal(err)
+	}
+	parseGrantOutput(t, out.String(), own)
 	for _, c := range []struct {
 		args []string
 		env  func(string) string
@@ -117,6 +134,7 @@ func TestGrantName(t *testing.T) {
 		{[]string{"marta.kolar@other.test"}, env, "not one of -domains"},
 		{[]string{"marta kolar@example.org"}, env, "not an address"},
 		{[]string{"boris.novak@example.org"}, env, "already issued"},
+		{[]string{"-register-base", own + "#x", "marta.kolar"}, env, "without #"},
 	} {
 		if err := grantName(append(c.args, "-data", dir), c.env, io.Discard, now); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%q: %v", c.args, err)

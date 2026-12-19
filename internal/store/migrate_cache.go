@@ -41,6 +41,7 @@ func init() {
 	register("0505_cache_repeats", schemaCacheRepeats)
 	register("0506_cache_names", schemaCacheNames)
 	register("0507_cache_live", schemaCacheLive)
+	register("0508_cache_marks", schemaCacheMarks)
 }
 
 const schemaCacheArea = `
@@ -370,4 +371,11 @@ CREATE TABLE cache_live (
 	until INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX cache_live_until ON cache_live(until);
+`
+
+// 0508: what 0503 and 0504 leave for a program that converts older rows
+// goes: there are none.
+const schemaCacheMarks = `
+DROP TABLE IF EXISTS uploads_done;
+DELETE FROM cache_meta WHERE key IN ('charges_from_items', 'charge_key');
 `

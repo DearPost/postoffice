@@ -1,6 +1,7 @@
 package office
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -226,6 +227,10 @@ func (r *recursiveDNS) cached(name, value string) bool {
 	return false
 }
 
+// typeDNSKEY is the DNSKEY record type (RFC 4034), which dnsmessage
+// does not name.
+const typeDNSKEY = dnsmessage.Type(48)
+
 func (r *recursiveDNS) reply(query []byte) []byte {
 	var m dnsmessage.Message
 	if err := m.Unpack(query); err != nil || len(m.Questions) != 1 {
@@ -264,6 +269,16 @@ func (r *recursiveDNS) reply(query []byte) []byte {
 		h.AuthenticData = true
 		return finish(h, func(b *dnsmessage.Builder) {
 			b.SOAResource(dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Type: dnsmessage.TypeSOA, Class: dnsmessage.ClassINET, TTL: ttl(capped(24 * time.Hour))}, soa)
+		})
+	case name == "" && q.Type == typeDNSKEY:
+		// The root zone's keys, which the probe asks for first: a key
+		// signing key and a zone signing key (RFC 4034, section 2).
+		h.AuthenticData = true
+		return finish(h, func(b *dnsmessage.Builder) {
+			for _, flags := range []byte{1, 0} {
+				key := append([]byte{1, flags, 3, 8}, bytes.Repeat([]byte{flags + 7}, 32)...)
+				b.UnknownResource(dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("."), Type: typeDNSKEY, Class: dnsmessage.ClassINET, TTL: ttl(capped(48 * time.Hour))}, dnsmessage.UnknownResource{Type: typeDNSKEY, Data: key})
+			}
 		})
 	case strings.HasPrefix(name, "dearpost-probe-"):
 		// The probe's name that does not exist, answered from the root.

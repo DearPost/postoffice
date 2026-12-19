@@ -458,7 +458,7 @@ func clientMain(args []string) int {
 		fmt.Println("last resort:", err)
 		return 1
 	}
-	key, err := c.OfficeKey(ctx)
+	keys, err := c.OfficeKeys(ctx)
 	if err != nil {
 		fmt.Println("office key:", err)
 		return 1
@@ -477,7 +477,7 @@ func clientMain(args []string) int {
 			if it.Envelope == nil {
 				continue
 			}
-			if m, err := d.OpenOldEmail(*it.Envelope, key); err != nil {
+			if m, err := d.OpenOldEmail(*it.Envelope, keys[0]); err != nil {
 				fmt.Println("open:", err)
 			} else if !m.Undelivered {
 				b, _ := json.Marshal(read(m.Message))

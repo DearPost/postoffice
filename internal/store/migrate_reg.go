@@ -5,6 +5,7 @@ package store
 // Attest keys, rebinds on hold, domains hosted for their owners.
 func init() {
 	register("0300_registration", schemaRegistration)
+	register("0301_registration_meta", `DROP TABLE reg_meta;`) // nothing uses it
 }
 
 const schemaRegistration = `

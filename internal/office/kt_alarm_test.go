@@ -382,7 +382,7 @@ func TestKTFirstCheckLate(t *testing.T) {
 			keep = append(keep, d)
 		}
 	}
-	next, _ := dearpost.NewRecord(phone.Device.Identity, cur.Address, cur.Version+1, keep, nil) // version 4
+	next, _ := dearpost.NewRecord(phone.Device.Identity, cur.Address, cur.Version+1, keep, [][]byte{x.ID}) // version 4
 	if err := phone.UpdateRecord(ctx, next); err != nil {
 		t.Fatal(err)
 	}

@@ -466,7 +466,12 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 	case exists && bytes.Equal(stored, encoded):
 		return rec, nil
 	case o.cfg.Registration == RegistrationClosed:
-		return dearpost.AddressRecord{}, refuse(http.StatusForbidden, dearpost.ErrCodeForbidden, "registration is closed")
+		// A closed office lets in only the person its operator vouches for
+		// with a grant of exactly this address; it is checked before the
+		// signatures, so that requests without one cost a read at most.
+		if e := o.closedGrant(ctx, rec.Address, req.Grant, now); e != nil {
+			return dearpost.AddressRecord{}, e
+		}
 	}
 	if err := rec.Verify(); err != nil {
 		return dearpost.AddressRecord{}, refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
@@ -506,9 +511,6 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 	keys, err := o.checkFirstPrekeys(req.Prekeys, dev)
 	if err != nil {
 		return dearpost.AddressRecord{}, refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
-	}
-	if !o.skeletonsReady.Load() {
-		return dearpost.AddressRecord{}, &apiError{status: http.StatusServiceUnavailable, code: dearpost.ErrCodeUnavailable, msg: "the post office is starting; retry in a minute", retry: time.Minute}
 	}
 
 	// Until the request is attested, only the public rules refuse a name:
@@ -765,7 +767,9 @@ func (o *Office) nameFree(ctx context.Context, reg *store.Registration, own bool
 		// Compared all the same, so the time does not tell a grant.
 		stored = make([]byte, len(g.Code))
 	}
-	if hmac.Equal(stored, g.Code) && len(code) > 0 && listed {
+	// A matching grant is used up whether or not the name is kept: at a
+	// closed post office it is what lets the person in at all.
+	if hmac.Equal(stored, g.Code) && len(code) > 0 {
 		listed, reg.NameGrant = false, &g
 	}
 	issued, err := o.store.NameIssued(ctx, reg.NameHash)
@@ -779,6 +783,29 @@ func (o *Office) nameFree(ctx context.Context, reg *store.Registration, own bool
 	return !listed && !issued && !lookalike, nil
 }
 
+// closedGrant lets a register request in at a closed post office: it must
+// carry the code of the operator's open grant of exactly its address, on
+// one of the office's own domains (PROTOCOL.md, section 9.1). The grant is
+// used up when the address is stored (nameFree, store.Register), so a
+// second request with the same code is refused like one without. Without
+// a valid grant every request gets the same answer, whatever the address.
+func (o *Office) closedGrant(ctx context.Context, address string, code []byte, now time.Time) *apiError {
+	closed := refuse(http.StatusForbidden, dearpost.ErrCodeForbidden, "registration is closed; it needs the operator's grant of the address")
+	_, domain := dearpost.SplitAddress(address)
+	if len(code) != nameGrantSize || !o.isOwnDomain(domain) {
+		return closed
+	}
+	g := o.secrets.nameGrant(address, code)
+	stored, err := o.store.NameGrantCode(ctx, g.Name, now)
+	if err != nil {
+		return internalError(o, err)
+	}
+	if stored == nil || !hmac.Equal(stored, g.Code) {
+		return closed
+	}
+	return nil
+}
+
 // GrantName makes the operator's grant of the name address (postoffice
 // grant-name) for the office whose data directory is dataDir, which may be
 // running: a one-time code that lets the next registration of exactly
@@ -789,7 +816,7 @@ func (o *Office) nameFree(ctx context.Context, reg *store.Registration, own bool
 // name voids the one before.
 func GrantName(ctx context.Context, dataDir, address string, expires time.Time) ([]byte, error) {
 	// Opening a path that does not exist would make a new, empty database.
-	db := filepath.Join(dataDir, "postoffice.db")
+	db := filepath.Join(dataDir, databaseFile)
 	if _, err := os.Stat(db); err != nil {
 		return nil, fmt.Errorf("no post office database in %s: %w", dataDir, err)
 	}

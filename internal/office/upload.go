@@ -69,8 +69,12 @@ const maxDeliveryFraming = 8 << 10
 
 // envelopeSender is who sends an envelope.
 type envelopeSender struct {
-	address string      // the sender's address
-	device  *deviceAuth // a device of this post office; nil for a delivery
+	address string // the sender's address
+	// person is who everything about the envelope counts against: for a
+	// sender of this post office the name of section 6.8 (person.go), for
+	// one of another post office the address.
+	person string
+	device *deviceAuth // a device of this post office; nil for a delivery
 	// acceptances are those the sender holds from the recipient, sent by
 	// a device in its DearPost-Meta (section 9.5); nil for a delivery.
 	acceptances []dearpost.Acceptance
@@ -83,6 +87,12 @@ type envelopeSender struct {
 }
 
 func (s envelopeSender) remote() bool { return s.device == nil }
+
+// deviceSender is a device of this post office as the sender of an
+// envelope.
+func deviceSender(a *deviceAuth) envelopeSender {
+	return envelopeSender{address: a.address, person: a.person, device: a}
+}
 
 // errBodySum says a body does not match the hash it was signed with.
 var errBodySum = errors.New("body does not match its signature")
@@ -105,7 +115,7 @@ func (o *Office) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	var body io.Reader
 	if p.BodyHashed() {
-		if !o.allowSend(w, a.address) {
+		if !o.allowSend(w, a) {
 			return
 		}
 		body = newFlowReader(w, r.Body, minDeviceRate)
@@ -118,18 +128,20 @@ func (o *Office) handleSend(w http.ResponseWriter, r *http.Request) {
 		if a, data, ok = o.readDeviceBody(w, r, p, a, o.sendMem, maxSmallBody); !ok {
 			return
 		}
-		if !o.allowSend(w, a.address) {
+		if !o.allowSend(w, a) {
 			return
 		}
 		body = bytes.NewReader(data)
 	}
-	release, ok := o.takeSlot(w, r, senderSlot(a.address), n)
+	release, ok := o.takeSlot(w, r, senderSlot(a.person), n)
 	if !ok {
 		return
 	}
 	defer release()
 	// The body is the envelope: its signed hash names it.
-	o.receive(w, r, envelopeSender{address: a.address, device: a, acceptances: acceptances}, n, body, sha256.New(), p.BodySHA256(), p.BodySHA256())
+	snd := deviceSender(a)
+	snd.acceptances = acceptances
+	o.receive(w, r, snd, n, body, sha256.New(), p.BodySHA256(), p.BodySHA256())
 }
 
 // postMeta reads the DearPost-Meta header of a device's post (section
@@ -155,13 +167,13 @@ func postMeta(w http.ResponseWriter, r *http.Request) ([]dearpost.Acceptance, bo
 
 // allowSend checks that the sender's domain is still served here (a hosted
 // domain may have moved to another owner or left) and applies the sending
-// rate of an address.
-func (o *Office) allowSend(w http.ResponseWriter, address string) bool {
-	if _, domain := dearpost.SplitAddress(address); !o.isLocal(domain) {
+// rate of a person.
+func (o *Office) allowSend(w http.ResponseWriter, a *deviceAuth) bool {
+	if _, domain := dearpost.SplitAddress(a.address); !o.isLocal(domain) {
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "the domain of your address is not served here now")
 		return false
 	}
-	if ok, wait := o.sendLimit.allow(address, o.cfg.Now()); !ok {
+	if ok, wait := o.sendLimit.allow(a.person, o.cfg.Now()); !ok {
 		retryAfter(w, wait)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return false
@@ -227,7 +239,7 @@ func (o *Office) handleFedDeliver(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "bad meta")
 		return
 	}
-	o.receive(w, r, envelopeSender{address: from, domain: domain, meta: dm}, n-int64(k), body, h, p.BodySHA256(), envSum)
+	o.receive(w, r, envelopeSender{address: from, person: from, domain: domain, meta: dm}, n-int64(k), body, h, p.BodySHA256(), envSum)
 }
 
 // ----- the common way of an envelope -----
@@ -244,7 +256,7 @@ func (o *Office) handleFedDeliver(w http.ResponseWriter, r *http.Request) {
 // first one is answered.
 func (o *Office) receive(w http.ResponseWriter, r *http.Request, snd envelopeSender, n int64, body io.Reader, h hash.Hash, reqSum, envSum []byte) {
 	ctx := r.Context()
-	done, waited, ok := o.twins.enter(ctx, snd.address, envSum)
+	done, waited, ok := o.twins.enter(ctx, snd.person, envSum)
 	if waited {
 		// The copy it waited for ended when its sender chose.
 		anchor(r)
@@ -256,13 +268,13 @@ func (o *Office) receive(w http.ResponseWriter, r *http.Request, snd envelopeSen
 	if !afterAnswer(r, done) {
 		defer done()
 	}
-	if o.answerRepeat(w, r, snd.address, envSum) {
+	if o.answerRepeat(w, r, snd.person, envSum) {
 		if waited {
 			answerNow(r) // with the copy it waited for
 		}
 		return
 	}
-	u, err := o.store.BeginUpload(ctx, store.UploadSpec{Sender: snd.address, Size: n, Quota: o.quotaFor(snd)})
+	u, err := o.store.BeginUpload(ctx, store.UploadSpec{Sender: snd.person, Size: n, Quota: o.quotaFor(snd)})
 	if err != nil {
 		o.refusedBy(err)
 		o.writeDeliveryResult(w, err)
@@ -420,11 +432,14 @@ func (s sealedTo) each(f func(deviceID []byte, prekeyID uint64)) {
 type letterMeta struct {
 	ReportTag   []byte                `cbor:"report_tag,omitempty"`
 	Acceptances []dearpost.Acceptance `cbor:"acceptances,omitempty"`
+	// Accepted is when this office took the letter, which the recipient
+	// compares with the sender device's active_from (section 7.3).
+	Accepted uint64 `cbor:"accepted,omitempty"`
 }
 
 // encode returns the stored form of m, or nil if it holds nothing.
 func (m letterMeta) encode() []byte {
-	if len(m.ReportTag) == 0 && len(m.Acceptances) == 0 {
+	if len(m.ReportTag) == 0 && len(m.Acceptances) == 0 && m.Accepted == 0 {
 		return nil
 	}
 	return dearpost.MustMarshal(m)
@@ -439,7 +454,7 @@ func decodeLetterMeta(b []byte, it *dearpost.InboxItem) error {
 	if err := dearpost.Unmarshal(b, &m); err != nil {
 		return err
 	}
-	it.ReportTag, it.Acceptances = m.ReportTag, m.Acceptances
+	it.ReportTag, it.Acceptances, it.Accepted = m.ReportTag, m.Acceptances, m.Accepted
 	return nil
 }
 
@@ -600,6 +615,13 @@ func (o *Office) deliverChecked(w http.ResponseWriter, r *http.Request, u *store
 	ctx := r.Context()
 	_, toDomain := dearpost.SplitAddress(info.To)
 	switch {
+	case info.Kind == dearpost.EnvelopeKindOldEmail && (!snd.remote() || !o.isLocal(toDomain)):
+		// Only post offices seal old email, and only role mail comes
+		// from another one (section 12.10).
+		u.Discard(ctx)
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "only the recipient's post office seals old email")
+	case info.Kind == dearpost.EnvelopeKindOldEmail:
+		o.deliverRoleMail(w, r, u, info, keys, snd, sum)
 	case o.isLocal(toDomain):
 		// Syncing takes as long as the envelope is large.
 		if err := u.MakeDurable(ctx); err != nil {
@@ -633,7 +655,7 @@ func (o *Office) deliverLocal(w http.ResponseWriter, ctx context.Context, u *sto
 			u.Discard(ctx)
 			return
 		}
-	} else if !o.admitLookup(w, snd.address, info.To) {
+	} else if !o.admitLookup(w, snd.person, info.To) {
 		u.Discard(ctx)
 		return
 	}
@@ -641,10 +663,10 @@ func (o *Office) deliverLocal(w http.ResponseWriter, ctx context.Context, u *sto
 	if miss != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound): // a miss
-		case err != nil && !errors.Is(err, errAddressClosed):
+		case err != nil && !wasIssued(err):
 			miss.giveBack()
 		default:
-			miss.found(info.To) // a closed address exists
+			miss.found(info.To) // an address closed or left exists
 		}
 	}
 	if err != nil {
@@ -652,8 +674,8 @@ func (o *Office) deliverLocal(w http.ResponseWriter, ctx context.Context, u *sto
 		switch {
 		case errors.Is(err, store.ErrNotFound):
 			o.writeDeliveryResult(w, errNoAddress)
-		case errors.Is(err, errAddressClosed):
-			o.writeClosed(w, ctx, info.To)
+		case wasIssued(err):
+			o.writeGone(w, ctx, info.To, 0, err)
 		default:
 			o.writeDeliveryResult(w, err)
 		}
@@ -664,7 +686,7 @@ func (o *Office) deliverLocal(w http.ResponseWriter, ctx context.Context, u *sto
 	if snd.remote() {
 		first, settle, ok = o.admitRemoteLetter(w, ctx, snd.address, snd.domain, info.To, snd.meta.Acceptances)
 	} else {
-		first, settle, ok = o.admitLetter(w, ctx, snd.address, info.To, snd.acceptances)
+		first, settle, ok = o.admitLetter(w, ctx, snd, info.To)
 	}
 	if !ok {
 		u.Discard(ctx)
@@ -700,8 +722,8 @@ func (o *Office) commitLocal(ctx context.Context, u *store.Upload, info dearpost
 	// The writer's claims are settled before the block is checked, so a
 	// blocked sender meets exactly what any other sender meets (section
 	// 13.4).
-	o.letterArrived(from, rec.Address, keys)
-	var lm letterMeta
+	o.letterArrived(snd.person, o.person(ctx, rec.Address), keys)
+	lm := letterMeta{Accepted: uint64(now.Unix())}
 	var remoteAcc *dearpost.Acceptance
 	if snd.remote() {
 		remoteAcc = snd.meta.Acceptance
@@ -721,7 +743,7 @@ func (o *Office) commitLocal(ctx context.Context, u *store.Upload, info dearpost
 		}
 		lm.ReportTag = o.reportTag(info.EnvelopeID, from, rec.Address, remoteTag, now)
 	}
-	blocked, err := o.store.IsBlocked(ctx, rec.Address, dearpost.AddressHash(from))
+	blocked, err := o.blocks(ctx, rec.Address, snd)
 	if err != nil {
 		u.Discard(ctx)
 		return err
@@ -756,6 +778,21 @@ func (o *Office) commitLocal(ctx context.Context, u *store.Upload, info dearpost
 	return nil
 }
 
+// blocks reports whether the person of a local address blocks a sender,
+// under any address of either here (section 6.8). What it does depends
+// on the two, not on whether there is a block.
+func (o *Office) blocks(ctx context.Context, address string, snd envelopeSender) (bool, error) {
+	person, err := o.personOf(ctx, address)
+	if err != nil {
+		return false, err
+	}
+	names, err := o.senderHashes(ctx, snd.address)
+	if err != nil {
+		return false, err
+	}
+	return o.store.IsBlocked(ctx, person, names...)
+}
+
 // forward hands a checked upload of a local sender to the recipient's
 // post office, streaming it from the cache, and passes its answer on. An
 // envelope the other post office took is remembered by sum, so a retry
@@ -773,7 +810,7 @@ func (o *Office) forward(w http.ResponseWriter, r *http.Request, u *store.Upload
 	ctx := r.Context()
 	_, domain := dearpost.SplitAddress(info.To)
 	_, fromDomain := dearpost.SplitAddress(snd.address)
-	first, settle, ok := o.admitLetter(w, ctx, snd.address, info.To, snd.acceptances)
+	first, settle, ok := o.admitLetter(w, ctx, snd, info.To)
 	if !ok {
 		u.Close()
 		return
@@ -813,7 +850,7 @@ func (o *Office) forward(w http.ResponseWriter, r *http.Request, u *store.Upload
 		o.writeDeliveryResult(w, err)
 		return
 	}
-	miss, ok := o.takeOwnMiss(ctx, w, snd.address, domain)
+	miss, ok := o.takeOwnMiss(ctx, w, snd.person, domain)
 	if !ok {
 		u.Close()
 		return
@@ -829,7 +866,7 @@ func (o *Office) forward(w http.ResponseWriter, r *http.Request, u *store.Upload
 		body:   io.MultiReader(bytes.NewReader(prefix), rd),
 		size:   size,
 		sum:    h.Sum(nil),
-		limit:  maxErrorAnswer,
+		limit:  maxLookupAnswer, // an address-moved answer holds a record and its proof
 	}, nil, miss.settle)
 	taken = ok
 	if ok {
@@ -913,18 +950,18 @@ func (o *Office) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "")
 		return
 	}
-	if !o.allowSend(w, a.address) {
+	if !o.allowSend(w, a) {
 		return
 	}
 	_, toDomain := dearpost.SplitAddress(to)
 	// Whether a local recipient exists is told under the limit on the
 	// addresses a person looks up (section 13.5).
-	if o.isLocal(toDomain) && !o.admitLookup(w, a.address, to) {
+	if o.isLocal(toDomain) && !o.admitLookup(w, a.person, to) {
 		return
 	}
 	anchor(r)
 	ctx := r.Context()
-	if repeat, err := o.store.IsRepeat(ctx, a.address, req.SHA256); err != nil {
+	if repeat, err := o.store.IsRepeat(ctx, a.person, req.SHA256); err != nil {
 		o.internal(w, err)
 		return
 	} else if repeat {
@@ -932,14 +969,14 @@ func (o *Office) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 		// nothing to send, and done when asked about later.
 		o.metrics.repeats.Add(1)
 		id, expires := dearpost.RandomBytes(16), o.cfg.Now().Add(uploadTTL)
-		if err := o.store.MarkUploadDone(ctx, id, a.address, expires); err != nil {
+		if err := o.store.MarkUploadDone(ctx, id, a.person, expires); err != nil {
 			o.internal(w, err)
 			return
 		}
 		writeCBOR(w, http.StatusCreated, dearpost.UploadStatus{UploadID: id, Expires: uint64(expires.Unix()), Done: true})
 		return
 	}
-	if n, err := o.store.UploadsOf(ctx, a.address); err != nil {
+	if n, err := o.store.UploadsOf(ctx, a.person); err != nil {
 		o.internal(w, err)
 		return
 	} else if n >= uploadsPerAddress {
@@ -949,9 +986,9 @@ func (o *Office) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	id := dearpost.RandomBytes(16)
 	expires := o.cfg.Now().Add(uploadTTL)
-	snd := envelopeSender{address: a.address, device: a}
+	snd := deviceSender(a)
 	u, err := o.store.BeginUpload(ctx, store.UploadSpec{
-		Sender: a.address, Size: int64(req.Size), Quota: o.quotaFor(snd),
+		Sender: a.person, Size: int64(req.Size), Quota: o.quotaFor(snd),
 		Resumable: true, ID: id, Expires: expires,
 		Meta: dearpost.MustMarshal(uploadMeta{Request: body, Acceptances: acceptances}),
 		// Reserving takes as long as the size the sender chose; what
@@ -968,8 +1005,8 @@ func (o *Office) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 			u.Discard(ctx)
 			if errors.Is(err, store.ErrNotFound) {
 				writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoSuchAddress, "")
-			} else if errors.Is(err, errAddressClosed) {
-				o.writeClosed(w, ctx, to)
+			} else if wasIssued(err) {
+				o.writeGone(w, ctx, to, 0, err)
 			} else {
 				o.internal(w, err)
 			}
@@ -990,10 +1027,10 @@ func (o *Office) handleUploadStatus(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	info, err := o.store.UploadInfo(r.Context(), id, a.address)
+	info, err := o.store.UploadInfo(r.Context(), id, a.person)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		o.writeUploadGone(w, r, id, a.address)
+		o.writeUploadGone(w, r, id, a.person)
 	case err != nil:
 		o.internal(w, err)
 	default:
@@ -1044,10 +1081,10 @@ func (o *Office) handleUploadPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	u, err := o.store.ResumeUpload(ctx, id, a.address)
+	u, err := o.store.ResumeUpload(ctx, id, a.person)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		_, done, derr := o.store.UploadDone(ctx, id, a.address)
+		_, done, derr := o.store.UploadDone(ctx, id, a.person)
 		switch {
 		case derr != nil:
 			o.internal(w, derr)
@@ -1081,8 +1118,8 @@ func (o *Office) handleUploadPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "past the end of the upload")
 		return
 	}
-	snd := envelopeSender{address: a.address, device: a}
-	release, ok := o.takeSlot(w, r, senderSlot(a.address), n)
+	snd := deviceSender(a)
+	release, ok := o.takeSlot(w, r, senderSlot(a.person), n)
 	if !ok {
 		return
 	}
@@ -1149,7 +1186,7 @@ func (o *Office) handleUploadDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	anchor(r)
-	switch err := o.store.DropUpload(r.Context(), id, a.address); {
+	switch err := o.store.DropUpload(r.Context(), id, a.person); {
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNotFound, "")
 	case errors.Is(err, store.ErrBusy):

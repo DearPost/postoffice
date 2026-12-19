@@ -546,10 +546,10 @@ func foreignHandle() []byte {
 	return h
 }
 
-// The review probe on a new instance with the wrong handles.key: it knows
-// no established domain, so all of the handles of 20 post offices naming
-// another master secret raised no warning. While it knows fewer than three
-// established domains, nearly all handles of at least three domains do.
+// A new instance with the wrong handles.key knows no established domain,
+// so all of the handles of 20 post offices naming another master secret
+// raised no warning. While it knows fewer than three established domains,
+// nearly all handles of at least three domains do.
 func TestGatewayForeignMasterWarnsOnANewInstance(t *testing.T) {
 	logs := &lockedBuffer{}
 	x := newGWTest(t, func(c *Config) { c.Logger = slog.New(slog.NewTextHandler(logs, nil)) })

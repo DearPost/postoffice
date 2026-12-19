@@ -413,7 +413,9 @@ func TestLookupAnswers(t *testing.T) {
 	}
 	w.offices["b.test"].srv.Close()
 	w.offices["a.test"].resolver.Forget("b.test")
-	if _, err := alice.Lookup(ctx, "bob@b.test"); !client.IsCode(err, dearpost.ErrCodeOfficeDown) && !client.IsCode(err, dearpost.ErrCodeNoPostOffice) {
+	// Her client knows that b.test has a post office: whatever a.test says
+	// now, the address is never ordinary email (section 5.2).
+	if _, err := alice.Lookup(ctx, "bob@b.test"); !retriable(err) {
 		t.Fatalf("office down: %v", err)
 	}
 }
@@ -541,6 +543,43 @@ func TestReturnAfterSevenDays(t *testing.T) {
 	}
 	if items[0].Return.Reason != dearpost.ReturnExpired {
 		t.Fatalf("reason %q", items[0].Return.Reason)
+	}
+}
+
+// The longest way of a return: the sender's post office cannot be reached
+// for almost a week after the envelope expired, and the sender's only
+// device is away for a month after that. The return still comes.
+func TestReturnWaitsForTheSender(t *testing.T) {
+	w := newWorld(t, 64<<20, "a.test", "b.test")
+	ctx := context.Background()
+	alice := w.user("alice@a.test")
+	w.user("bob@b.test")
+	env, err := alice.Send(ctx, "bob@b.test", "Are you there?", client.SendOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := w.clk.Now()
+	a, b := w.offices["a.test"], w.offices["b.test"]
+	answers := a.srv.Config.Handler
+	a.srv.Config.Handler = http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) { rw.WriteHeader(http.StatusBadGateway) })
+	for w.clk.Now().Sub(sent) < dearpost.EnvelopeTTL+dearpost.ReturnTTL-12*time.Hour {
+		w.clk.Advance(time.Hour)
+		b.Sweep(ctx)
+	}
+	a.srv.Config.Handler = answers
+	w.clk.Advance(8 * time.Hour)
+	b.Sweep(ctx)
+	if d := w.clk.Now().Sub(sent); d > dearpost.SentCopyKeep {
+		t.Fatalf("the return comes %v after the letter", d)
+	}
+	w.clk.Advance(dearpost.ReturnNoticeTTL - time.Hour)
+	a.Sweep(ctx)
+	items, err := alice.Inbox(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].Return == nil || !bytes.Equal(items[0].Return.EnvelopeID, env.EnvelopeID) {
+		t.Fatalf("alice got %+v", items)
 	}
 }
 

@@ -25,31 +25,32 @@ func (o *Office) localPathAddress(w http.ResponseWriter, r *http.Request) (strin
 }
 
 // fedWriter reads the body of a federated lookup or claim: the writer it
-// names, who must be on the signing domain (sections 10.3 and 13.5), and
-// the acceptances that go with it. In v0.1 the body is required.
-func (o *Office) fedWriter(w http.ResponseWriter, body []byte, domain string) (string, []dearpost.Acceptance, bool) {
+// names, who must be on the signing domain (sections 10.3 and 13.5), the
+// acceptances that go with it, and for a claim whether it is for role
+// mail (section 12.10). In v0.1 the body is required.
+func (o *Office) fedWriter(w http.ResponseWriter, body []byte, domain string, claim bool) (dearpost.ClaimRequest, bool) {
+	var req dearpost.ClaimRequest // a LookupRequest has the same shape, without OldEmail
 	if len(body) == 0 {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "the request must name the writer in its body")
-		return "", nil, false
+		return req, false
 	}
-	var req dearpost.ClaimRequest // a LookupRequest has the same shape
 	if !decode(w, body, &req) {
-		return "", nil, false
+		return req, false
 	}
 	from, err := dearpost.NormalizeAddress(req.From)
 	if err != nil || from != req.From {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "invalid writer")
-		return "", nil, false
+		return req, false
 	}
-	if req.CheckShape() != nil {
+	if req.CheckShape() != nil || req.OldEmail && (!claim || len(req.Acceptances) > 0) {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "bad acceptances")
-		return "", nil, false
+		return req, false
 	}
 	if _, fromDomain := dearpost.SplitAddress(from); fromDomain != domain {
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "writer is not on the signing domain")
-		return "", nil, false
+		return req, false
 	}
-	return from, req.Acceptances, true
+	return req, true
 }
 
 func (o *Office) handleFedLookup(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +58,7 @@ func (o *Office) handleFedLookup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	o.writeLocalLookup(w, r, address, since)
+	o.writeLocalLookup(w, r, address, since, false)
 }
 
 func (o *Office) handleFedClaim(w http.ResponseWriter, r *http.Request) {
@@ -82,8 +83,18 @@ func (o *Office) fedAddressRequest(w http.ResponseWriter, r *http.Request, claim
 	if !ok {
 		return "", 0, false
 	}
-	from, acc, ok := o.fedWriter(w, body, domain)
+	req, ok := o.fedWriter(w, body, domain, claim)
 	if !ok {
+		return "", 0, false
+	}
+	from, acc := req.From, req.Acceptances
+	if req.OldEmail {
+		// Role mail for the service address that the requesting
+		// domain's own descriptor names: whether it exists is no
+		// secret, and only last-resort prekeys go out (section 12.10).
+		if o.takesRoleMail(w, r.Context(), domain, from, address) {
+			o.writeLocalClaim(w, r, address, since, claimant{writer: from, domain: domain, roleMail: true})
+		}
 		return "", 0, false
 	}
 	history := o.accepted(r.Context(), acc, address, from, o.cfg.Now())
@@ -98,13 +109,13 @@ func (o *Office) fedAddressRequest(w http.ResponseWriter, r *http.Request, claim
 }
 
 // settleFedMiss settles the miss taken for a request about an address of
-// ours: an address that exists, closed or not, is found; one that does not
-// stays a miss. It answers and returns false only on an error.
+// ours: an address that exists, closed, left or deleted or not, is found;
+// one that does not stays a miss. It answers and returns false only on an error.
 func (o *Office) settleFedMiss(w http.ResponseWriter, ctx context.Context, miss *fedMiss, address string) bool {
 	_, err := o.localRecord(ctx, address)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-	case err != nil && !errors.Is(err, errAddressClosed):
+	case err != nil && !wasIssued(err):
 		miss.giveBack()
 		o.internal(w, err)
 		return false

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/DearPost/protocol/go/client"
 	"github.com/DearPost/protocol/go/dearpost"
@@ -39,7 +40,7 @@ func sealWithID(t *testing.T, c *client.Client, to, body string, id []byte) dear
 	return env
 }
 
-// Regression (P1): report tags were kept per envelope id only, so a sender
+// Regression: report tags were kept per envelope id only, so a sender
 // that sent id E to an offline puppet and then the real letter with the
 // same E to its victim gave the victim the puppet's tag, and the victim's
 // report was refused. Cached items are keyed by recipient and id: the
@@ -76,7 +77,7 @@ func TestEnvelopeIDBoundToRecipient(t *testing.T) {
 	}
 }
 
-// Regression (P2): a letter to someone who blocked the sender was checked
+// Regression: a letter to someone who blocked the sender was checked
 // only against the whole cache, so a sender that filled its share learned
 // who blocked it: letters to them were still taken. Such letters are now
 // checked and charged exactly like cached ones.
@@ -138,7 +139,7 @@ func TestBlockedShareLooksFull(t *testing.T) {
 	}
 }
 
-// Regression (P3): the acceptance used to come from the writer's client,
+// Regression: the acceptance used to come from the writer's client,
 // which could withhold or future-date it; the honest reply then became a
 // first letter with a report tag, and the writer's puppets silenced the
 // person who only answered them. Acceptances now come from the post
@@ -219,7 +220,7 @@ func TestReplyNeedsNoWriterCooperation(t *testing.T) {
 	}
 }
 
-// Regression (P7): replies counted once per pair a day, so a few puppets
+// Regression: replies counted once per pair a day, so a few puppets
 // that wrote to spam senders let them reply daily and pump the standing of
 // the senders and of their domain. A reply now counts once per pair in 30
 // days, and the people of one other post office add at most
@@ -298,5 +299,52 @@ func TestRemoteReplySlots(t *testing.T) {
 	c := w.offices["c.test"]
 	if st, _ := c.store.SenderStanding(ctx, c.standingKey("sender@c.test"), w.clk.Now()); st.Accepted != remoteReplySlots {
 		t.Fatalf("standing %+v", st)
+	}
+}
+
+// An acceptance issued in the last
+// second of an epoch still counts after the boundary and after a restart,
+// up to its expiry and not after; a tag that names another epoch never
+// counts.
+func TestAcceptanceEpochBoundary(t *testing.T) {
+	ctx := context.Background()
+	w := newWorld(t, 1<<30, "b.test")
+	o := w.offices["b.test"]
+	epochSec := int64(dearpost.AcceptanceEpoch / time.Second)
+	now := w.clk.Now().Unix()
+	next := (now/epochSec + 1) * epochSec
+	w.clk.Advance(time.Duration(next-1-now) * time.Second)
+	acc, err := o.issueAcceptance(ctx, "bob@b.test", "alice@b.test", "b.test", w.clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := func() bool {
+		return o.accepted(ctx, []dearpost.Acceptance{acc}, "bob@b.test", "alice@b.test", w.clk.Now())
+	}
+	w.clk.Advance(2 * time.Second)
+	if !accepted() {
+		t.Error("refused after the epoch boundary")
+	}
+	o.acceptKeys = newAcceptanceKeys() // a restart
+	if !accepted() {
+		t.Error("refused after a restart")
+	}
+	w.clk.Advance(time.Duration(int64(acc.Expires)-w.clk.Now().Unix()-1) * time.Second)
+	o.store.PruneAbuse(ctx, w.clk.Now())
+	o.acceptKeys.cleanup(w.clk.Now())
+	if !accepted() {
+		t.Error("refused a second before its expiry")
+	}
+	w.clk.Advance(2 * time.Second)
+	o.store.PruneAbuse(ctx, w.clk.Now())
+	o.acceptKeys.cleanup(w.clk.Now())
+	if accepted() {
+		t.Error("accepted after its expiry")
+	}
+	bad := acc
+	bad.Tag = append([]byte(nil), acc.Tag...)
+	bad.Tag[3]++
+	if o.accepted(ctx, []dearpost.Acceptance{bad}, "bob@b.test", "alice@b.test", w.clk.Now()) {
+		t.Error("a tag with another epoch accepted")
 	}
 }

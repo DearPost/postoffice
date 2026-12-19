@@ -277,7 +277,7 @@ func TestConnectionsPerSite(t *testing.T) {
 	}
 }
 
-// Regression (P5): over LMTP the front server has accepted the message
+// Regression: over LMTP the front server has accepted the message
 // already: a message too big or with bare line ends is dropped with its
 // reason, never refused, so the front server writes no notice.
 func TestLMTPDropsInsteadOfRefusing(t *testing.T) {

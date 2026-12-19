@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"net/http"
-	"slices"
 	"strconv"
 	"time"
 
@@ -16,8 +15,8 @@ import (
 )
 
 // Rebinding an address after its owner lost every device and every copy
-// of the identity key (PROTOCOL.md, section 6.7; the brief, "Защита адреса
-// от угона"). Only the account the address was registered with can ask.
+// of the identity key (PROTOCOL.md, section 6.7). Only the account the
+// address was registered with can ask.
 // The new identity waits 7 days; the old devices keep receiving letters,
 // get an alert at once and can cancel. The new identity never receives a
 // letter sealed to the old one: when the hold ends, letters still waiting
@@ -50,6 +49,10 @@ func (o *Office) handleRebind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t, e := o.rebind(r.Context(), &req)
+	if e != nil && e.code == dearpost.ErrCodeAddressMoved {
+		o.writeMoved(w, r.Context(), req.Address, 0)
+		return
+	}
 	if e != nil {
 		o.writeAPIError(w, e)
 		return
@@ -87,6 +90,9 @@ func (o *Office) rebind(ctx context.Context, req *dearpost.RebindRequest) (*dear
 	rec, err := o.localRecord(ctx, addr)
 	if errors.Is(err, errAddressClosed) {
 		return nil, refuse(http.StatusGone, dearpost.ErrCodeAddressClosed, "the address is closed")
+	}
+	if errors.Is(err, errAddressMoved) {
+		return nil, refuse(http.StatusGone, dearpost.ErrCodeAddressMoved, "") // handleRebind says where to
 	}
 	if err != nil {
 		return nil, internalError(o, err)
@@ -176,8 +182,8 @@ func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *ap
 	if err := rec.Verify(); err != nil {
 		return refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
 	}
-	if rec.Rebind == nil || len(rec.Devices) != 1 || len(rec.Revoked) != 0 {
-		return refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, "a rebind record has one new device")
+	if rec.Rebind == nil || len(rec.Devices) != 1 || len(rec.Revoked) != 0 || rec.TakesUsedDevice() {
+		return refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, "a rebind record has one new device, with an id of its own")
 	}
 	encoded := dearpost.MustMarshal(rec)
 	stored, _, err := o.store.Record(ctx, rec.Address)
@@ -324,8 +330,8 @@ func (o *Office) cancelRebind(w http.ResponseWriter, r *http.Request, cur dearpo
 		return
 	}
 	if rec.Address != cur.Address || rec.Version != cur.Version+1 || rec.Rebind != nil ||
-		!rec.IdentityKey.Equal(prev.IdentityKey) || !sameDevices(rec, prev) {
-		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "a cancel restores the previous record with the next version")
+		!rec.IdentityKey.Equal(prev.IdentityKey) || !rec.SameDevices(prev) {
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "a cancel restores the devices and revocations of the previous record, byte for byte, with the next version")
 		return
 	}
 	var remove [][]byte
@@ -348,23 +354,6 @@ func (o *Office) cancelRebind(w http.ResponseWriter, r *http.Request, cur dearpo
 	o.hub.dropDevices(rec.Address, remove)
 	o.hub.wakeAddress(rec.Address)
 	o.writeOwnProof(w, r.Context(), rec.Address, since)
-}
-
-// sameDevices reports whether two records list the same devices and
-// revocations.
-func sameDevices(a, b dearpost.AddressRecord) bool {
-	ids := func(r dearpost.AddressRecord) []string {
-		var out []string
-		for _, d := range r.Devices {
-			out = append(out, string(d.DeviceID))
-		}
-		for _, d := range r.Revoked {
-			out = append(out, "revoked:"+string(d))
-		}
-		slices.Sort(out)
-		return out
-	}
-	return slices.Equal(ids(a), ids(b))
 }
 
 // finishRebinds ends the holds that are over: the old identity's devices

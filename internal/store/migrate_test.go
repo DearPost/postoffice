@@ -1,41 +1,25 @@
 package store
 
 import (
-	"database/sql"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestMigrationChecksums: the store keeps the checksum of each migration
 // it applied and refuses to open a database where one differs from the
-// code's; a database from before checksums were kept, with only the
-// initial schema released then, gets them on first sight.
+// code's.
 func TestMigrationChecksums(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "postoffice.db")
-	db, err := sql.Open("sqlite", "file:"+path)
+	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A database of the release from before checksums: the initial schema
-	// alone, and no checksum column.
-	for _, q := range []string{
-		`CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied INTEGER NOT NULL)`,
-		schemaInitial,
-		`INSERT INTO schema_migrations(name, applied) VALUES ('0001_initial', 1)`,
-	} {
-		if _, err := db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	db.Close()
-	s, err := Open(path)
-	if err != nil {
-		t.Fatalf("a database from before checksums: %v", err)
-	}
 	var n int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE length(checksum) = 32`).Scan(&n); err != nil || n != len(migrations) {
-		t.Fatalf("after the first sight, %d checksums of %d migrations: %v", n, len(migrations), err)
+		t.Fatalf("%d checksums of %d migrations: %v", n, len(migrations), err)
 	}
 	s.Close()
 
@@ -54,58 +38,52 @@ func TestMigrationChecksums(t *testing.T) {
 	s.Close()
 }
 
-// TestMigrationWithoutChecksum: a database where a migration other than
-// the initial schema was applied before checksums were kept is refused,
-// whichever version of it was applied: an unreleased build's 0300 may
-// differ from this one, and taking the code's checksum for it would hide
-// that for good. The refusal stays until the operator starts afresh.
-func TestMigrationWithoutChecksum(t *testing.T) {
-	for _, c := range []struct {
-		name, sql string
+// TestLaterMigrations: a database in use gets the migrations registered
+// since, also those that sort before the ones it has, and keeps its data.
+func TestLaterMigrations(t *testing.T) {
+	dir := t.TempDir()
+	later := map[string]bool{"0301_registration_meta": true, "0508_cache_marks": true, "0800_domain_key_waits": true, "0801_domain_key_day": true, "0900_address_change": true}
+	all := migrations
+	migrations = slices.DeleteFunc(slices.Clone(all), func(m migration) bool { return later[m.name] })
+	defer func() { migrations = all }()
+	if len(migrations) != len(all)-len(later) {
+		t.Fatal("a migration of the test is gone")
+	}
+	db := openAtRaw(t, filepath.Join(dir, "postoffice.db"))
+	migrations = all
+	seen := time.Date(2026, 12, 19, 11, 30, 0, 0, time.UTC)
+	for _, q := range []struct {
+		sql  string
+		args []any
 	}{
-		// An earlier build's version: the table of grants is missing.
-		{"an earlier 0300", earlier0300(t)},
-		{"this 0300", schemaRegistration},
+		// What an office that has run once leaves.
+		{`DROP TABLE uploads_done`, nil},
+		{`DELETE FROM cache_meta WHERE key = 'charges_from_items'`, nil},
+		{`INSERT INTO reg_meta(key, value) VALUES ('skeletons_backfilled', x'01')`, nil},
+		{`INSERT INTO addresses(address, version, record, created) VALUES ('anna@a.test', 1, x'01', ?)`, []any{seen.Unix()}},
+		{`INSERT INTO reg_skeletons(hash) VALUES (x'0102')`, nil},
+		{`INSERT INTO domain_keys(domain, fingerprint, first_seen) VALUES ('b.test', x'05', ?)`, []any{seen.Unix()}},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "postoffice.db")
-			db, err := sql.Open("sqlite", "file:"+path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, q := range []string{
-				`CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied INTEGER NOT NULL)`,
-				schemaInitial, c.sql,
-				`INSERT INTO schema_migrations(name, applied) VALUES ('0001_initial', 1), ('0300_registration', 1)`,
-			} {
-				if _, err := db.Exec(q); err != nil {
-					t.Fatal(err)
-				}
-			}
-			db.Close()
-			for range 2 {
-				s, err := Open(path)
-				if err == nil {
-					s.Close()
-					t.Fatal("opened")
-				}
-				if !strings.Contains(err.Error(), "0300_registration") || !strings.Contains(err.Error(), "start with an empty one") {
-					t.Fatalf("refused with %v", err)
-				}
-			}
-		})
+		if _, err := db.Exec(q.sql, q.args...); err != nil {
+			t.Fatalf("%s: %v", q.sql, err)
+		}
 	}
-}
-
-// earlier0300 is this build's 0300 without the table of grants, as an
-// earlier build made it.
-func earlier0300(t *testing.T) string {
-	start := strings.Index(schemaRegistration, "CREATE TABLE reg_name_grants (")
-	end := strings.Index(schemaRegistration, "CREATE TABLE reg_meta (")
-	if start < 0 || end < start {
-		t.Fatal("no table of grants in 0300")
+	db.Close()
+	for range 2 {
+		s := openAt(t, dir, testArea, newClock())
+		if rec, _, err := s.Record(ctx, "anna@a.test"); err != nil || len(rec) != 1 {
+			t.Fatalf("address: %x, %v", rec, err)
+		}
+		if taken, err := s.SkeletonTaken(ctx, []byte{1, 2}); err != nil || !taken {
+			t.Fatalf("skeleton: %v, %v", taken, err)
+		}
+		var day int64
+		if err := s.db.QueryRow(`SELECT first_seen FROM domain_keys WHERE domain = 'b.test'`).Scan(&day); err != nil || day != seen.Truncate(24*time.Hour).Unix() {
+			t.Fatalf("first contact %d, %v", day, err)
+		}
+		checkInvariants(t, s)
+		s.Close()
 	}
-	return schemaRegistration[:start] + schemaRegistration[end:]
 }
 
 // A binary refuses a database that a newer version migrated, naming the

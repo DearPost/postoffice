@@ -442,6 +442,14 @@ func (w *wtx) putInline(it Item, devices [][]byte, q InlineQuota) error {
 	if len(it.Data) > MaxInline {
 		return fmt.Errorf("%w: inline item of %d bytes is over the %d limit", ErrTooLarge, len(it.Data), MaxInline)
 	}
+	place, gone, err := w.placeOf(it.Address)
+	if err != nil {
+		return err
+	}
+	if gone {
+		return ErrNotFound
+	}
+	it.Address = place
 	var tag []byte
 	party := tagParty{allow: q.DomainItems}
 	if q.Domain != "" {
@@ -459,7 +467,7 @@ func (w *wtx) putInline(it Item, devices [][]byte, q InlineQuota) error {
 		return err
 	}
 	var cur itemMeta
-	err := scanMeta(w.row(s.ws.itemByKey, it.Kind, it.Address, it.ID), &cur)
+	err = scanMeta(w.row(s.ws.itemByKey, it.Kind, it.Address, it.ID), &cur)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -473,7 +481,7 @@ func (w *wtx) putInline(it Item, devices [][]byte, q InlineQuota) error {
 		if err := w.rememberNotice(tag, party, it.Expires); err != nil {
 			return err
 		}
-		return w.hold(occupancyKeys(it.Kind, true, false), charge)
+		return w.hold(occupancyKeys(true, false), charge)
 	}
 	present, err := w.presentDevices(it.Address, devices)
 	if err != nil {
@@ -493,7 +501,7 @@ func (w *wtx) putInline(it Item, devices [][]byte, q InlineQuota) error {
 	if _, err := w.exec(s.ws.itemInsert, it.Kind, it.ID, it.Address, it.Sender, q.Domain, int64(len(it.Data)), charge, it.Expires, data, nil, ref, seq, stateReady, sealV2, false, 0); err != nil {
 		return err
 	}
-	if err := w.addUsage(occupancyKeys(it.Kind, true, false), charge); err != nil {
+	if err := w.addUsage(occupancyKeys(true, false), charge); err != nil {
 		return err
 	}
 	if err := w.chargeNotice(q, charge, it.Expires); err != nil {
@@ -638,7 +646,7 @@ func (w *wtx) dropUnready(ref int64) error {
 	if err != nil || !ok {
 		return err
 	}
-	if err := w.subUsage(occupancyKeys(m.kind, false, m.remote), m.charge); err != nil {
+	if err := w.subUsage(occupancyKeys(false, m.remote), m.charge); err != nil {
 		return err
 	}
 	return w.subUsage(w.s.reservationKeys(m.sender, m.domain, m.remote), m.charge)
@@ -1168,9 +1176,21 @@ func (s *Store) ExpireBatch(ctx context.Context, now time.Time, limit int) (unpi
 // queueReturn puts the return for an envelope that left unpicked into the
 // outbox, in the same transaction that removes the envelope, so each
 // envelope queues one return. The outbox row does not name the recipient.
+//
+// A sender of this post office is named by the first address the person had
+// here; the return goes to the one they have now (change.go). There is none
+// for a sender who deleted the address since.
 func (w *wtx) queueReturn(m itemMeta, reason string, now time.Time) error {
-	domain := domainOf(m.sender)
-	if _, err := w.exec(w.s.ws.outboxInsert, m.id, m.sender, domain, reason, now.Unix(), now.Add(ReturnKeep).Unix()); err != nil {
+	sender := m.sender
+	if !m.remote {
+		var gone bool
+		var err error
+		if sender, gone, err = w.placeOf(m.sender); err != nil || gone {
+			return err
+		}
+	}
+	domain := domainOf(sender)
+	if _, err := w.exec(w.s.ws.outboxInsert, m.id, sender, domain, reason, now.Unix(), returnUntil(m.expires, now)); err != nil {
 		return err
 	}
 	return w.queueDomain(domain, now)
@@ -1214,11 +1234,10 @@ type Stats struct {
 	Charged     int64            // bytes of envelopes accepted whose charges have not ended (the shares count these)
 	Held        int64            // bytes that left the area since the last full hour (the cache-wide limits count these too)
 	Repeats     int64            // repeat tags held: envelopes and notices accepted or passed on whose charges have not ended
-	RepeatsBy   map[string]int64 // repeat tags per class: "local" senders, "remote" post offices, "notices"; "legacy" from before tags had parties
+	RepeatsBy   map[string]int64 // repeat tags per class: "local" senders, "remote" post offices, "notices"
 	Evicted     int64            // repeat tags pushed out over a bound since the store opened
 	InlineBytes int64            // bytes charged to inline items (returns, alerts)
 	InlineItems int64            // inline items
-	LegacyItems int64            // envelopes kept inline from before the cache area, waiting for pickup or expiry
 	Repaired    int64            // rows written around the store that it repaired or removed
 	FreeBytes   int64            // bytes in the free index
 	FreeRuns    int64            // runs in the free index
@@ -1261,12 +1280,8 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 		return st, err
 	}
 	var b int64
-	err = s.rs.usageGet.QueryRowContext(ctx, legacyKey).Scan(&b, &st.LegacyItems)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return st, err
-	}
 	st.RepeatsBy = map[string]int64{}
-	for c, name := range map[byte]string{partySender: "local", partyDomain: "remote", partyNotices: "notices", partyLegacy: "legacy"} {
+	for c, name := range map[byte]string{partySender: "local", partyDomain: "remote", partyNotices: "notices"} {
 		var n int64
 		err = s.rs.usageGet.QueryRowContext(ctx, classKey(c)).Scan(&b, &n)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {

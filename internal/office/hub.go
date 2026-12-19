@@ -16,6 +16,7 @@ import (
 type hub struct {
 	mu     sync.Mutex
 	conns  map[string]map[*streamConn]struct{} // address -> connections
+	moved  map[string]string                   // address left -> the one taken instead (move)
 	closed bool                                // draining: no new connections
 	active sync.WaitGroup                      // connections not yet done
 }
@@ -47,7 +48,49 @@ type streamConn struct {
 func (c *streamConn) alive() { c.lastActive.Store(time.Now().UnixNano()) }
 
 func newHub() *hub {
-	return &hub{conns: map[string]map[*streamConn]struct{}{}}
+	return &hub{conns: map[string]map[*streamConn]struct{}{}, moved: map[string]string{}}
+}
+
+// of returns the connections of the person of an address, whichever of
+// their addresses it is. Called under mu.
+func (h *hub) of(address string) map[*streamConn]struct{} { return h.conns[h.now(address)] }
+
+// now follows the changes of address since the office started. Called
+// under mu.
+func (h *hub) now(address string) string {
+	for {
+		to, ok := h.moved[address]
+		if !ok {
+			return address
+		}
+		address = to
+	}
+}
+
+// move makes the streams of an address follow its person to another one
+// (PROTOCOL.md, section 6.8). What was on its way then, a letter being
+// stored or a stream being opened for the address left, finds them too.
+func (h *hub) move(from, to string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	from = h.now(from)
+	if from == to {
+		return
+	}
+	delete(h.moved, to) // an address taken back
+	h.moved[from] = to
+	m := h.conns[from]
+	if m == nil {
+		return
+	}
+	delete(h.conns, from)
+	if h.conns[to] == nil {
+		h.conns[to] = map[*streamConn]struct{}{}
+	}
+	for c := range m {
+		c.address = to
+		h.conns[to][c] = struct{}{}
+	}
 }
 
 // add registers a connection. It returns false while the office drains.
@@ -59,6 +102,7 @@ func (h *hub) add(c *streamConn) bool {
 	if h.closed {
 		return false
 	}
+	c.address = h.now(c.address)
 	h.active.Add(1) // under mu and before closed: never races with wait
 	m := h.conns[c.address]
 	if m == nil {
@@ -141,7 +185,7 @@ func (h *hub) remove(c *streamConn) {
 func (h *hub) wakeAddress(address string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for c := range h.conns[address] {
+	for c := range h.of(address) {
 		select {
 		case c.wake <- struct{}{}:
 		default:
@@ -158,7 +202,7 @@ func (h *hub) dropDevices(address string, devices [][]byte) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for c := range h.conns[address] {
+	for c := range h.of(address) {
 		if gone[string(c.deviceID)] {
 			c.dropped = true
 			h.end(c)
@@ -166,14 +210,16 @@ func (h *hub) dropDevices(address string, devices [][]byte) {
 	}
 }
 
-// dropAddress closes every stream of an address that is no longer served.
+// dropAddress closes every stream of an address that is no longer served,
+// and forgets where it led.
 func (h *hub) dropAddress(address string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for c := range h.conns[address] {
+	for c := range h.of(address) {
 		c.dropped = true
 		h.end(c)
 	}
+	delete(h.moved, address)
 }
 
 // wasDropped reports whether a connection was closed because its device

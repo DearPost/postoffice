@@ -267,9 +267,9 @@ func TestGatewayRegisterHasItsOwnBudget(t *testing.T) {
 	}
 }
 
-// A request answered busy spends no rate, nor the check of its signature
-// (the review found the check spent). Its nonce is recorded, since its
-// signature verified, so that a replay of it costs no check.
+// A request answered busy spends no rate, nor the check of its signature.
+// Its nonce is recorded, since its signature verified, so that a replay of
+// it costs no check.
 func TestGatewayBusySpendsNoRate(t *testing.T) {
 	x := newGWTest(t, func(c *Config) {
 		c.MaxOfficeRequests = 1
@@ -582,8 +582,8 @@ func TestRegistrable(t *testing.T) {
 		"mail.dearpost.org": "dearpost.org",
 		"x.y.evil.example":  "evil.example",
 		"localhost":         "localhost",
-		// The review probe: names under a private suffix are free to
-		// make, and were each a registrable domain of its own.
+		// Names under a private suffix are free to
+		// make: together they are one.
 		"user.github.io":      "github.io",
 		"deep.user.github.io": "github.io",
 		"github.io":           "github.io",
@@ -633,7 +633,7 @@ func TestDomOf(t *testing.T) {
 	}
 }
 
-// The review attack on private suffixes: one free name under a suffix
+// An attack on private suffixes: one free name under a suffix
 // held all the check slots of the suffix with slow bodies, so every other
 // post office under it was answered busy. Each name gets a part of them.
 func TestGatewayOneNameCannotTakeItsSuffixsSlots(t *testing.T) {
@@ -807,9 +807,9 @@ func TestLookupPoolNamesOfASuffix(t *testing.T) {
 }
 
 // A gateway refuses bursts too small for names under a private suffix to
-// get their part of them (the review found a name's cost capped at the
-// burst, so with a burst under four batches one name took the suffix's
-// whole rate); a name gets a quarter of the rate, also in whole batches.
+// get their part of them (with a name's cost capped at the burst, one name
+// takes the suffix's whole rate if the burst is under four batches); a
+// name gets a quarter of the rate, also in whole batches.
 func TestNameBursts(t *testing.T) {
 	for field, set := range map[string]func(*Config){
 		"OfficeSignalBurst":       func(c *Config) { c.OfficeSignalBurst = 4*dearpost.MaxSignalHandles - 1 },
@@ -843,12 +843,11 @@ func TestNameBursts(t *testing.T) {
 	}
 }
 
-// A registrable domain, and a name under a private suffix, may have as many
-// sends waiting for a slot as its signal requests under way carry, at
-// least its share: its own sends never find the queue closed (the review
-// found a bound of the share answering most of an honest burst "later"
-// with a lower -send-concurrency), and past that a send is answered at
-// once.
+// A registrable domain, and a name under a private suffix, may have as
+// many sends waiting for a slot as its signal requests under way carry, at
+// least its share: its own sends never find the queue closed (a bound of
+// the share would answer most of an honest burst "later" with a lower
+// -send-concurrency), and past that a send is answered at once.
 func TestGatewayWaitingSendsPerDomain(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { c.SendConcurrency, c.SendShare, c.SlotWait = 32, 8, 2*time.Second })
 	s := x.gw.send
@@ -947,8 +946,8 @@ func (p *countingProvider) Send(ctx context.Context, t Target) Outcome {
 // The names under one private suffix together hold no more sends at once,
 // running and waiting, than one registrable domain may: its share and what
 // its requests can carry (MaxOfficeRequests of 16 handles each); the rest
-// are answered "later" at once. The review found 16 names holding all 256
-// send slots, as what all their requests carried counted for the suffix.
+// are answered "later" at once. If what all their requests carry counted
+// for the suffix, 16 names would hold all 256 send slots.
 func TestGatewaySuffixSendsAtOnce(t *testing.T) {
 	// Every send lasts until all are under way or turned away, so that
 	// all requests overlap however slow the machine.
@@ -1241,7 +1240,7 @@ func TestBreakerJittersEachAnswer(t *testing.T) {
 	}
 }
 
-// The review attack on shared networks: a co-tenant on the post office's
+// An attack on shared networks: a co-tenant on the post office's
 // IPv6 /64, or behind the same IPv4 address, holds slow bodies, spends the
 // address's request rate with garbage, and spends the network's budget
 // with forged requests naming the office. The known office, verified from

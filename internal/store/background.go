@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 )
@@ -109,57 +108,6 @@ func (s *Store) limboChanged() {
 	}
 	s.limboHead.Store(int64(s.limbo[0].tag) + 1)
 	s.releaseLater()
-}
-
-// ----- pinned keys of other post offices -----
-
-// maxPendingPins bounds the keys pinned in memory and not yet written.
-const maxPendingPins = 1024
-
-// ErrPinsBusy means too many keys of other post offices wait to be
-// pinned: the post office that called is asked to come back.
-var ErrPinsBusy = errors.New("store: too many domain keys waiting to be pinned")
-
-type pendingPin struct {
-	fingerprint []byte
-	firstSeen   int64
-}
-
-// flushPins writes the keys pinned in memory.
-func (s *Store) flushPins(ctx context.Context) error {
-	if s.pinsWaiting.Load() == 0 {
-		return nil
-	}
-	return s.wtx(ctx, func(*wtx) error { return nil }) // wtx writes them first
-}
-
-// writePins writes the keys pinned in memory in w. Every writer
-// transaction does so first while any wait, so nothing another post
-// office's request causes is committed before its key is pinned.
-func (w *wtx) writePins() error {
-	s := w.s
-	s.pinMu.Lock()
-	batch := make(map[string]pendingPin, len(s.pins))
-	for d, p := range s.pins {
-		batch[d] = p
-	}
-	s.pinMu.Unlock()
-	for d, p := range batch {
-		if _, err := w.exec(s.ws.pinInsert, d, p.fingerprint, p.firstSeen); err != nil {
-			return err
-		}
-	}
-	w.afterCommit(func() {
-		s.pinMu.Lock()
-		for d, p := range batch {
-			if q, ok := s.pins[d]; ok && string(q.fingerprint) == string(p.fingerprint) {
-				delete(s.pins, d)
-			}
-		}
-		s.pinsWaiting.Store(int32(len(s.pins)))
-		s.pinMu.Unlock()
-	})
-	return nil
 }
 
 // ----- bodies that do not read back -----

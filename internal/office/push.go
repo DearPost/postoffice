@@ -138,7 +138,7 @@ func (o *Office) pokePush() {
 func (h *hub) deviceConnected(address string, deviceID []byte) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for c := range h.conns[address] {
+	for c := range h.of(address) {
 		if bytes.Equal(c.deviceID, deviceID) {
 			return true
 		}
@@ -246,8 +246,10 @@ func (o *Office) pushRound(ctx context.Context, rows []store.PushTarget, now tim
 			since := sinceOr(r.Since, now)
 			updates = append(updates, store.PushUpdate{DeviceID: r.DeviceID, Gen: r.Gen, Action: store.PushAt, Due: since.Add(pushStreamGrace), Since: since})
 		default:
-			_, domain := dearpost.SplitAddress(r.Address)
-			k := batchKey{r.Gateway, domain}
+			// The gateway takes signals for a handle only from the domain
+			// it was issued to, also after the person changed to an
+			// address on another one (sections 6.8 and 11.4).
+			k := batchKey{r.Gateway, r.Domain}
 			if _, ok := batches[k]; !ok {
 				keys = append(keys, k)
 			}
@@ -580,7 +582,7 @@ func (o *Office) handlePushRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodePushUnavailable, "")
 		return
 	}
-	if err := o.store.SetPushHandle(r.Context(), a.deviceID, gw, out.Handle, expires); errors.Is(err, store.ErrNotFound) {
+	if err := o.store.SetPushHandleOf(r.Context(), a.deviceID, domain, gw, out.Handle, expires); errors.Is(err, store.ErrNotFound) {
 		// The device left its address record while the gateway answered.
 		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
 		return

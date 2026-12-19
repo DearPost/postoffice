@@ -1,11 +1,9 @@
 package store
 
 import (
-	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -44,7 +42,6 @@ const (
 	partyBucket  = 'b' // a bucket of senders of another post office
 	partyDomain  = 'd' // a sending domain (registrable), for its envelopes
 	partyNotices = 'n' // another post office, for its return notices
-	partyLegacy  = 'L' // repeat tags kept from before tags had parties
 	hashRepeat   = 'r' // a repeat tag
 	hashBucket   = 'k' // the bucket of a sender of another post office
 	hashUpload   = 'u' // a finished upload
@@ -118,9 +115,8 @@ func (s *Store) uploadTag(sender string, id []byte) []byte {
 	return s.keyed(hashUpload, []byte(sender), id)
 }
 
-// loadHashKey reads the key file, or makes it: from the key that
-// migration 0504 kept in the database, or new. The database keeps no copy.
-func (s *Store) loadHashKey(ctx context.Context) error {
+// loadHashKey reads the key file, or makes it. The database keeps no copy.
+func (s *Store) loadHashKey() error {
 	path := s.opt.KeyPath
 	key, err := os.ReadFile(path)
 	switch {
@@ -129,13 +125,8 @@ func (s *Store) loadHashKey(ctx context.Context) error {
 			return fmt.Errorf("store: %s holds %d bytes, not a key of %d", path, len(key), hashKeyLen)
 		}
 	case errors.Is(err, os.ErrNotExist):
-		err := s.db.QueryRowContext(ctx, `SELECT value FROM cache_meta WHERE key = 'charge_key'`).Scan(&key)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && len(key) != hashKeyLen) {
-			key = make([]byte, hashKeyLen)
-			if _, err := rand.Read(key); err != nil {
-				return err
-			}
-		} else if err != nil {
+		key = make([]byte, hashKeyLen)
+		if _, err := rand.Read(key); err != nil {
 			return err
 		}
 		if err := writeKeyFile(path, key); err != nil {
@@ -145,10 +136,7 @@ func (s *Store) loadHashKey(ctx context.Context) error {
 		return err
 	}
 	s.hashKey = key
-	// The file is durable; the copy in the database goes (overwritten,
-	// since the database deletes securely).
-	_, err = s.db.ExecContext(ctx, `DELETE FROM cache_meta WHERE key = 'charge_key'`)
-	return err
+	return nil
 }
 
 // writeKeyFile writes a key so that a crash leaves either no file or the

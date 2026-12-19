@@ -121,7 +121,7 @@ func returnItem(sender string, rn dearpost.ReturnNotice, now time.Time) store.It
 		ID:      rn.EnvelopeID,
 		Address: sender,
 		Size:    int64(len(data)),
-		Expires: now.Add(dearpost.EnvelopeTTL).Unix(),
+		Expires: now.Add(dearpost.ReturnNoticeTTL).Unix(),
 		Data:    data,
 	}
 }
@@ -131,8 +131,8 @@ func returnItem(sender string, rn dearpost.ReturnNotice, now time.Time) store.It
 // for the wake-up, and handleFedReturn answers on the step, like an
 // envelope, so the answer does not show whether the sender is online.
 func (o *Office) deliverReturn(ctx context.Context, sender string, rn dearpost.ReturnNotice, fromDomain string) error {
-	rec, err := o.localRecord(ctx, sender)
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, errAddressClosed) {
+	rec, err := o.mailboxRecord(ctx, sender)
+	if noMailbox(err) {
 		return nil // sender address is gone or closed; nothing to do
 	}
 	if err != nil {
@@ -365,8 +365,8 @@ func (o *Office) returnDone(ctx context.Context, r store.OutboundReturn) {
 
 // deliverQueuedReturn gives a return to the devices of a local sender.
 func (o *Office) deliverQueuedReturn(ctx context.Context, r store.OutboundReturn, now time.Time) {
-	rec, err := o.localRecord(ctx, r.Sender)
-	if errors.Is(err, store.ErrNotFound) || errors.Is(err, errAddressClosed) {
+	rec, err := o.mailboxRecord(ctx, r.Sender)
+	if noMailbox(err) {
 		o.metrics.returnsDropped.Add(1)
 		o.returnDone(ctx, r) // the sender's address is gone or closed
 		return
@@ -449,7 +449,7 @@ func (o *Office) sendQueuedReturn(ctx context.Context, domain string, r store.Ou
 	return 0, false
 }
 
-// expireReturns deletes returns kept for 7 days without delivery and
+// expireReturns deletes returns that could not be delivered in time and
 // updates the outbox gauges.
 func (o *Office) expireReturns(ctx context.Context) {
 	now := o.cfg.Now()
@@ -463,7 +463,7 @@ func (o *Office) expireReturns(ctx context.Context) {
 		}
 		if n > 0 {
 			o.metrics.returnsGivenUp.Add(n)
-			o.log.Warn("returns could not be delivered for 7 days and were deleted", "count", n)
+			o.log.Warn("returns could not be delivered in time and were deleted", "count", n)
 		}
 		if n < 1000 {
 			break
@@ -492,14 +492,14 @@ func (o *Office) housekeeping(ctx context.Context) {
 	if err := o.store.Vacuum(ctx); err != nil && ctx.Err() == nil {
 		o.log.Warn("vacuum", "err", err)
 	}
-	o.finishRebinds(ctx)
+	o.settlePeople(ctx)
 	o.expireReturns(ctx)
 	o.nonces.cleanup(now)
 	o.ab.cleanup(now)
 	o.om.cleanup(now)
 	o.acceptKeys.cleanup(now)
 	o.adjustStep(ctx, now)
-	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.partLimit, o.replaceLimit, o.ownLookups} {
+	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.changeLimit, o.partLimit, o.replaceLimit, o.ownLookups} {
 		l.cleanup(now)
 	}
 	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit, o.identityFailures} {
@@ -510,16 +510,26 @@ func (o *Office) housekeeping(ctx context.Context) {
 
 // Sweep runs all periodic work that is due now, one step after another:
 // expiry, cache maintenance, returns and housekeeping. Tests call it.
-// Rebinds whose hold ended finish first, so that the letters left for the
-// devices they retire go back in the same sweep.
+// Rebinds whose hold ended finish first, and addresses whose deletion is
+// due go, so that the letters left for their devices go back in the same
+// sweep.
 func (o *Office) Sweep(ctx context.Context) {
-	o.finishRebinds(ctx)
+	o.settlePeople(ctx)
 	o.expire(ctx, 0)
 	if err := o.store.Maintain(ctx); err != nil {
 		o.log.Error("cache maintenance", "err", err)
 	}
 	o.drainReturns(ctx)
 	o.housekeeping(ctx)
+}
+
+// settlePeople ends what has waited its time: rebinds on hold, then
+// deletions (a rebind ends one that waits), then the devices of people who
+// moved to another post office.
+func (o *Office) settlePeople(ctx context.Context) {
+	o.finishRebinds(ctx)
+	o.deletePeople(ctx)
+	o.forgetAway(ctx)
 }
 
 // expireTickBudget bounds the expiry work of one tick, so a backlog after
@@ -530,11 +540,12 @@ const expireTickBudget = 200 * time.Millisecond
 // that slow calls to other post offices never hold up expiry: expiry and
 // cache maintenance in small bounded steps, returns as soon as they are
 // queued (and every SweepEvery for retries), housekeeping every
-// SweepEvery, checks of hosted domains, push signals, reports of abuse to
+// SweepEvery, checks of hosted domains, looks at domains whose new keys
+// wait, push signals, reports of abuse to
 // other post offices, and the epochs of the key transparency log.
 func (o *Office) Run(ctx context.Context) {
 	var wg sync.WaitGroup
-	wg.Add(6)
+	wg.Add(7)
 	go func() {
 		defer wg.Done()
 		o.pushLoop(ctx)
@@ -547,6 +558,21 @@ func (o *Office) Run(ctx context.Context) {
 	go func() {
 		defer wg.Done()
 		o.kt.run(ctx)
+	}()
+	go func() {
+		// Looks at domains whose new domain keys wait.
+		defer wg.Done()
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		looks := newKeyLooks()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				o.lookAtWaitingKeys(ctx, looks)
+			}
+		}
 	}()
 	go func() {
 		// Domain checks wait on DNS, so they run apart from the rest.

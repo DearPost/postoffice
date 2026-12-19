@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -135,43 +134,6 @@ func TestPrekeyStore(t *testing.T) {
 	s.db.QueryRow(`SELECT COUNT(*) FROM prekey_state WHERE device_id = ?`, dev).Scan(&rows)
 	if rows != 0 {
 		t.Fatal("prekey state kept for a removed device")
-	}
-}
-
-// TestPrekeyMigration: a database from before 0700 gets each device's
-// watermark from the highest id it holds.
-func TestPrekeyMigration(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "office.db")
-	db, err := sql.Open("sqlite", "file:"+path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, q := range []string{
-		schemaInitial,
-		`CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied INTEGER NOT NULL)`,
-		`INSERT INTO schema_migrations VALUES ('0001_initial', 0)`,
-		`INSERT INTO devices VALUES (x'01', 'a@b.test'), (x'02', 'c@b.test')`,
-		`INSERT INTO prekeys VALUES (x'01', 7, 'one-time', 0, x''), (x'01', 9, 'last-resort', 99, x''), (x'01', 8, 'one-time', 0, x'')`,
-	} {
-		if _, err := db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	db.Close()
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	ctx := context.Background()
-	if st, _ := s.PrekeyStatus(ctx, []byte{1}); st != (PrekeyStatus{OneTimeLeft: 2, NextID: 10}) {
-		t.Fatalf("migrated status %+v", st)
-	}
-	if st, _ := s.PrekeyStatus(ctx, []byte{2}); st != (PrekeyStatus{}) {
-		t.Fatalf("device without prekeys %+v", st)
-	}
-	if _, err := s.UploadPrekeys(ctx, []byte{1}, prekeys([]byte{1}, "one-time", 9, 9, 0), 200); !errors.Is(err, ErrPrekeyIDLow) {
-		t.Fatalf("migrated watermark not enforced: %v", err)
 	}
 }
 

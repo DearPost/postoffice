@@ -17,7 +17,7 @@ func (o *Office) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		return
 	}
-	resp := dearpost.SettingsResponse{OldEmailHere: o.oldEmailHere(a.address), Languages: refusalLanguages()}
+	resp := dearpost.SettingsResponse{OldEmailHere: o.oldEmailHere(a.address)}
 	st, err := o.store.AddressSettings(r.Context(), a.address)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -31,6 +31,10 @@ func (o *Office) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp.Settings = &s
+	}
+	if err := o.changeSettings(r.Context(), a, &resp); err != nil {
+		o.internal(w, err)
+		return
 	}
 	writeCBOR(w, http.StatusOK, resp)
 }

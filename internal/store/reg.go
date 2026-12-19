@@ -195,8 +195,8 @@ func checkGrantTx(ctx context.Context, tx *sql.Tx, hash []byte, domain, address 
 	if owner != gOwner {
 		return "", ErrGrant // given by a previous owner of the domain
 	}
-	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM reg_hosted_addresses WHERE domain = ? AND owner = ? AND closed = 0`, domain, owner).Scan(&n); err != nil {
+	n, err := openHosted(ctx, tx, domain, owner)
+	if err != nil {
 		return "", err
 	}
 	if n >= maxAddresses {
@@ -442,10 +442,15 @@ func (s *Store) ReturnNameRefusal(ctx context.Context, slot RefusalSlot) error {
 	return err
 }
 
-// AddressAccount returns the account hash an address was registered with.
+// AddressAccount returns the account hash an address was registered with,
+// or for an address of a later change, the one its person registered with.
 func (s *Store) AddressAccount(ctx context.Context, address string) ([]byte, error) {
+	person, err := s.PersonOf(ctx, address)
+	if err != nil {
+		return nil, err
+	}
 	var a []byte
-	err := s.rdb.QueryRowContext(ctx, `SELECT account FROM reg_address_accounts WHERE address = ?`, address).Scan(&a)
+	err = s.rdb.QueryRowContext(ctx, `SELECT account FROM reg_address_accounts WHERE address = ?`, person).Scan(&a)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -459,53 +464,6 @@ func (s *Store) DeviceExists(ctx context.Context, deviceID []byte) (bool, error)
 		return false, nil
 	}
 	return err == nil, err
-}
-
-// ----- Look-alike skeletons of addresses issued before they were kept -----
-
-// Meta returns a value of the registration metadata.
-func (s *Store) Meta(ctx context.Context, key string) ([]byte, error) {
-	var v []byte
-	err := s.rdb.QueryRowContext(ctx, `SELECT value FROM reg_meta WHERE key = ?`, key).Scan(&v)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	return v, err
-}
-
-// AddressesAfter lists up to limit addresses after the given one, in order.
-func (s *Store) AddressesAfter(ctx context.Context, after string, limit int) ([]string, error) {
-	rows, err := s.rdb.QueryContext(ctx, `SELECT address FROM addresses WHERE address > ? ORDER BY address LIMIT ?`, after, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var a string
-		if err := rows.Scan(&a); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
-}
-
-// AddSkeletons stores skeleton hashes and, if done, the metadata key that
-// marks the backfill finished.
-func (s *Store) AddSkeletons(ctx context.Context, hashes [][]byte, doneKey string) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		for _, h := range hashes {
-			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO reg_skeletons(hash) VALUES (?)`, h); err != nil {
-				return err
-			}
-		}
-		if doneKey != "" {
-			_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO reg_meta(key, value) VALUES (?, ?)`, doneKey, []byte{1})
-			return err
-		}
-		return nil
-	})
 }
 
 // ----- Rebind (PROTOCOL.md, section 6.7) -----
@@ -559,7 +517,7 @@ type RebindStart struct {
 func (s *Store) StartRebind(ctx context.Context, r RebindStart, now time.Time) error {
 	return s.wtx(ctx, func(w *wtx) error {
 		tx := w.tx
-		res, err := tx.ExecContext(ctx, `UPDATE addresses SET version = ?, record = ? WHERE address = ? AND version = ?`, r.Version, r.Record, r.Address, r.PrevVersion)
+		res, err := tx.ExecContext(ctx, `UPDATE addresses SET version = ?, record = ? WHERE address = ? AND version = ? AND left_at = 0`, r.Version, r.Record, r.Address, r.PrevVersion)
 		if err != nil {
 			return err
 		}
@@ -619,7 +577,7 @@ func (w *wtx) removeDevices(ids [][]byte) error {
 func (s *Store) CancelRebind(ctx context.Context, address string, prevVersion, version uint64, record []byte, remove [][]byte, now time.Time) error {
 	return s.wtx(ctx, func(w *wtx) error {
 		tx := w.tx
-		res, err := tx.ExecContext(ctx, `UPDATE addresses SET version = ?, record = ? WHERE address = ? AND version = ?`, version, record, address, prevVersion)
+		res, err := tx.ExecContext(ctx, `UPDATE addresses SET version = ?, record = ? WHERE address = ? AND version = ? AND left_at = 0`, version, record, address, prevVersion)
 		if err != nil {
 			return err
 		}
@@ -670,6 +628,10 @@ func (s *Store) FinishRebind(ctx context.Context, address string, version uint64
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
+		}
+		// Whoever asked to delete the address does not hold it any more.
+		if _, err := w.tx.ExecContext(ctx, `DELETE FROM address_deletions WHERE person = COALESCE((SELECT NULLIF(person, '') FROM addresses WHERE address = ?1), ?1)`, address); err != nil {
+			return err
 		}
 		return w.removeDevices(remove)
 	})
@@ -775,6 +737,11 @@ func (e *AddsError) Is(target error) bool { return target == ErrTooManyAdds }
 func (s *Store) AddDomain(ctx context.Context, d HostedDomain, lim ClaimLimits, now time.Time) (HostedDomain, error) {
 	out := d
 	err := s.tx(ctx, func(tx *sql.Tx) error {
+		if known, err := knownTx(ctx, tx, d.Owner); err != nil {
+			return err
+		} else if !known {
+			return ErrNotFound // the owner's address was deleted meanwhile
+		}
 		existing, err := scanDomain(tx.QueryRowContext(ctx, `SELECT `+domainColumns+` FROM reg_domains WHERE domain = ? AND owner = ?`, d.Domain, d.Owner))
 		if err == nil {
 			out = existing
@@ -976,7 +943,10 @@ func (r TakeoverRule) Allows(d HostedDomain, now time.Time) bool {
 // DomainChange is what saving a claim changed for the addresses on the
 // domain.
 type DomainChange struct {
-	Closed   []string // the previous owner's addresses, closed because the domain passed to this owner
+	// Closed are the previous owner's addresses, closed because the domain
+	// passed to this owner, without those whose people left them for
+	// another address before: they have no devices there.
+	Closed   []string
 	Restored []string // this owner's addresses served again
 }
 
@@ -1116,7 +1086,9 @@ func (w *wtx) takeOverDomain(domain, owner string, now time.Time) (DomainChange,
 	ctx, tx := w.ctx, w.tx
 	var ch DomainChange
 	var err error
-	if ch.Closed, err = addressesTx(ctx, tx, `SELECT address FROM reg_hosted_addresses WHERE domain = ? AND owner != ? AND closed = 0`, domain, owner); err != nil {
+	if ch.Closed, err = addressesTx(ctx, tx, `SELECT h.address FROM reg_hosted_addresses h WHERE h.domain = ? AND h.owner != ? AND h.closed = 0
+		AND NOT EXISTS (SELECT 1 FROM addresses a WHERE a.address = h.address AND a.left_at != 0
+			AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.address = a.address))`, domain, owner); err != nil {
 		return ch, err
 	}
 	if ch.Restored, err = addressesTx(ctx, tx, `SELECT address FROM reg_hosted_addresses WHERE domain = ? AND owner = ? AND closed != 0`, domain, owner); err != nil {
@@ -1190,11 +1162,14 @@ func (s *Store) SaveMovePointer(ctx context.Context, address string, pointer []b
 }
 
 // MovePointer returns the move pointer kept for an address closed at or
-// after closedSince, or nil.
+// after closedSince, or nil. For an address its person left before it was
+// closed, that is the pointer they show for it.
 func (s *Store) MovePointer(ctx context.Context, address string, closedSince time.Time) ([]byte, error) {
 	var p []byte
-	err := s.rdb.QueryRowContext(ctx, `SELECT m.pointer FROM reg_moves m JOIN reg_hosted_addresses h ON h.address = m.address
-		WHERE m.address = ? AND h.closed != 0 AND h.closed >= ?`, address, closedSince.Unix()).Scan(&p)
+	err := s.rdb.QueryRowContext(ctx, `SELECT COALESCE(
+			(SELECT m.pointer FROM reg_moves m WHERE m.address = h.address),
+			(SELECT l.pointer FROM address_left l WHERE l.address = h.address AND l.show != 0)
+		) FROM reg_hosted_addresses h WHERE h.address = ? AND h.closed != 0 AND h.closed >= ?`, address, closedSince.Unix()).Scan(&p)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1214,8 +1189,8 @@ func (s *Store) DeleteDomainClaim(ctx context.Context, domain, owner string) err
 			return err
 		}
 		if state != DomainPending {
-			var n int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM reg_hosted_addresses WHERE domain = ? AND owner = ? AND closed = 0`, domain, owner).Scan(&n); err != nil {
+			n, err := openHosted(ctx, tx, domain, owner)
+			if err != nil {
 				return err
 			}
 			if n > 0 {
@@ -1231,11 +1206,10 @@ func (s *Store) DeleteDomainClaim(ctx context.Context, domain, owner string) err
 }
 
 // HostedAddresses returns how many addresses owner gave out on a hosted
-// domain and still holds.
+// domain and still holds. One its person left for another address does not
+// count.
 func (s *Store) HostedAddresses(ctx context.Context, domain, owner string) (int, error) {
-	var n int
-	err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM reg_hosted_addresses WHERE domain = ? AND owner = ? AND closed = 0`, domain, owner).Scan(&n)
-	return n, err
+	return openHosted(ctx, s.rdb, domain, owner)
 }
 
 // AddGrant stores a one-time grant for an address on a hosted domain. A
@@ -1314,8 +1288,8 @@ func (s *Store) AddAppAttestKey(ctx context.Context, keyID, publicKey []byte, no
 // return with the reason closed for each envelope no device picked up.
 func (w *wtx) closeItems(address string, now time.Time) error {
 	// Every kind is named, so the lookup uses the key (kind, address, id).
-	rows, err := w.tx.QueryContext(w.ctx, `SELECT `+itemCols+` FROM items WHERE kind IN (?, ?, ?, ?, ?) AND address = ?`,
-		KindEnvelope, KindReturn, KindRebind, KindDomain, KindUpload, address)
+	rows, err := w.tx.QueryContext(w.ctx, `SELECT `+itemCols+` FROM items WHERE kind IN (?, ?, ?, ?, ?, ?) AND address = ?`,
+		KindEnvelope, KindReturn, KindRebind, KindDomain, KindAddress, KindUpload, address)
 	if err != nil {
 		return err
 	}

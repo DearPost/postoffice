@@ -171,6 +171,17 @@ func (r *Resolver) discover(ctx context.Context, domain string) (cachedDescripto
 	return c, nil
 }
 
+// fetchedAt returns when the descriptor d of a domain was fetched, or now
+// if another one is held by now.
+func (r *Resolver) fetchedAt(domain string, d dearpost.OfficeDescriptor) time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.cache[domain]; ok && c.d.DomainKey.Equal(d.DomainKey) {
+		return c.fetched
+	}
+	return r.Now()
+}
+
 // Refresh returns the descriptor of a domain fetched again, for a signature
 // that failed under the cached one's key, as the key may have changed. If
 // a fetch was tried less than refreshAfter ago, the descriptor held is
@@ -583,6 +594,9 @@ type fedClient struct {
 	now      func() time.Time
 	gate     *outGate
 	mem      *budget
+	// keyCounts refuses a post office whose domain key changed and does
+	// not count yet (errKeyWaits): it is called again later.
+	keyCounts func(ctx context.Context, domain string, d dearpost.OfficeDescriptor, fetched time.Time) error
 }
 
 // outbound is a call to another post office.
@@ -594,6 +608,11 @@ type outbound struct {
 	size         int64
 	sum          []byte
 	limit        int64 // the most answer bytes read
+	// lookup marks a lookup or prekey claim of a device, which goes out
+	// also while the domain's new key does not count here yet: the device
+	// judges the answer by a wait of its own, which so runs at the same
+	// time as ours (PROTOCOL.md, section 5.1).
+	lookup bool
 }
 
 // answer is the answer of another post office. Its data holds memory of
@@ -637,6 +656,14 @@ func (f *fedClient) call(ctx context.Context, domain string, out outbound) (answ
 	held.release()
 	if err != nil {
 		return answer{}, err
+	}
+	if f.keyCounts != nil && !out.lookup {
+		if err := f.keyCounts(ctx, domain, d, f.resolver.fetchedAt(domain, d)); err != nil {
+			if errors.Is(err, errKeyWaits) {
+				return answer{}, ErrOfficeDown
+			}
+			return answer{}, err
+		}
 	}
 	u := strings.TrimRight(d.API, "/") + out.path
 	var body io.Reader

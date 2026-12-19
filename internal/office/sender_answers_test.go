@@ -23,8 +23,7 @@ import (
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
-// Regression tests for attacks on the cache and its intake: each one
-// failed against the design it guards against.
+// Attacks on the cache and its intake.
 
 // xffTransport sends every request as if from ip, through a trusted proxy.
 type xffTransport struct{ ip string }

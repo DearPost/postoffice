@@ -179,7 +179,7 @@ func TestFairSlotsWaitingIsBounded(t *testing.T) {
 	}
 }
 
-// The review attack on the full waiting room: two keys kept it full, and a
+// An attack on the full waiting room: two keys kept it full, and a
 // third key, with no waiter at all, was refused at once. It now takes the
 // place of the newest waiter of the key with the most, and gets the next
 // freed slot in turn.
@@ -416,7 +416,7 @@ func sendRace(t *testing.T, sybils, conc int, sybilsEstablished, victimEstablish
 	return nSent.Load(), nLater.Load()
 }
 
-// The review attack on the send slots: many registrable domains, each
+// An attack on the send slots: many registrable domains, each
 // within its own share, keep every send slot of a push service busy. New
 // domains hold at most a quarter of the slots, so an established post
 // office keeps its full share; among established domains, freed slots go

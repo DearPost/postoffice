@@ -87,7 +87,7 @@ func OpenOfficeDB(path string) (*OfficeDB, error) {
 	db.SetMaxOpenConns(1)
 	err = checkOfficeDB(db)
 	if err == nil {
-		err = migrateOfficeDB(db)
+		err = createOfficeDB(db)
 	}
 	if err != nil {
 		db.Close()
@@ -130,44 +130,25 @@ func corruption(err error) error {
 	return err
 }
 
-// officeColumns are the columns added after the first version, with their
-// definitions; a store made by an earlier version gets them on open.
-var officeColumns = [][2]string{
-	{"since", "INTEGER NOT NULL DEFAULT 0"},
-	{"past", "BLOB"},
-	{"first_seen", "INTEGER NOT NULL DEFAULT 0"},
-	{"key_used", "INTEGER NOT NULL DEFAULT 0"},
-	{"changes", "BLOB"},
-	{"proof_devices", "INTEGER NOT NULL DEFAULT 0"},
-	{"proof_days", "INTEGER NOT NULL DEFAULT 0"},
-	{"proof_day", "INTEGER NOT NULL DEFAULT 0"},
-	{"proof_of_name", "INTEGER NOT NULL DEFAULT 0"},
-}
-
-// migrateOfficeDB creates the table, or adds the columns that a store made
-// by an earlier version lacks.
-func migrateOfficeDB(db *sql.DB) error {
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS offices (
-		domain      TEXT PRIMARY KEY,
-		key         BLOB NOT NULL,
-		valid_until INTEGER NOT NULL,
-		fetched     INTEGER NOT NULL,
-		last_used   INTEGER NOT NULL
-	) WITHOUT ROWID`); err != nil {
-		return err
-	}
-	for _, col := range officeColumns {
-		var n int
-		if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('offices') WHERE name = ?`, col[0]).Scan(&n); err != nil {
-			return err
-		}
-		if n == 0 {
-			if _, err := db.Exec(`ALTER TABLE offices ADD COLUMN ` + col[0] + ` ` + col[1]); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+// createOfficeDB creates the table of a new store.
+func createOfficeDB(db *sql.DB) error {
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS offices (
+		domain        TEXT PRIMARY KEY,
+		key           BLOB NOT NULL,
+		valid_until   INTEGER NOT NULL,
+		fetched       INTEGER NOT NULL,
+		last_used     INTEGER NOT NULL,
+		since         INTEGER NOT NULL DEFAULT 0,
+		past          BLOB,
+		first_seen    INTEGER NOT NULL DEFAULT 0,
+		key_used      INTEGER NOT NULL DEFAULT 0,
+		changes       BLOB,
+		proof_devices INTEGER NOT NULL DEFAULT 0,
+		proof_days    INTEGER NOT NULL DEFAULT 0,
+		proof_day     INTEGER NOT NULL DEFAULT 0,
+		proof_of_name INTEGER NOT NULL DEFAULT 0
+	) WITHOUT ROWID`)
+	return err
 }
 
 // LoadOffices returns every saved key.

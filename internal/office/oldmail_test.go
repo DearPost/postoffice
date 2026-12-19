@@ -154,7 +154,7 @@ func openOldEmail(t *testing.T, c *client.Client) []dearpost.OldEmail {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := c.OfficeKey(ctx)
+	keys, err := c.OfficeKeys(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,12 @@ func openOldEmail(t *testing.T, c *client.Client) []dearpost.OldEmail {
 		if _, err := c.Device.Open(*it.Envelope); err == nil {
 			t.Error("old email opens as a letter")
 		}
-		m, err := c.Device.OpenOldEmail(*it.Envelope, key)
+		m, err := c.Device.OpenOldEmail(*it.Envelope, keys[0])
+		for _, key := range keys[1:] {
+			if err != nil {
+				m, err = c.Device.OpenOldEmail(*it.Envelope, key)
+			}
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -237,11 +242,15 @@ func TestOldEmailRefusals(t *testing.T) {
 	d.cmd("RCPT TO:<anna@other.test>", 550)
 	d.cmd("RCPT TO:<postmaster@b.test>", 550) // no postmaster here: the front server keeps it
 	text := d.cmd("RCPT TO:<Boris@B.test>", 550)
-	if !strings.HasPrefix(text, "5.7.1 boris@b.test poluchaet pisma tolko cherez DearPost") {
+	// In English: the page the link opens is in Russian.
+	if !strings.HasPrefix(text, "5.7.1 boris@b.test receives letters only through DearPost") {
 		t.Fatalf("refusal %q", text)
 	}
 	link := text[strings.Index(text, "https://"):]
 	link = strings.ReplaceAll(link, "\n5.7.1 ", "")
+	if !strings.HasPrefix(link, dearpost.InviteLinkBase+"?lang=ru#") {
+		t.Fatalf("link %q", link)
+	}
 	inv, err := dearpost.ParseInvitationLink(link)
 	if err != nil || inv.Address != "boris@b.test" || string(inv.IdentityFingerprint) != string(boris.Device.Identity.Public().Fingerprint()) || inv.Token != nil {
 		t.Fatalf("invitation %+v %v", inv, err)
@@ -261,7 +270,7 @@ func TestOldEmailRefusals(t *testing.T) {
 	}
 	d.cmd("RSET", 250)
 
-	// Regression (P5): over LMTP a refusal at RCPT made the front server
+	// Regression: over LMTP a refusal at RCPT made the front server
 	// write a notice, often to a forged sender. The front server has
 	// accepted the message already and checked the recipients during its
 	// own session (section 12.7). Every
@@ -272,9 +281,8 @@ func TestOldEmailRefusals(t *testing.T) {
 	l.cmd("LHLO front.b.test", 250)
 	r := l.send("friend@example.org", []string{"absent@b.test", "anna@other.test", "postmaster@b.test", "Boris@B.test", "anna@b.test"}, "Subject: hi\n\nhello", true)
 	// Recipients that are not DearPost addresses were routed here by
-	// mistake: the front server keeps their mail (regression: it was
-	// dropped).
-	for i, want := range []string{"", "", "", "boris@b.test poluchaet pisma tolko cherez DearPost", "Delivered"} {
+	// mistake: the front server keeps their mail.
+	for i, want := range []string{"", "", "", "boris@b.test receives letters only through DearPost", "Delivered"} {
 		prefix := "250 2.0.0 Not delivered: " + want
 		switch want {
 		case "":
@@ -439,7 +447,7 @@ func TestPolicyAndSocketmap(t *testing.T) {
 		t.Fatalf("postmaster: %q", a)
 	}
 	a := ask("friend@example.org", "boris@b.test", "192.0.2.1")
-	if !regexp.MustCompile(`^550 5\.7\.1 boris@b\.test receives letters only through DearPost, .* it is free: https://dearpost\.app/invite#[A-Za-z0-9_-]+$`).MatchString(a) {
+	if !regexp.MustCompile(`^550 5\.7\.1 boris@b\.test receives letters only through DearPost, .* it is free: https://dearpost\.app/invite\?lang=en#[A-Za-z0-9_-]+$`).MatchString(a) {
 		t.Fatalf("refusal: %q", a)
 	}
 	if a := ask("friend@example.org", "absent@b.test", "192.0.2.1"); !strings.HasPrefix(a, "550 5.1.1") {
@@ -498,7 +506,7 @@ func TestSettings(t *testing.T) {
 	ctx := context.Background()
 	anna := w.user("anna@b.test")
 	s, resp, err := anna.Settings(ctx)
-	if err != nil || !s.OldEmail || s.Language != "en" || s.Version != 0 || !resp.OldEmailHere || strings.Join(resp.Languages, ",") != "en,ru" {
+	if err != nil || !s.OldEmail || s.Language != "en" || s.Version != 0 || !resp.OldEmailHere {
 		t.Fatalf("defaults %+v %+v %v", s, resp, err)
 	}
 	if _, err := anna.PutSettings(ctx, false, "ru", 1); err != nil {
@@ -566,8 +574,10 @@ func TestOldEmailKindOnlyFromOffice(t *testing.T) {
 		t.Fatalf("client old email: %v", err)
 	}
 	body := dearpost.MustMarshal(dearpost.Delivery{Envelope: env, From: "alice@a.test", SHA256: sumOf(env)})
+	// Another post office hands over only role mail for its service
+	// address (section 12.10): from a person, old email is refused.
 	resp, _, err := w.offices["a.test"].fed.do(ctx, "b.test", "POST", "/v0/federation/envelopes", "a.test", body)
-	if err != nil || resp.StatusCode != 400 {
+	if err != nil || resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("federated old email: %v %v", resp, err)
 	}
 }
@@ -824,7 +834,7 @@ func TestPolicySizeAndEndOfMessage(t *testing.T) {
 	}
 	// With DearPost recipients only it is refused, also when the front
 	// server counts its recipients differently from us: one given twice,
-	// or one refused by a later restriction (regression).
+	// or one refused by a later restriction.
 	before, _ := o.om.holds.held("anna@b.test", w.clk.Now())
 	ask("RCPT", "anna@b.test", "0", "0")
 	ask("RCPT", "anna@b.test", "0", "0")
@@ -837,9 +847,9 @@ func TestPolicySizeAndEndOfMessage(t *testing.T) {
 }
 
 // Room is reserved at the end of a message, with its real size, until the
-// front server hands it over by LMTP, so that messages admitted at the same
-// time cannot together take more than there is (regression). RCPT reserves
-// nothing (regression S3).
+// front server hands it over by LMTP, so that messages admitted at the
+// same time cannot together take more than there is. RCPT reserves
+// nothing.
 func TestRoomReservedAtEndOfMessage(t *testing.T) {
 	w := newWorld(t, 1<<30, "b.test")
 	ctx := context.Background()
@@ -957,7 +967,7 @@ func TestQueuedTooLongBouncesOnlyAuthenticated(t *testing.T) {
 	}{
 		{"friend@example.org", "Authentication-Results: front.b.test;\n\tspf=pass (sender SPF authorized) smtp.mailfrom=friend@example.org\n", "554 5.3.1"},
 		// DMARC or DKIM alone vouches for the From field, not for the
-		// envelope sender the notice would go to (regression).
+		// envelope sender the notice would go to.
 		{"friend@mail.example.org", "Authentication-Results: front.b.test; dkim=pass header.d=example.org;\n\tdmarc=pass (policy=reject) header.from=example.org\n", "250 2.0.0 Not delivered"},
 		{"friend@example.org", "Authentication-Results: front.b.test; spf=pass smtp.mailfrom=other@example.net\n", "250 2.0.0 Not delivered"},
 		{"friend@example.org", "Authentication-Results: front.b.test; spf=softfail smtp.mailfrom=friend@example.org\n", "250 2.0.0 Not delivered"},
@@ -992,7 +1002,7 @@ func TestQueuedTooLongBouncesOnlyAuthenticated(t *testing.T) {
 func TestRefusalKeepsLinkWhole(t *testing.T) {
 	for _, n := range []int{100, 300, 470, 600} {
 		link := "https://dearpost.app/invite#" + strings.Repeat("A", n)
-		text := refusalText("en", "anna@b.test", link)
+		text := refusalText("anna@b.test", link)
 		if !strings.HasSuffix(text, link) || len(text) > maxRefusalText && text != link {
 			t.Fatalf("link of %d: %q", n, text)
 		}
@@ -1056,7 +1066,7 @@ func TestMilterDecisions(t *testing.T) {
 		}
 	}
 	// A refused message gives back the room reserved for it at the end of
-	// data, and only its own (regression N6); an admitted one goes on.
+	// data, and only its own; an admitted one goes on.
 	policy := o.PolicyHandler()
 	admit := func(inst, queue string) {
 		for _, state := range []string{"RCPT", "END-OF-MESSAGE"} {

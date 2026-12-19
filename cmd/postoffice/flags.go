@@ -31,7 +31,7 @@ type options struct {
 	domains, api, listen, data, cache string
 	cachePath, metricsListen          string
 	registration, reserved            string
-	push, pushOld                     string
+	push                              string
 	acme, restored                    bool
 	peers                             peerFlag
 
@@ -41,6 +41,8 @@ type options struct {
 	drainTimeout                          time.Duration
 
 	maxPerAccount, deviceLimit int
+	addressChanges             int
+	deletionDays               int
 	deviceWindow               time.Duration
 	trustedProxy               string
 
@@ -61,8 +63,9 @@ type options struct {
 	ktWitnesses, ktWitnessFor      string
 	ktNewGeneration, ktNewPerEpoch uint64
 
-	service  string
-	projects string
+	service      string
+	roleMailFrom string
+	projects     string
 
 	om oldMailFlags
 }
@@ -144,14 +147,16 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.StringVar(&o.registration, "registration", env("DEARPOST_REGISTRATION", office.RegistrationAttested),
 		"attested (the office's app on a real device, signed in with Apple or Google), closed, or open (tests and private offices only)")
 	fs.StringVar(&o.service, "service-address", env("DEARPOST_SERVICE_ADDRESS", ""), "DearPost address of the operator that answers letters to abuse@, privacy@ and the other service addresses of -domains; everyone can see it")
+	fs.StringVar(&o.roleMailFrom, "role-mail-from", env("DEARPOST_ROLE_MAIL_FROM", ""), "comma-separated domains of your other post offices whose role mail this office takes for -service-address, one of its own")
 	fs.StringVar(&o.projects, "project-names", env("DEARPOST_PROJECT_NAMES", ""), "names of your own service, reserved on -domains with names that contain or imitate them")
 	fs.StringVar(&o.reserved, "reserved-file", env("DEARPOST_RESERVED_FILE", ""), "local file with extra reserved names and people's names, read at start (see the README)")
 	fs.StringVar(&o.push, "push-gateways", env("DEARPOST_PUSH_GATEWAYS", ""), "comma-separated origins of the push gateways this office signals through, e.g. https://push.dearpost.app")
-	fs.StringVar(&o.pushOld, "push-gateway", env("DEARPOST_PUSH_GATEWAY", ""), "deprecated name of -push-gateways")
 	fs.BoolVar(&o.acme, "acme", envBool("DEARPOST_ACME"), "serve HTTPS on :443 with Let's Encrypt certificates for -domains and the -api host")
 	fs.Var(o.peers, "peer", "domain=url: reach the post office of domain at url (private networks and tests); repeatable")
 
 	fs.IntVar(&o.maxPerAccount, "max-addresses-per-account", envInt("DEARPOST_MAX_ADDRESSES_PER_ACCOUNT", 3), "addresses ever issued to one Apple or Google account")
+	fs.IntVar(&o.addressChanges, "address-changes", envInt("DEARPOST_ADDRESS_CHANGES", 3), "changes of address to a new name per Apple or Google account, for good (each uses one up); -1 for no limit")
+	fs.IntVar(&o.deletionDays, "deletion-days", envInt("DEARPOST_DELETION_DAYS", 7), "days an address stays in use after its owner asked to delete it, while any of their devices can cancel; 7 to 365")
 	fs.IntVar(&o.deviceLimit, "device-limit", envInt("DEARPOST_DEVICE_LIMIT", 0), "registrations per device within -device-window, 1 to 3 (DeviceCheck and Play device recall); 0 for no limit")
 	fs.DurationVar(&o.deviceWindow, "device-window", envDuration("DEARPOST_DEVICE_WINDOW", 365*24*time.Hour), "how long a device's registrations count")
 	fs.StringVar(&o.trustedProxy, "trusted-proxy", env("DEARPOST_TRUSTED_PROXY", ""), "address of the reverse proxy in front of the office, e.g. 127.0.0.1; on its connections the client address is the last X-Forwarded-For entry, the one the proxy appended (several proxies: comma-separated addresses)")
@@ -238,7 +243,7 @@ func (o *options) config() (office.Config, error) {
 	if err != nil {
 		return office.Config{}, fmt.Errorf("-memory: %w", err)
 	}
-	gateways, _ := pushGateways(o.push, o.pushOld)
+	gateways := splitList(o.push)
 	cfg := office.Config{
 		Domains:                splitList(o.domains),
 		APIBase:                strings.TrimRight(o.api, "/"),
@@ -254,10 +259,13 @@ func (o *options) config() (office.Config, error) {
 		ReservedFile:           o.reserved,
 		ProjectNames:           lowerList(o.projects),
 		ServiceAddress:         o.service,
+		RoleMailFrom:           splitList(o.roleMailFrom),
 		PushGateways:           gateways,
 		Peers:                  o.peers,
 		MaxAddressesPerAccount: o.maxPerAccount,
 		DeviceLimit:            o.deviceLimit,
+		MaxAddressChanges:      o.addressChanges,
+		DeletionDelay:          time.Duration(o.deletionDays) * 24 * time.Hour,
 		DeviceWindow:           o.deviceWindow,
 		MaxHostedDomains:       o.maxHostedDomains,
 		MaxHostedAddresses:     o.maxHostedAddresses,
@@ -271,6 +279,12 @@ func (o *options) config() (office.Config, error) {
 	}
 	if o.maxPerAccount < 1 || o.maxHostedDomains < 1 || o.maxHostedAddresses < 1 || o.deviceWindow <= 0 {
 		return cfg, errors.New("-max-addresses-per-account, -max-hosted-domains, -max-hosted-addresses and -device-window must be positive")
+	}
+	if o.addressChanges == 0 || o.addressChanges < -1 {
+		return cfg, errors.New("-address-changes must be positive, or -1 for no limit")
+	}
+	if o.deletionDays < 7 || o.deletionDays > 365 {
+		return cfg, errors.New("-deletion-days must be between 7 and 365")
 	}
 	if o.dnsResolver != "" {
 		// Its answers count only if the zones' own name servers serve the

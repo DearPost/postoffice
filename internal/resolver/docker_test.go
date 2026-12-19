@@ -48,12 +48,12 @@ import (
 // with DEARPOST_DOCKER_INTERNET=1.
 
 const (
-	dockerImage = "dearpost-postoffice-dnstest:1"
+	dockerImage = "dearpost-postoffice-dnstest:2"
 	insideEnv   = "DEARPOST_INSIDE_DOCKER"
 	internetEnv = "DEARPOST_DOCKER_INTERNET"
 )
 
-const dockerfile = `FROM debian:bookworm-slim
+const dockerfile = `FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends bind9 unbound dns-root-data && rm -rf /var/lib/apt/lists/*
 `
 
@@ -108,6 +108,7 @@ options {
     dnssec-validation auto;
     max-cache-ttl 0;
     max-ncache-ttl 0;
+    servfail-ttl 0;
     stale-answer-enable no;
     stale-cache-enable no;
     prefetch 0;
@@ -141,6 +142,7 @@ options {
     max-cache-ttl 0;
     max-ncache-ttl 3600;
     min-ncache-ttl 90;
+    servfail-ttl 0;
     stale-answer-enable no;
     stale-cache-enable no;
     prefetch 0;
@@ -155,7 +157,14 @@ named-checkconf /etc/bind/office.conf
 named -4 -u bind -c /etc/bind/office.conf
 `
 
+// bindSetup is BIND as the README sets it up, keeping records and
+// negative answers for at most ttl seconds; without a cache it keeps no
+// SERVFAIL either.
 func bindSetup(ttl string) string {
+	servfail := "1"
+	if ttl == "0" {
+		servfail = "0"
+	}
 	return `set -e
 mkdir -p /var/cache/bind && chown bind /var/cache/bind
 cat > /etc/bind/office.conf <<'CONF'
@@ -168,6 +177,7 @@ options {
     dnssec-validation auto;
     max-cache-ttl ` + ttl + `;
     max-ncache-ttl ` + ttl + `;
+    servfail-ttl ` + servfail + `;
     stale-answer-enable no;
     stale-cache-enable no;
     prefetch 0;
@@ -471,14 +481,33 @@ func TestInsideDocker(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		pctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 		defer cancel()
-		got := rp.Counts(pctx)
-		rp.settle()
-		got = got || rp.Counts(pctx)
-		t.Logf("%s: the probe says it counts: %v", mode, got)
-		if mode == "bind" && !got || kind == "shown" && got || mode == "bind-ncache" && got {
-			t.Errorf("%s: probe %v", mode, got)
+		// Two probes in a row, as the office makes them an hour apart:
+		// what the first leaves in a cache must not fail the second. A
+		// probe that reaches no verdict (a walk across the Internet that
+		// failed) is made again, at most twice.
+		probe := func() bool {
+			for range 3 {
+				rp.mu.Lock()
+				rp.verdict, rp.decided, rp.tried = false, time.Time{}, time.Time{}
+				rp.mu.Unlock()
+				rp.Counts(pctx)
+				rp.settle()
+				rp.mu.Lock()
+				v, decided := rp.verdict, !rp.decided.IsZero()
+				rp.mu.Unlock()
+				if decided {
+					return v
+				}
+			}
+			return false
+		}
+		first, second := probe(), probe()
+		t.Logf("%s: the probes say it counts: %v, then %v", mode, first, second)
+		got := first && second
+		if mode == "bind" && !got || kind == "shown" && (first || second) || mode == "bind-ncache" && (first || second) {
+			t.Errorf("%s: probes %v, %v", mode, first, second)
 		}
 		// Real names only where they show something: the setups run at
 		// once from one address, and the walks of all of them would ask

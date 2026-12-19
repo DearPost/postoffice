@@ -47,7 +47,7 @@ func memFor(size int64) int64 { return 2*size + 4096 }
 // skipped and counted; they leave the cache when they expire.
 func handsOut(kind string) bool {
 	switch kind {
-	case store.KindEnvelope, store.KindReturn, store.KindRebind, store.KindDomain:
+	case store.KindEnvelope, store.KindReturn, store.KindRebind, store.KindDomain, store.KindAddress:
 		return true
 	}
 	return false
@@ -101,14 +101,30 @@ func (o *Office) loadItem(ctx context.Context, s *store.Item) (dearpost.InboxIte
 		var da dearpost.DomainAlert
 		err = dearpost.Unmarshal(s.Data, &da)
 		it.Domain = &da
+	case store.KindAddress:
+		var n dearpost.AddressNotice
+		if err = dearpost.Unmarshal(s.Data, &n); err == nil {
+			err = o.fillNotice(ctx, &n, s.Address)
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			return it, false, nil // deleted this moment
+		}
+		it.Address = &n
 	}
 	return it, err == nil, err
 }
+
+// noticeRoom is the room kept for a notice of a change of address, whose
+// record and proof are read only when it is handed out (change.go).
+const noticeRoom = 128 << 10
 
 // inlineSize is what an item adds to the memory of a page.
 func inlineSize(s *store.Item) int64 {
 	if listed(s) {
 		return 0
+	}
+	if s.Kind == store.KindAddress {
+		return s.Size + noticeRoom
 	}
 	return s.Size
 }
@@ -281,7 +297,9 @@ func (o *Office) handleItem(w http.ResponseWriter, r *http.Request) {
 	}
 	kind := r.PathValue("kind")
 	id, err := dearpost.FromB64(r.PathValue("id"))
-	if !handsOut(kind) || err != nil || len(id) == 0 || len(id) > 64 {
+	if !handsOut(kind) || kind == store.KindAddress || err != nil || len(id) == 0 || len(id) > 64 {
+		// A notice about the address is small and goes out only whole
+		// (fillNotice).
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "bad item")
 		return
 	}

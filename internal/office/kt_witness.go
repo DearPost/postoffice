@@ -286,10 +286,12 @@ func (w *ktWitness) cosign(h dearpost.TreeHead) (dearpost.Cosignature, error) {
 }
 
 // evidence keeps evidence of misbehaviour that verifies under the log's
-// domain key; anything else is not kept (section 16.11).
+// domain key; anything else is not kept (section 16.11), such as a head
+// that the key before the last change signed.
 func (w *ktWitness) evidence(ctx context.Context, epoch uint64, ev dearpost.KTEvidence) error {
 	if err := kt.VerifyEvidence(ev, ev.Descriptor.DomainKey); err != nil {
-		return err
+		w.o.log.Warn("kt: a witnessed log misbehaved, but what it signed does not prove it", "log", ev.Descriptor.KTLog, "kind", ev.Kind, "epoch", epoch, "err", err)
+		return nil
 	}
 	w.o.log.Warn("kt: a witnessed log misbehaved", "log", ev.Descriptor.KTLog, "kind", ev.Kind, "epoch", epoch)
 	return w.o.store.KTWitnessEvidence(ctx, ev.Descriptor.KTLog, epoch, dearpost.MustMarshal(ev), w.o.cfg.Now().Unix(), ktWitnessKeepEvidence)
@@ -333,6 +335,16 @@ func (w *ktWitness) handle(ctx context.Context, log string, u dearpost.KTUpdate)
 	now := w.o.cfg.Now()
 	if time.Unix(int64(h.Time), 0).After(now.Add(kt.MaxHeadFuture)) {
 		return dearpost.Cosignature{}, fmt.Errorf("%w: head is from the future", kt.ErrRejected)
+	}
+	if st.ok && !st.sameKey(d) {
+		// The log's domain has a key that counts, or the request would not
+		// have come this far, but the old one did not sign it: to the
+		// witness the log is a newer generation, whatever its number
+		// (section 16.12).
+		if err := w.reset(ctx, st, h, now); err != nil {
+			return dearpost.Cosignature{}, err
+		}
+		st = witnessState{}
 	}
 	if st.ok && h.Gen != st.head.Head.Gen {
 		if h.Gen < st.head.Head.Gen {
@@ -416,6 +428,23 @@ func (w *ktWitness) newGeneration(ctx context.Context, d dearpost.OfficeDescript
 		// A head reached across a gap carries no signature to keep.
 		return fmt.Errorf("%w: generation starts before a head this witness accepted", kt.ErrRejected)
 	}
+	return w.reset(ctx, st, h, now)
+}
+
+// sameKey reports whether the log the witness knows, whose last signed head
+// it keeps, is the one under the descriptor's domain key: signed by it, or
+// by the key that signed the change to it.
+func (st witnessState) sameKey(d dearpost.OfficeDescriptor) bool {
+	if st.signed.Verify(d.DomainKey) == nil {
+		return true
+	}
+	c := d.KeyChange
+	return c != nil && c.Verify(d.DomainKey) == nil && st.signed.Verify(c.Previous) == nil
+}
+
+// reset forgets what the witness knows of a log that starts anew with head
+// h.
+func (w *ktWitness) reset(ctx context.Context, st witnessState, h dearpost.TreeHead, now time.Time) error {
 	w.o.log.Info("kt: a witnessed log started a new generation", "log", h.Log, "generation", h.Gen)
 	var restart *store.KTWitnessRestart
 	if st.stalled != nil {

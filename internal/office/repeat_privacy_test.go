@@ -187,7 +187,7 @@ func TestFailedLetterKeepsRecipientTakenMeanwhile(t *testing.T) {
 	w.user("sender@b.test")
 	next := 0
 	letter := func() (bool, func(bool)) {
-		_, settle, ok := o.admitLetter(httptest.NewRecorder(), ctx, "sender@b.test", "v"+strconv.Itoa(next)+"@b.test", nil)
+		_, settle, ok := o.admitLetter(httptest.NewRecorder(), ctx, envelopeSender{address: "sender@b.test", person: "sender@b.test"}, "v"+strconv.Itoa(next)+"@b.test")
 		return ok, settle
 	}
 	for ; next < 19; next++ { // 19 of 20

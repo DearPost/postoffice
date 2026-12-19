@@ -69,7 +69,7 @@ func (o *Office) clientAcceptances(w http.ResponseWriter, r *http.Request) (*dev
 	if !decode(w, body, &req) {
 		return nil, nil, false
 	}
-	if err := req.CheckShape(); err != nil || req.From != "" {
+	if err := req.CheckShape(); err != nil || req.From != "" || req.OldEmail {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "bad acceptances")
 		return nil, nil, false
 	}
@@ -98,12 +98,12 @@ func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return
 	}
-	if !o.admitLookup(w, a.address, address) {
+	if !o.admitLookup(w, a.person, address) {
 		return
 	}
 	_, domain := dearpost.SplitAddress(address)
 	if o.isLocal(domain) {
-		o.writeLocalLookup(w, r, address, since)
+		o.writeLocalLookup(w, r, address, since, o.samePerson(r.Context(), a.address, address))
 		return
 	}
 	// The recipient's post office limits lookups of missing addresses per
@@ -114,7 +114,7 @@ func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	miss, ok := o.takeOwnMiss(r.Context(), w, a.address, domain)
+	miss, ok := o.takeOwnMiss(r.Context(), w, a.person, domain)
 	if !ok {
 		return
 	}
@@ -122,7 +122,7 @@ func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
 	var lr dearpost.LookupResponse
 	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
 	defer cancel()
-	raw, ok := o.remoteSeen(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + ktSinceQuery(since), signer: fromDomain, small: req, limit: maxLookupAnswer}, &lr, miss.settle)
+	raw, ok := o.remoteSeen(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + ktSinceQuery(since), signer: fromDomain, small: req, limit: maxLookupAnswer, lookup: true}, &lr, miss.settle)
 	if !ok {
 		return
 	}
@@ -151,12 +151,12 @@ func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return
 	}
-	if !o.admitLookup(w, a.address, address) {
+	if !o.admitLookup(w, a.person, address) {
 		return
 	}
 	_, domain := dearpost.SplitAddress(address)
 	if o.isLocal(domain) {
-		c := claimant{writer: a.address, history: o.accepted(r.Context(), acc, address, a.address, o.cfg.Now())}
+		c := claimant{writer: a.person, history: o.accepted(r.Context(), acc, address, a.address, o.cfg.Now())}
 		o.writeLocalClaim(w, r, address, since, c)
 		return
 	}
@@ -166,7 +166,7 @@ func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	miss, ok := o.takeOwnMiss(r.Context(), w, a.address, domain)
+	miss, ok := o.takeOwnMiss(r.Context(), w, a.person, domain)
 	if !ok {
 		return
 	}
@@ -174,7 +174,7 @@ func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
 	var b dearpost.PrekeyBundle
 	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
 	defer cancel()
-	raw, ok := o.remoteSeen(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + "/prekeys" + ktSinceQuery(since), signer: fromDomain, small: req, limit: maxLookupAnswer}, &b, miss.settle)
+	raw, ok := o.remoteSeen(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + "/prekeys" + ktSinceQuery(since), signer: fromDomain, small: req, limit: maxLookupAnswer, lookup: true}, &b, miss.settle)
 	if !ok {
 		return
 	}
@@ -199,10 +199,10 @@ func (o *Office) writerDomain(w http.ResponseWriter, address string) (string, bo
 	return domain, true
 }
 
-func (o *Office) writeBundle(w http.ResponseWriter, r *http.Request, address string, b dearpost.PrekeyBundle, err error) {
+func (o *Office) writeBundle(w http.ResponseWriter, r *http.Request, address string, since uint64, b dearpost.PrekeyBundle, err error) {
 	switch {
-	case errors.Is(err, errAddressClosed):
-		o.writeClosed(w, r.Context(), address)
+	case wasIssued(err):
+		o.writeGone(w, r.Context(), address, since, err)
 	case errors.Is(err, store.ErrNotFound) && b.Record.Address == "":
 		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoSuchAddress, "")
 	case errors.Is(err, store.ErrNotFound):
@@ -259,6 +259,12 @@ func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.
 		return nil, false
 	}
 	defer ans.release()
+	if ans.status == http.StatusUnauthorized {
+		// The other post office refuses us, not the device: it cannot check
+		// our key now, for example for a minute after we changed it.
+		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "the other post office does not accept our signature now")
+		return nil, false
+	}
 	if ans.status/100 != 2 {
 		// Pass the remote answer through, keeping Retry-After.
 		if ans.retryAfter > 0 {
@@ -273,8 +279,9 @@ func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.
 			writeErr(w, status, dearpost.ErrCodeOfficeDown, "")
 			return nil, false
 		}
-		// An error with a proof of an empty index, or with a move pointer,
-		// is relayed as it came.
+		// An error with a proof of an empty index, or with a move pointer
+		// and the record it is checked against (address-moved), is
+		// relayed as it came.
 		writeRaw(w, status, ans.data)
 		return nil, false
 	}
@@ -347,7 +354,7 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		if a = o.deviceFromHead(w, r, p); a == nil {
 			return
 		}
-		if body, ok = o.readSigned(w, r, p, o.pickMem, a.address, maxSmallBody, minDeviceRate); !ok {
+		if body, ok = o.readSigned(w, r, p, o.pickMem, a.person, maxSmallBody, minDeviceRate); !ok {
 			return
 		}
 	} else if body, ok = o.readBody(w, r); !ok {
@@ -379,6 +386,15 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	if !o.refuseClosed(w, r, a) {
 		return
 	}
+	if a.away || rec.Address != a.address && o.samePerson(r.Context(), rec.Address, a.address) {
+		// The person left this address (section 6.8). A device of theirs
+		// that has not heard of it yet, or one that comes back with the
+		// recovery code, learns where to go; anyone else learns what a
+		// lookup says.
+		if o.answeredGone(w, r.Context(), rec.Address, 0, rec.IdentityKey.Equal(a.record.IdentityKey)) {
+			return
+		}
+	}
 	old := a.record
 	if old.RebindPending(now) {
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "a rebind of this address is on hold; cancel it or wait until it ends")
@@ -402,31 +418,32 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "version must grow by exactly 1")
 		return
 	}
-	if c, known := old.Device(a.deviceID); known && !old.IsRevoked(a.deviceID) && c.ActiveFrom > uint64(now.Add(dearpost.MaxClockSkew).Unix()) {
+	if c, known := old.Device(a.deviceID); known && !old.IsRevoked(a.deviceID) && notActive(c, now) {
 		// A device that is not active yet changes nothing: it could
 		// otherwise make itself active at once, or revoke the owner's
 		// devices, and so skip the 24 hours that let the owner see it and
 		// revoke it (PROTOCOL.md 6.5).
-		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "a device changes the address record only once it is active")
+		writeWaiting(w, c)
+		return
+	}
+	// Whoever signs it, the record keeps what the device ids of the old one
+	// stand for (PROTOCOL.md 6.4): otherwise the holder of the identity key
+	// could give the id of an active device to a key of their own.
+	if err := old.CheckNext(rec); err != nil {
+		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, err.Error())
 		return
 	}
 	if _, known := old.Device(a.deviceID); !known || old.IsRevoked(a.deviceID) {
 		// A device adds itself without confirmation from an existing device:
-		// it may only add itself, and it waits 24 hours (PROTOCOL.md 6.5).
+		// it changes nothing else, and it waits 24 hours (PROTOCOL.md 6.5).
+		if err := old.CheckAddsItself(rec, a.deviceID); err != nil {
+			writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, err.Error())
+			return
+		}
 		self, _ := rec.Device(a.deviceID)
 		if self.ActiveFrom+uint64(dearpost.MaxClockSkew.Seconds()) < uint64(now.Add(24*time.Hour).Unix()) {
 			writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "an unconfirmed device becomes active after 24 hours")
 			return
-		}
-		if len(rec.Devices) != len(old.Devices)+1 || len(rec.Revoked) != len(old.Revoked) {
-			writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "an unconfirmed device may only add itself")
-			return
-		}
-		for _, d := range old.Devices {
-			if _, ok := rec.Device(d.DeviceID); !ok {
-				writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "an unconfirmed device may only add itself")
-				return
-			}
 		}
 	}
 	var ids [][]byte
@@ -440,6 +457,10 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	o.kt.indexOf(rec.Address)
 	anchor(r) // checking the record took as long as its devices
 	err = o.store.UpdateRecord(r.Context(), rec.Address, old.Version, rec.Version, dearpost.MustMarshal(rec), ids, now)
+	if errors.Is(err, store.ErrDeviceInUse) {
+		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "device id in use")
+		return
+	}
 	if errors.Is(err, store.ErrConflict) {
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "")
 		return
@@ -510,9 +531,14 @@ func (o *Office) blockOp(w http.ResponseWriter, r *http.Request, block bool) {
 	}
 	anchor(r)
 	if block {
-		err = o.store.Block(r.Context(), a.address, dearpost.AddressHash(sender))
+		err = o.store.Block(r.Context(), a.person, dearpost.AddressHash(sender))
 	} else {
-		err = o.store.Unblock(r.Context(), a.address, dearpost.AddressHash(sender))
+		// A block holds for every address of a person here (section 6.8),
+		// so it ends for every one.
+		var names [][]byte
+		if names, err = o.senderHashes(r.Context(), sender); err == nil {
+			err = o.store.Unblock(r.Context(), a.person, names...)
+		}
 	}
 	if err != nil {
 		o.internal(w, err)

@@ -14,8 +14,7 @@ import (
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
-// Name rules (the brief, "Имена адресов"; PROTOCOL.md, sections 4.2 and
-// 4.3). Syntax is checked by dearpost.NormalizeAddress. On top of it:
+// Name rules (PROTOCOL.md, sections 4.2 and 4.3). Syntax is checked by dearpost.NormalizeAddress. On top of it:
 //
 //   - names for mail operations (RFC 2142, RFC 5321) on every domain;
 //   - service names, names for tests and examples and the project's names

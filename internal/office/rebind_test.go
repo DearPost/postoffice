@@ -112,8 +112,11 @@ func TestRebindAfterLosingEverything(t *testing.T) {
 	if _, err := newAlice.Lookup(ctx, "alice@a.test"); err != nil {
 		t.Fatalf("own record on hold: %v", err)
 	}
-	if _, err := newAlice.Send(ctx, "bob@b.test", "too early", client.SendOptions{}); errCode(err) != dearpost.ErrCodeForbidden {
-		t.Fatalf("send on hold: %v", err)
+	// A letter written now waits on the phone until the hold ends.
+	var we *client.WaitingError
+	if _, err := newAlice.Send(ctx, "bob@b.test", "too early", client.SendOptions{}); !errors.As(err, &we) ||
+		we.ActiveFrom.Unix() != int64(rec.Rebind.ActiveFrom) || len(newAlice.Waiting) != 1 {
+		t.Fatalf("send on hold: %v, waiting %d", err, len(newAlice.Waiting))
 	}
 	if _, err := newAlice.Lookup(ctx, "bob@b.test"); errCode(err) != dearpost.ErrCodeForbidden {
 		t.Fatalf("lookup on hold: %v", err)

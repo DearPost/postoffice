@@ -28,9 +28,6 @@ import (
 //     the cache-wide limits and the repeat tags are kept as they are
 //     (charges.go, repeats.go): a restart frees no share early and forgets
 //     no envelope.
-//   - Rows that migrations left for the key to name (the charges of items
-//     stored before charges existed, uploads finished before they were
-//     named by keyed hashes) are converted once (keys.go).
 //   - Rows written around the store are repaired first (repairForeign), and
 //     the delivery order continues after the largest number in use, even
 //     if the clock went back.
@@ -39,7 +36,7 @@ func (s *Store) openCache(ctx context.Context) error {
 	if target < MinAreaBytes {
 		return fmt.Errorf("store: the envelope cache must be at least %d bytes, got %d", MinAreaBytes, s.opt.AreaBytes)
 	}
-	if err := s.loadHashKey(ctx); err != nil {
+	if err := s.loadHashKey(); err != nil {
 		return err
 	}
 	a := s.area
@@ -99,12 +96,6 @@ func (s *Store) openCache(ctx context.Context) error {
 			return err
 		}
 		if err := w.recount(); err != nil {
-			return err
-		}
-		if err := w.chargeStored(); err != nil {
-			return err
-		}
-		if err := w.convertFinishedUploads(); err != nil {
 			return err
 		}
 		var lastRef int64
@@ -326,8 +317,7 @@ func (w *wtx) recount() error {
 		`INSERT INTO cache_usage(key, bytes, items) SELECT 's:' || sender, SUM(charge), COUNT(*) FROM items WHERE body_key IS NOT NULL AND state IN (0, 3) AND sender <> '' AND remote = 0 GROUP BY sender`,
 		`INSERT INTO cache_usage(key, bytes, items) SELECT 'd:' || sender_domain, SUM(charge), COUNT(*) FROM items WHERE body_key IS NOT NULL AND state IN (0, 3) AND sender_domain <> '' GROUP BY sender_domain`,
 		`INSERT INTO cache_usage(key, bytes, items) SELECT 'r', SUM(charge), COUNT(*) FROM items WHERE body_key IS NOT NULL AND remote = 1 HAVING COUNT(*) > 0`,
-		`INSERT INTO cache_usage(key, bytes, items) SELECT 'i', SUM(charge), COUNT(*) FROM items WHERE body_key IS NULL AND kind <> 'envelope' HAVING COUNT(*) > 0`,
-		`INSERT INTO cache_usage(key, bytes, items) SELECT 'l', SUM(charge), COUNT(*) FROM items WHERE body_key IS NULL AND kind = 'envelope' HAVING COUNT(*) > 0`,
+		`INSERT INTO cache_usage(key, bytes, items) SELECT 'i', SUM(charge), COUNT(*) FROM items WHERE body_key IS NULL HAVING COUNT(*) > 0`,
 		`INSERT INTO cache_usage(key, bytes, items) SELECT 't:' || char(class), 0, SUM(tags) FROM cache_repeat_parties GROUP BY class HAVING SUM(tags) > 0`,
 		`INSERT INTO cache_usage(key, bytes, items) SELECT 'a:' || CAST(substr(party, 1, 1) AS TEXT), 0, COUNT(*) FROM cache_live GROUP BY substr(party, 1, 1)`,
 	} {

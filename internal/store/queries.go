@@ -16,6 +16,7 @@ type writerStmts struct {
 	extentInsert, extentsOf, extentsDelete                    *sql.Stmt
 	itemByKey, itemByRef, itemInsert, itemDelete              *sql.Stmt
 	itemAcked, itemMarkLost, itemDeleteKey, devicesOfAddress  *sql.Stmt
+	homeOf                                                    *sql.Stmt
 	pendingAddrOf                                             *sql.Stmt
 	outboxInsert, outboxDelete, outboxExpire                  *sql.Stmt
 	outboxDomainQueue, outboxNextOfDomain, uploadsDoneExpire  *sql.Stmt
@@ -40,6 +41,7 @@ type readerStmts struct {
 	itemByKeyR                                 *sql.Stmt
 	freeLargest                                *sql.Stmt
 	record, deviceAddress, isBlocked           *sql.Stmt
+	personOf, homeOf, leftPointer              *sql.Stmt
 	oneTimeCount, oldEmailOf                   *sql.Stmt
 	chargeSum, heldSum                         *sql.Stmt
 	repeatGet, uploadDone                      *sql.Stmt
@@ -87,6 +89,7 @@ func (w *writerStmts) defs() []stmtDef {
 		{"itemMarkLost", &w.itemMarkLost, `UPDATE items SET state = 2 WHERE ref = ?`},
 		{"itemDeleteKey", &w.itemDeleteKey, `DELETE FROM items WHERE kind = ? AND address = ? AND id = ?`},
 		{"devicesOfAddress", &w.devicesOfAddress, `SELECT d.device_id FROM addresses a LEFT JOIN devices d ON d.address = a.address WHERE a.address = ?`},
+		{"homeOf", &w.homeOf, homeSQL},
 		{"outboxInsert", &w.outboxInsert, `INSERT INTO outbox_returns(envelope_id, sender, domain, reason, next_try, expires) VALUES (?, ?, ?, ?, ?, ?)`},
 		{"outboxDelete", &w.outboxDelete, `DELETE FROM outbox_returns WHERE ref = ?`},
 		{"outboxExpire", &w.outboxExpire, `DELETE FROM outbox_returns WHERE rowid IN (SELECT rowid FROM outbox_returns WHERE expires <= ? ORDER BY expires LIMIT ?)`},
@@ -167,7 +170,10 @@ func (r *readerStmts) defs() []stmtDef {
 		{"extentsOf", &r.extentsOf, `SELECT off, len FROM cache_extents WHERE ref = ? ORDER BY idx`},
 		{"usageGetR", &r.usageGet, `SELECT bytes, items FROM cache_usage WHERE key = ?`},
 		{"freeLargestR", &r.freeLargest, `SELECT len FROM cache_free ORDER BY len DESC LIMIT 1`},
-		{"record", &r.record, `SELECT record, version FROM addresses WHERE address = ?`},
+		{"record", &r.record, `SELECT record, version, person, left_at FROM addresses WHERE address = ?`},
+		{"personOf", &r.personOf, `SELECT person FROM addresses WHERE address = ? AND person != ''`},
+		{"homeOfR", &r.homeOf, homeSQL},
+		{"leftPointer", &r.leftPointer, `SELECT pointer, show FROM address_left WHERE address = ?`},
 		{"deviceAddress", &r.deviceAddress, `SELECT address FROM devices WHERE device_id = ?`},
 		{"isBlocked", &r.isBlocked, `SELECT 1 FROM blocks WHERE address = ? AND sender_hash = ?`},
 		{"oldEmailOf", &r.oldEmailOf, `SELECT COALESCE(SUM(size), 0) FROM items WHERE kind = 'envelope' AND address = ? AND sender = '' AND state = 1`},

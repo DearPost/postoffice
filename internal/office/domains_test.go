@@ -856,7 +856,7 @@ func TestHostedDomainNewOwner(t *testing.T) {
 	// Only a pointer signed by the address's identity key, and only from an
 	// address that is closed, within 30 days.
 	forged, _ := dearpost.NewMovePointer(bob.Device.Identity, "carol@example.org", "mallory@b.test", w.clk.Now())
-	if code := signedPost(t, carol, "/v0/move", forged); code != http.StatusBadRequest {
+	if code := signedPost(t, carol, "/v0/move", dearpost.MoveRequest{Move: forged, Show: true}); code != http.StatusBadRequest {
 		t.Fatalf("pointer signed by another key: %d", code)
 	}
 	if err := bob.PublishMove(ctx, "bob@elsewhere.test"); errCode(err) != dearpost.ErrCodeForbidden {

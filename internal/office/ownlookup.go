@@ -97,8 +97,9 @@ func (o *Office) handleOwnLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A closed address is answered 410 address-closed with its move
-	// pointer, as its devices are once their requests verify (section 5.3).
-	o.writeLocalLookup(w, r, address, since)
+	// pointer, as its devices are once their requests verify (section
+	// 5.3), and one the person left always with the pointer (section 6.8).
+	o.writeLocalLookup(w, r, address, since, true)
 }
 
 // authIdentity checks a request signed by an identity key whose signer,
@@ -166,7 +167,7 @@ func (o *Office) handleOwnCancel(w http.ResponseWriter, r *http.Request) {
 		o.internal(w, err)
 		return
 	}
-	if o.answeredClosed(w, r.Context(), cur.Address) {
+	if o.answeredGone(w, r.Context(), cur.Address, 0, true) {
 		return
 	}
 	body, ok := o.readSigned(w, r, p, o.pickMem, cur.Address, maxSmallBody, minDeviceRate)

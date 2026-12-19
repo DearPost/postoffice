@@ -213,7 +213,11 @@ func newKTEngine(o *Office) (*ktEngine, error) {
 	if err := e.bindKey(ctx, k, existed); err != nil {
 		return nil, err
 	}
-	seeded, err := e.startLog(ctx)
+	ours, err := e.takeDomainKey(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seeded, err := e.startLog(ctx, ours)
 	if err != nil {
 		return nil, err
 	}
@@ -242,16 +246,59 @@ func newKTEngine(o *Office) (*ktEngine, error) {
 	})
 	e.start.since = o.cfg.Now()
 	e.witness = newKTWitness(o)
-	if n := len(o.cfg.KTWitnesses); n < 3 {
-		o.log.Warn("kt: the directory requires at least 3 witnesses, so that heads keep a quorum while one is away", "witnesses", n)
+	switch n := len(o.cfg.KTWitnesses); {
+	case n == 0:
+		o.log.Warn("kt: no witnesses: the directory lists only post offices with at least one, and recommends at least 3 of at least 2 other operators")
+	case n < 3:
+		o.log.Warn("kt: fewer than 3 witnesses: while one is away, clients that follow the directory accept no new heads of this office; the directory recommends at least 3 of at least 2 other operators", "witnesses", n)
 	}
 	return e, nil
 }
 
+// takeDomainKey checks whose key signed the latest head of the log and, after
+// a change of the domain key that the old key signed, signs the heads the
+// office still serves signed again, so that the log goes on under the new
+// key (section 16.12). It returns false if the log is under a key that did
+// not sign the change: the log must then start a new generation.
+func (e *ktEngine) takeDomainKey(ctx context.Context) (ours bool, err error) {
+	g, err := e.o.store.KTGenerationState(ctx)
+	if err != nil || g.Meta == nil {
+		return true, err
+	}
+	_, latest, err := e.latestHead(ctx)
+	if err != nil {
+		return false, err
+	}
+	if latest.Verify(e.o.key.Public()) == nil {
+		return true, nil
+	}
+	if e.o.keyChange == nil || latest.Verify(e.o.keyChange.Previous) != nil {
+		return false, nil
+	}
+	e.o.log.Info("kt: signing the log's heads with the new domain key")
+	return true, e.o.store.KTResign(ctx, func(m store.KTMeta, h store.KTHead) ([]byte, error) {
+		sh := dearpost.SignedHead{Head: e.treeHead(m, h)}
+		if err := sh.Sign(e.o.key); err != nil {
+			return nil, err
+		}
+		return dearpost.Marshal(sh.Sig)
+	}, func(data []byte) ([]byte, error) {
+		var u dearpost.KTUpdate
+		if err := dearpost.Unmarshal(data, &u); err != nil {
+			return nil, err
+		}
+		if err := u.Head.Sign(e.o.key); err != nil {
+			return nil, err
+		}
+		return dearpost.Marshal(u)
+	})
+}
+
 // startLog opens the log, starting a generation if there is none, if one
-// was interrupted, or if the operator asked for a new one, and reports
-// whether it started one.
-func (e *ktEngine) startLog(ctx context.Context) (seeded bool, err error) {
+// was interrupted, if the operator asked for a new one or if the log is not
+// ours, signed by a domain key that did not sign the change to ours. It
+// reports whether it started one.
+func (e *ktEngine) startLog(ctx context.Context, ours bool) (seeded bool, err error) {
 	st := e.o.store
 	g, err := st.KTGenerationState(ctx)
 	if err != nil {
@@ -275,8 +322,11 @@ func (e *ktEngine) startLog(ctx context.Context) (seeded bool, err error) {
 		// beyond, it must go, or a later restart would start yet another.
 		// A new vrf.key needs a new generation of the log.
 		switch want := e.o.cfg.KTNewGeneration; {
-		case want == next:
-			if err := e.seed(ctx, want); err != nil {
+		case want == next, want == 0 && !ours:
+			if !ours {
+				e.o.log.Warn("kt: the log was signed by another domain key, which did not sign the change to this one; a new generation starts", "generation", next)
+			}
+			if err := e.seed(ctx, next); err != nil {
 				return false, err
 			}
 			seeded = true
@@ -1229,7 +1279,7 @@ func (e *ktEngine) witnessAhead(ctx context.Context, w string) (bool, error) {
 		return false, fmt.Errorf("kt: witness answered %d", status)
 	}
 	h := wr.Head
-	if h.Head.Log != e.log || h.Verify(e.o.key.Public()) != nil {
+	if h.Head.Log != e.log || h.Verify(e.o.key.Public()) != nil && (e.o.keyChange == nil || h.Verify(e.o.keyChange.Previous) != nil) {
 		return false, errors.New("kt: witness answered with a head this office did not sign")
 	}
 	if h.Head.Gen != e.gen {

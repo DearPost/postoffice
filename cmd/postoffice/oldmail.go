@@ -55,7 +55,7 @@ func (f *oldMailFlags) register(fs *flag.FlagSet, env func(name, def string) str
 	fs.StringVar(&f.domains, "oldmail-domains", env("DEARPOST_OLDMAIL_DOMAINS", ""), "domains whose MX leads here; default: all served domains if -smtp-listen or -lmtp-listen is set, otherwise none; none: no old email")
 	fs.StringVar(&f.frontMailboxes, "oldmail-front-mailboxes", env("DEARPOST_OLDMAIL_FRONT_MAILBOXES", ""), "addresses whose ordinary mailbox stays on the front mail server also when they are DearPost addresses")
 	fs.StringVar(&f.ownSenders, "oldmail-own-senders", env("DEARPOST_OLDMAIL_OWN_SENDERS", ""), "domains that also send ordinary email from mailboxes of the front mail server")
-	fs.StringVar(&f.postmaster, "oldmail-postmaster", env("DEARPOST_OLDMAIL_POSTMASTER", ""), "DearPost address that receives mail for postmaster@, abuse@ and the other role addresses")
+	fs.StringVar(&f.postmaster, "oldmail-postmaster", env("DEARPOST_OLDMAIL_POSTMASTER", ""), "DearPost address that receives mail for postmaster@, abuse@ and the other role addresses; at another office it must be -service-address, and mail is forwarded there sealed")
 	fs.StringVar(&f.maxSize, "oldmail-max-size", env("DEARPOST_OLDMAIL_MAX_SIZE", "25MiB"), "largest old email accepted")
 	fs.StringVar(&f.memory, "oldmail-memory", env("DEARPOST_OLDMAIL_MEMORY", "256MiB"), "memory for old email being received and sealed, all connections together; at least five times -oldmail-max-size")
 	fs.StringVar(&f.bulkRules, "bulk-rules", env("DEARPOST_BULK_RULES", ""), "file with extra signs of mass mail")

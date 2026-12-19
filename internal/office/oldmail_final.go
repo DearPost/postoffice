@@ -365,7 +365,13 @@ const queuedTooLongText = "3 days"
 func (o *Office) storeNotice(ctx context.Context, to string, from smtpd.Path, authenticated bool, digest []byte) {
 	now := o.cfg.Now()
 	mailFrom := string(dearpost.SanitizeHeaderText([]byte(from.Address())))
-	id := mac(o.sec.oldEmailID, []byte("undelivered"), []byte(to), []byte(mailFrom), digest)[:dearpost.EnvelopeIDSize]
+	rec, err := o.mailboxRecord(ctx, to)
+	if err != nil {
+		return
+	}
+	to = rec.Address
+	person := o.person(ctx, to)
+	id := mac(o.sec.oldEmailID, []byte("undelivered"), []byte(person), []byte(mailFrom), digest)[:dearpost.EnvelopeIDSize]
 	shown := "" // from an unknown sender
 	if authenticated {
 		shown = dearpost.OldEmail{MailFrom: mailFrom}.SenderDomain()
@@ -376,7 +382,7 @@ func (o *Office) storeNotice(ctx context.Context, to string, from smtpd.Path, au
 	}
 	// At most noticesPerDay in any 24 hours; a notice that is not stored
 	// after all does not count.
-	noticeKey := keyedName(o.sec.memory, "notice", to)
+	noticeKey := keyedName(o.sec.memory, "notice", person)
 	event, ok, _ := o.om.notices.take(noticeKey, noticesPerDay, now)
 	if !ok {
 		return
@@ -387,10 +393,6 @@ func (o *Office) storeNotice(ctx context.Context, to string, from smtpd.Path, au
 			o.om.notices.give(noticeKey, event)
 		}
 	}()
-	rec, err := o.localRecord(ctx, to)
-	if err != nil {
-		return
-	}
 	wctx, cancel := context.WithTimeout(ctx, sealMemoryWait)
 	defer cancel()
 	select {

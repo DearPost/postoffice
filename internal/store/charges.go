@@ -91,13 +91,9 @@ func floorDiv(a, b int64) int64 {
 // total ("*") and, from senders on other post offices, their total ("r").
 // Inline items count apart ("i"), so they never take area space and the
 // area limits never refuse them. These are the cache-wide limits, and the
-// scopes of cache_held. Envelopes kept inline from before the area existed
-// count apart again ("l"): no limit counts them, so they never take the
-// reservation of return notices.
-func occupancyKeys(kind string, inline, remote bool) []string {
+// scopes of cache_held.
+func occupancyKeys(inline, remote bool) []string {
 	switch {
-	case inline && kind == KindEnvelope:
-		return []string{legacyKey}
 	case inline:
 		return []string{"i"}
 	case remote:
@@ -106,9 +102,6 @@ func occupancyKeys(kind string, inline, remote bool) []string {
 		return []string{"*"}
 	}
 }
-
-// legacyKey counts the envelopes kept inline from before the area.
-const legacyKey = "l"
 
 // reservationKeys name the counters of an upload not accepted yet: its
 // sender share (the sender, or its bucket for a sender of another post
@@ -381,12 +374,9 @@ func (s *Store) liveName(db quotaDB, class byte, name string) (string, bool, err
 // leave takes an accepted item out of the counters of what is stored. The
 // cache-wide limits go on counting it until the next full hour.
 func (w *wtx) leave(m itemMeta) error {
-	keys := occupancyKeys(m.kind, m.inline, m.remote)
+	keys := occupancyKeys(m.inline, m.remote)
 	if err := w.subUsage(keys, m.charge); err != nil {
 		return err
-	}
-	if keys[0] == legacyKey {
-		return nil // no limit counts it
 	}
 	return w.hold(keys, m.charge)
 }
@@ -555,65 +545,4 @@ func (w *wtx) expireLive(now int64) (int, error) {
 		}
 	}
 	return n, nil
-}
-
-// chargeStored charges the items stored before the charges existed, once:
-// migration 0504 leaves a mark for it, since the party keys need the key
-// that SQL does not have. Each counts from now until its expiry.
-func (w *wtx) chargeStored() error {
-	var mark []byte
-	err := w.tx.QueryRowContext(w.ctx, `SELECT value FROM cache_meta WHERE key = 'charges_from_items'`).Scan(&mark)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	type row struct {
-		ref, charge, expires int64
-		kind, sender, domain string
-		inline, remote       bool
-	}
-	for after := int64(-1 << 62); ; {
-		rows, err := w.tx.QueryContext(w.ctx, `SELECT ref, kind, sender, sender_domain, charge, expires, body_key IS NULL, remote FROM items
-			WHERE ref > ? AND state IN (1, 2) ORDER BY ref LIMIT 1024`, after)
-		if err != nil {
-			return err
-		}
-		var page []row
-		for rows.Next() {
-			var r row
-			if err := rows.Scan(&r.ref, &r.kind, &r.sender, &r.domain, &r.charge, &r.expires, &r.inline, &r.remote); err != nil {
-				rows.Close()
-				return err
-			}
-			page = append(page, r)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		if len(page) == 0 {
-			break
-		}
-		for _, r := range page {
-			after = r.ref
-			if r.inline {
-				// Only return notices from other post offices have a
-				// share; envelopes kept inline from before the area
-				// never counted toward one.
-				if r.kind == KindReturn && r.domain != "" {
-					if err := w.chargeNoticeOf(r.domain, r.charge, r.expires); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-			if err := w.chargeEnvelope(r.sender, r.domain, r.remote, r.charge, r.expires); err != nil {
-				return err
-			}
-		}
-	}
-	_, err = w.tx.ExecContext(w.ctx, `DELETE FROM cache_meta WHERE key = 'charges_from_items'`)
-	return err
 }

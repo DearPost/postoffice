@@ -7,13 +7,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -36,13 +36,23 @@ func (p peerFlag) Set(v string) error {
 	return nil
 }
 
+// subcommands are what the program does besides running a post office.
+var subcommands = map[string]func(args []string, getenv func(string) string, out io.Writer, now time.Time) error{
+	"grant-name":     grantName,
+	"backup":         backup,
+	"accept-key":     acceptKey,
+	"new-domain-key": newDomainKey,
+}
+
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "grant-name" {
-		if err := grantName(os.Args[2:], os.Getenv, os.Stdout, time.Now()); err != nil {
-			fmt.Fprintln(os.Stderr, "postoffice grant-name:", err)
-			os.Exit(2)
+	if len(os.Args) > 1 {
+		if command, ok := subcommands[os.Args[1]]; ok {
+			if err := command(os.Args[2:], os.Getenv, os.Stdout, time.Now()); err != nil {
+				fmt.Fprintf(os.Stderr, "postoffice %s: %v\n", os.Args[1], err)
+				os.Exit(2)
+			}
+			return
 		}
-		return
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	quietLogs(log)
@@ -72,9 +82,6 @@ func main() {
 }
 
 func run(opts *options, log *slog.Logger) error {
-	if _, deprecated := pushGateways(opts.push, opts.pushOld); deprecated {
-		log.Warn("-push-gateway and DEARPOST_PUSH_GATEWAY are deprecated; use -push-gateways or DEARPOST_PUSH_GATEWAYS")
-	}
 	cfg, err := opts.config()
 	if err != nil {
 		return err
@@ -100,11 +107,17 @@ func run(opts *options, log *slog.Logger) error {
 				}
 			}
 		}
+		// The resolver may start together with the office: it is asked
+		// again while it does not answer.
 		probe, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		if !cfg.DNS.Counts(probe) {
-			log.Error("the counting DNS resolver is not shown to validate DNSSEC and keep nothing in its cache (no AD bit on the root zone, a root SOA TTL above 0, a name that does not exist answered without the AD bit or with an SOA TTL above 0, no SERVFAIL for -dns-resolver-broken-name, or the root name servers out of reach over TCP); hosted domains are neither suspended, brought back nor passed to another owner until it is")
-		}
+		counts, answered := cfg.DNS.(*resolver.Resolver).AtStart(probe)
 		cancel()
+		switch {
+		case !answered:
+			log.Error("the counting DNS resolver did not answer within 45 seconds; hosted domains are neither suspended, brought back nor passed to another owner until a probe shows that it validates DNSSEC and keeps nothing in its cache (the office probes again every minute)")
+		case !counts:
+			log.Error("the counting DNS resolver is not shown to validate DNSSEC and keep nothing in its cache (no AD bit on the root zone's DNSKEY records or a TTL above 0 on them, a name that does not exist answered without the AD bit or with an SOA TTL above 0, no SERVFAIL for -dns-resolver-broken-name, or the root name servers out of reach over TCP); hosted domains are neither suspended, brought back nor passed to another owner until it is")
+		}
 	}
 	o, err := office.New(cfg)
 	if err != nil {
@@ -227,19 +240,6 @@ func run(opts *options, log *slog.Logger) error {
 	}
 	log.Info("stopped")
 	return serveErr
-}
-
-// pushGateways merges -push-gateways with the deprecated -push-gateway, so
-// an existing deployment keeps its push signals.
-func pushGateways(list, deprecated string) ([]string, bool) {
-	out := splitList(list)
-	old := splitList(deprecated)
-	for _, g := range old {
-		if !slices.Contains(out, g) {
-			out = append(out, g)
-		}
-	}
-	return out, len(old) > 0
 }
 
 func apiHost(api string) string {

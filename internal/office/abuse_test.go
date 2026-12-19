@@ -564,7 +564,7 @@ func fedClaim(t *testing.T, o *testOffice, from, writer, target string, acc []de
 	return pb.Prekeys[0].Kind
 }
 
-// Regression (P4): one post office that names a new writer for every claim
+// Regression: one post office that names a new writer for every claim
 // took the whole hourly burst of a device, so honest senders of other post
 // offices got only its last-resort prekey for a week. Now every requesting
 // post office has its own share, strangers never take the last
@@ -751,7 +751,7 @@ floorSpent:
 	}
 }
 
-// Regression (P6): abusive writers of one post office spent its budget for
+// Regression: abusive writers of one post office spent its budget for
 // missing addresses, and every honest writer there waited. Requests with an
 // acceptance from the address are still served, and each writer spends
 // only writerMissesBurst at once.

@@ -155,8 +155,7 @@ func checkInvariants(t testing.TB, s *Store) {
 	s.res.mu.Unlock()
 	for _, c := range []struct{ key, where string }{
 		{"*", "body_key IS NOT NULL"},
-		{"i", "body_key IS NULL AND kind <> 'envelope'"},
-		{"l", "body_key IS NULL AND kind = 'envelope'"},
+		{"i", "body_key IS NULL"},
 		{"r", "body_key IS NOT NULL AND remote = 1"},
 	} {
 		var used, items, want, wantItems int64

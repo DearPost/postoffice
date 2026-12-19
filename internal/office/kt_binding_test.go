@@ -90,6 +90,10 @@ func keyIn(t *testing.T, dir string) []byte {
 // bindTo makes the database in dir, bound to fp.
 func bindTo(t *testing.T, dir string, fp []byte) {
 	t.Helper()
+	// The office makes its domain key before its database.
+	if _, _, err := loadDomainKey(dir, nil); err != nil {
+		t.Fatal(err)
+	}
 	st, err := store.Open(filepath.Join(dir, "postoffice.db"))
 	if err != nil {
 		t.Fatal(err)

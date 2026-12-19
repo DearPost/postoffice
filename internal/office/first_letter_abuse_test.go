@@ -1,7 +1,6 @@
 package office
 
-// Regression tests from the fourth review. Each states an attack and fails
-// if it works again.
+// Attacks on the limits of first letters, prekey claims and reports.
 
 import (
 	"bytes"
@@ -283,7 +282,7 @@ func TestAcceptanceKeysRotate(t *testing.T) {
 	}
 }
 
-// Regression (N1): a letter refused by a later step, here a full cache at
+// Regression: a letter refused by a later step, here a full cache at
 // either post office, spent the sender's first-letter budget and the
 // sending domain's share at the recipient's post office, so a sender
 // whose letters wait for room could not write once room came back.
@@ -320,7 +319,7 @@ func TestFailedDeliverySpendsNoBudget(t *testing.T) {
 	}
 }
 
-// Regression (N3): this post office's own acceptances went along with
+// Regression: this post office's own acceptances went along with
 // lookups and claims to other post offices, which cannot check them and
 // learn from them only whom the writer corresponds with here.
 func TestOwnAcceptancesStayHome(t *testing.T) {
@@ -373,7 +372,7 @@ func TestOwnAcceptancesStayHome(t *testing.T) {
 	}
 }
 
-// P6: this post office holds its own people to the per-writer limit on
+// This post office holds its own people to the per-writer limit on
 // missing addresses before it asks another post office, so a few of its
 // accounts cannot spend its budget there.
 func TestOwnMissesCappedAtHome(t *testing.T) {
@@ -412,7 +411,7 @@ func TestOwnMissesCappedAtHome(t *testing.T) {
 	w.setTap(nil)
 }
 
-// P7: the slots of replies to the people of one other post office are
+// The slots of replies to the people of one other post office are
 // counted per registrable domain, so subdomains of one owner share them,
 // and replies to the people of all other post offices together add at
 // most remoteReplyTotal to a sender's standing.

@@ -419,7 +419,7 @@ func (o *Office) readDevice(w http.ResponseWriter, r *http.Request, b *budget, l
 // accepted.
 func (o *Office) readDeviceBody(w http.ResponseWriter, r *http.Request, p *dearpost.ParsedRequestAuth, a *deviceAuth, b *budget, limit int64) (*deviceAuth, []byte, bool) {
 	if p.BodyHashed() {
-		body, ok := o.readSigned(w, r, p, b, a.address, limit, minDeviceRate)
+		body, ok := o.readSigned(w, r, p, b, a.person, limit, minDeviceRate)
 		return a, body, ok
 	}
 	body, ok := o.readOpen(w, r, minDeviceRate)
@@ -514,6 +514,9 @@ func (o *Office) authFailed(w http.ResponseWriter, err error) {
 		// Many post offices seen for the first time at once: their keys
 		// are pinned in a moment.
 		o.refuseBusy(w)
+	case errors.Is(err, errKeyWaits):
+		retryAfter(w, keyWaitRetry)
+		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeOfficeDown, "the domain has a new domain key, which does not count here yet")
 	default:
 		o.internal(w, err)
 	}

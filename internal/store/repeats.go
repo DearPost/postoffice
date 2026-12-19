@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
-	"math"
 )
 
 // Repeats (PROTOCOL.md, section 8.2).
@@ -78,10 +77,6 @@ func (s *Store) maxTags(class byte) int64 {
 		return max(minRepeats, blocks/2)
 	case partyNotices:
 		return max(minRepeats, blocks/4)
-	case partyLegacy:
-		// Tags kept from before tags had parties: no new ones come, and
-		// the last of them ends within 169 hours.
-		return math.MaxInt64
 	default:
 		return max(minRepeats, blocks)
 	}
@@ -190,7 +185,7 @@ func (w *wtx) remember(tag []byte, p tagParty, expires int64) error {
 func classKey(class byte) string { return "t:" + string(rune(class)) }
 
 // tagClasses are the classes of the tags.
-var tagClasses = []byte{partySender, partyDomain, partyNotices, partyLegacy}
+var tagClasses = []byte{partySender, partyDomain, partyNotices}
 
 // countTags adds n tags to a party and its class.
 func (w *wtx) countTags(party []byte, n int64) error {

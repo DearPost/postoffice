@@ -37,6 +37,11 @@ func (s *Store) AddressSettings(ctx context.Context, address string) (Settings, 
 // ErrConflict.
 func (s *Store) PutAddressSettings(ctx context.Context, address string, st Settings) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
+		if in, err := inUseTx(ctx, tx, address); err != nil {
+			return err
+		} else if !in {
+			return ErrConflict // left or deleted meanwhile
+		}
 		var cur uint64
 		err := tx.QueryRowContext(ctx, `SELECT version FROM address_settings WHERE address = ?`, address).Scan(&cur)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -45,15 +50,19 @@ func (s *Store) PutAddressSettings(ctx context.Context, address string, st Setti
 		if st.Version != cur+1 {
 			return ErrConflict
 		}
-		on := 0
-		if st.OldEmail {
-			on = 1
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO address_settings(address, version, old_email, language, data) VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT(address) DO UPDATE SET version = excluded.version, old_email = excluded.old_email,
-			language = excluded.language, data = excluded.data`, address, st.Version, on, st.Language, st.Data)
-		return err
+		return putSettingsTx(ctx, tx, address, st)
 	})
+}
+
+func putSettingsTx(ctx context.Context, tx *sql.Tx, address string, st Settings) error {
+	on := 0
+	if st.OldEmail {
+		on = 1
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO address_settings(address, version, old_email, language, data) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(address) DO UPDATE SET version = excluded.version, old_email = excluded.old_email,
+		language = excluded.language, data = excluded.data`, address, st.Version, on, st.Language, st.Data)
+	return err
 }
 
 // ----- Standing (section 13) -----
@@ -140,9 +149,10 @@ func (s *Store) AddDomainStanding(ctx context.Context, domain string, d Standing
 	return s.tx(ctx, func(tx *sql.Tx) error { return addStanding(ctx, tx, "domain_standing", domain, d, now) })
 }
 
-// DomainFirstSeen returns when this post office first verified a request
-// from the domain, or the zero time if never: a pin still waiting for the
-// writer (PinDomainKey) counts.
+// DomainFirstSeen returns the start of the day (UTC) on which this post
+// office first verified a request from the domain, or the zero time if
+// never: a pin still waiting for the writer (PinDomainKey) counts. Nothing
+// finer is kept.
 func (s *Store) DomainFirstSeen(ctx context.Context, domain string) (time.Time, error) {
 	s.pinMu.Lock()
 	p, ok := s.pins[domain]

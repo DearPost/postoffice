@@ -342,10 +342,10 @@ func (o *Office) MetricsHandler() http.Handler {
 		p("dearpost_cache_held_bytes", "Bytes that left the cache since the top of the hour: the cache-wide limits count them until then.", "gauge",
 			v("dearpost_cache_held_bytes", st.Held))
 		var tags []string
-		for _, class := range []string{"local", "remote", "notices", "legacy"} {
+		for _, class := range []string{"local", "remote", "notices"} {
 			tags = append(tags, fmt.Sprintf(`dearpost_cache_repeat_tags{class=%q} %d`, class, st.RepeatsBy[class]))
 		}
-		p("dearpost_cache_repeat_tags", "Envelopes and return notices remembered so that their retries are answered at once (those accepted or passed on whose 7 days have not passed), by class: of this office's senders, of other post offices, return notices of other post offices, and tags from before they were kept per party.", "gauge", tags...)
+		p("dearpost_cache_repeat_tags", "Envelopes and return notices remembered so that their retries are answered at once (those accepted or passed on whose 7 days have not passed), by class: of this office's senders, of other post offices, and return notices of other post offices.", "gauge", tags...)
 		p("dearpost_cache_repeat_tags_evicted_total", "Remembered envelopes forgotten early because a party or a class reached its bound. Any means a flood of tiny envelopes or a cache too small for the traffic.", "counter",
 			v("dearpost_cache_repeat_tags_evicted_total", st.Evicted))
 		p("dearpost_cache_items", "Items in the cache.", "gauge", v("dearpost_cache_items", st.Items))

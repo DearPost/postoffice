@@ -37,7 +37,7 @@ func resend(t *testing.T, tmpl *http.Request, body []byte, n int) map[int]int {
 	return counts
 }
 
-// The review attack on replays: a request that was answered is refused when
+// An attack on replays: a request that was answered is refused when
 // sent again, before its signature is checked, so replays cost no CPU.
 func TestGatewayReplaysCostNoCheck(t *testing.T) {
 	x := newGWTest(t, func(c *Config) { behindProxy(c); c.PeerRequestBurst = 2; c.MaxPeerRequests = 1 })
@@ -57,7 +57,7 @@ func TestGatewayReplaysCostNoCheck(t *testing.T) {
 	}
 }
 
-// The review attack on busy answers: a request of a known office answered
+// An attack on busy answers: a request of a known office answered
 // busy, which could be sent again and again before, each time with a
 // signature check, is refused as a replay, with or without a ticket.
 func TestGatewayBusyAnswersCannotBeReplayed(t *testing.T) {
@@ -131,7 +131,7 @@ func burstForged(x *gwTest, o testOffice, addr, ticket string, n int) map[int]in
 	return counts
 }
 
-// The review attack on budgets checked before and charged after the
+// An attack on budgets checked before and charged after the
 // signature check: forged requests sent at once all passed the check, so
 // one burst put the network's budget, or a leaked ticket's, deep into
 // debt. Each check now pays its unit first: no more fail than the budget
@@ -364,7 +364,7 @@ func TestGatewayReplayHoldsNoBodySlot(t *testing.T) {
 	}
 }
 
-// The review attack on check slots: requests without a ticket, which
+// An attack on check slots: requests without a ticket, which
 // anyone can send in a post office's name, held all 12 of its check slots
 // while checks queued, so its own requests were answered busy at once.
 // They now take a few slots apart from those of requests with a ticket,
@@ -422,7 +422,7 @@ func TestGatewayForgeriesTakeNoCheckSlotOfTheOffice(t *testing.T) {
 	}
 }
 
-// The review attack on the gateway's check slots: while checks queued,
+// An attack on the gateway's check slots: while checks queued,
 // forgeries without a ticket waited under the post office's own key and
 // took places of its waiting room, so some of its requests with its
 // ticket were answered busy. They now wait under a key of their own.
@@ -475,7 +475,7 @@ func TestGatewayForgeriesTakeNoWaitingRoomOfTheOffice(t *testing.T) {
 	}
 }
 
-// The review attack on copies sent at once: each copy that came before the
+// An attack on copies sent at once: each copy that came before the
 // first was recorded was checked, and spent a unit of the domain's check
 // budget. The nonce is reserved while its request is checked, so the
 // copies are refused at once, and one check is all they cost.

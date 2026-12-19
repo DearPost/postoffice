@@ -25,6 +25,7 @@ type oldMailFlags struct {
 	milterListen                                string
 	trusted                                     string
 	domains, ownSenders, postmaster             string
+	frontMailboxes                              string
 	maxSize, memory                             string
 	bulkRules, inviteBase, lmtpNextHop          string
 	authServID                                  string
@@ -52,6 +53,7 @@ func (f *oldMailFlags) register(fs *flag.FlagSet, env func(name, def string) str
 	fs.IntVar(&f.policyConns, "policy-max-conns", envInt("DEARPOST_POLICY_MAX_CONNS", 0), "policy connections at the same time; default 256, the front mail server keeps one per smtpd process")
 	fs.IntVar(&f.socketmapConns, "socketmap-max-conns", envInt("DEARPOST_SOCKETMAP_MAX_CONNS", 0), "socketmap connections at the same time; default 256")
 	fs.StringVar(&f.domains, "oldmail-domains", env("DEARPOST_OLDMAIL_DOMAINS", ""), "domains whose MX leads here; default: all served domains if -smtp-listen or -lmtp-listen is set, otherwise none; none: no old email")
+	fs.StringVar(&f.frontMailboxes, "oldmail-front-mailboxes", env("DEARPOST_OLDMAIL_FRONT_MAILBOXES", ""), "addresses whose ordinary mailbox stays on the front mail server also when they are DearPost addresses")
 	fs.StringVar(&f.ownSenders, "oldmail-own-senders", env("DEARPOST_OLDMAIL_OWN_SENDERS", ""), "domains that also send ordinary email from mailboxes of the front mail server")
 	fs.StringVar(&f.postmaster, "oldmail-postmaster", env("DEARPOST_OLDMAIL_POSTMASTER", ""), "DearPost address that receives mail for postmaster@, abuse@ and the other role addresses")
 	fs.StringVar(&f.maxSize, "oldmail-max-size", env("DEARPOST_OLDMAIL_MAX_SIZE", "25MiB"), "largest old email accepted")
@@ -94,6 +96,7 @@ func (f *oldMailFlags) config(domains string) (office.OldMailConfig, error) {
 	f.maxBytes, f.budget = maxSize, receive
 	c := office.OldMailConfig{
 		OwnSenders:      lowerList(f.ownSenders),
+		FrontMailboxes:  lowerList(f.frontMailboxes),
 		Postmaster:      f.postmaster,
 		InviteBase:      f.inviteBase,
 		Bulk:            rules,

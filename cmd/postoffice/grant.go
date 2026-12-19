@@ -29,7 +29,8 @@ const registerLink = "https://dearpost.app/register"
 // registration link with it, that lets the next registration of exactly
 // the address NAME@DOMAIN carrying the code pass the reserved file, until
 // the grant expires (README, "How a listed person gets their own
-// address"). The public name rules still apply. A NAME without a domain is
+// address"). Service names the operator may need, such as postoffice, can
+// be granted too; the other public name rules still apply. A NAME without a domain is
 // on the first of -domains. It writes to the database of the office in
 // -data, which may be running.
 func grantName(args []string, getenv func(string) string, out io.Writer, now time.Time) error {
@@ -87,7 +88,7 @@ func grantName(args []string, getenv func(string) string, out io.Writer, now tim
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Until %s the next registration of %s that carries this code passes the reserved file, once; the public name rules still apply. A new grant of the name voids this one.\n\n", until.UTC().Format(time.RFC3339), addr)
+	fmt.Fprintf(out, "Until %s the next registration of %s that carries this code passes the reserved file and the service names an operator may give out, once; the other public name rules still apply. A new grant of the name voids this one.\n\n", until.UTC().Format(time.RFC3339), addr)
 	fmt.Fprintf(out, "Code: %s\n", dearpost.B64(code))
 	fmt.Fprintf(out, "Link: %s#name=%s&grant=%s\n", registerLink, url.QueryEscape(addr), dearpost.B64(code))
 	return nil

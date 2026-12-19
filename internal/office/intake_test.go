@@ -252,6 +252,10 @@ func TestRequestsWithoutBodyHash(t *testing.T) {
 	if got := drainInbox(t, bob); len(got) != 0 {
 		t.Fatalf("bob got %d items from refused posts", len(got))
 	}
+	// A handler gives its memory back just after it has answered.
+	for end := time.Now().Add(5 * time.Second); o.sendMem.inUse()+o.pickMem.inUse()+o.unauthMem.inUse() != 0 && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if o.sendMem.inUse() != 0 || o.pickMem.inUse() != 0 || o.unauthMem.inUse() != 0 {
 		t.Fatalf("memory held after the requests: %d, %d, %d", o.sendMem.inUse(), o.pickMem.inUse(), o.unauthMem.inUse())
 	}

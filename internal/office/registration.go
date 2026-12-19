@@ -515,7 +515,9 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 	// they are in the code for anyone to read. Whether a name is issued, or
 	// listed in the operator's file, is told only after the attestation, and
 	// in one answer for both (nameFree).
-	if o.names.Public(rec.Address, own) {
+	// The operator may grant some of them (names.Grantable); the code is
+	// compared in nameFree, once the request is attested.
+	if o.names.Public(rec.Address, own) && !(len(req.Grant) > 0 && o.names.Grantable(rec.Address, own)) {
 		return dearpost.AddressRecord{}, refuse(http.StatusConflict, dearpost.ErrCodeNameReserved, "")
 	}
 	reg := store.Registration{
@@ -744,7 +746,7 @@ const nameGrantSize = 16
 
 // nameFree reports whether a name may be given out, once the request is
 // attested: it is not issued, does not look like an issued name, and is
-// not listed in the operator's file, unless the request carries the code
+// neither listed in the operator's file nor a service name, unless the request carries the code
 // of the operator's open grant of exactly this name (postoffice
 // grant-name), which reg then uses up. Each of these takes the same
 // answer, name-taken, after the same work, so neither the answer nor its
@@ -753,7 +755,7 @@ const nameGrantSize = 16
 // accounts, attestations and refusals are what keep anyone from testing
 // many names.
 func (o *Office) nameFree(ctx context.Context, reg *store.Registration, own bool, code []byte, now time.Time) (bool, error) {
-	listed := o.names.Listed(reg.Address, own)
+	listed := o.names.Listed(reg.Address, own) || o.names.Grantable(reg.Address, own)
 	g := o.secrets.nameGrant(reg.Address, code)
 	stored, err := o.store.NameGrantCode(ctx, g.Name, now)
 	if err != nil {
@@ -781,7 +783,8 @@ func (o *Office) nameFree(ctx context.Context, reg *store.Registration, own bool
 // grant-name) for the office whose data directory is dataDir, which may be
 // running: a one-time code that lets the next registration of exactly
 // that address, carrying the code, pass the reserved file until expires.
-// The public name rules and every limit still apply. The office keeps
+// So may a service name that Names.Grantable allows; the other public name
+// rules and every limit still apply. The office keeps
 // only keyed hashes of the address and of the code; a new grant of the
 // name voids the one before.
 func GrantName(ctx context.Context, dataDir, address string, expires time.Time) ([]byte, error) {

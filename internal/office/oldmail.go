@@ -34,6 +34,11 @@ type OldMailConfig struct {
 	// mailboxes of a front mail server. For the others, an ordinary email
 	// claiming to come from them is forged and refused.
 	OwnSenders []string
+	// FrontMailboxes are addresses on Domains whose ordinary mailbox stays
+	// on the front mail server also when they are DearPost addresses:
+	// letters come here, ordinary email stays there (section 12.1). The
+	// office leaves all ordinary email for them to the front server.
+	FrontMailboxes []string
 	// Postmaster is the DearPost address that receives mail for the role
 	// addresses of RFC 2142 (postmaster, abuse, ...) when this post office
 	// takes them. Behind a front mail server they usually stay there.
@@ -152,6 +157,17 @@ func newOldMail(cfg OldMailConfig, served []string, cacheBytes int64) (*oldMail,
 	for i, d := range cfg.OwnSenders {
 		cfg.OwnSenders[i] = strings.ToLower(d)
 	}
+	cfg.FrontMailboxes = slices.Clone(cfg.FrontMailboxes)
+	for i, a := range cfg.FrontMailboxes {
+		addr, err := dearpost.NormalizeAddress(a)
+		if err != nil {
+			return nil, errors.New("office: bad address of a front mailbox")
+		}
+		if _, domain := dearpost.SplitAddress(addr); !slices.Contains(served, domain) {
+			return nil, errors.New("office: a front mailbox is on a domain not served here")
+		}
+		cfg.FrontMailboxes[i] = addr
+	}
 	if cfg.Postmaster != "" {
 		pm, err := dearpost.NormalizeAddress(cfg.Postmaster)
 		if err != nil {
@@ -253,7 +269,13 @@ func (o *Office) oldMailDomain(domain string) bool {
 // address (section 9.9).
 func (o *Office) oldEmailHere(address string) bool {
 	_, domain := dearpost.SplitAddress(address)
-	return o.oldMailDomain(domain)
+	return o.oldMailDomain(domain) && !o.keptInFront(address)
+}
+
+// keptInFront reports whether the ordinary mailbox of a normalized address
+// stays on the front mail server, whether or not it is a DearPost address.
+func (o *Office) keptInFront(address string) bool {
+	return slices.Contains(o.om.cfg.FrontMailboxes, address)
 }
 
 // Replies of the intake. Texts are US-ASCII.
@@ -320,6 +342,9 @@ func (o *Office) decideRcpt(ctx context.Context, from, to smtpd.Path, size int64
 	if err != nil {
 		return rcptResult{reply: replyNoSuchUser, unknown: true}
 	}
+	if o.keptInFront(addr) {
+		return rcptResult{}
+	}
 	rec, err := o.localRecord(ctx, addr)
 	if errors.Is(err, store.ErrNotFound) {
 		if o.reservedName(addr) {
@@ -361,19 +386,19 @@ func (o *Office) misrouted(ctx context.Context, rcpt smtpd.Path, res rcptResult)
 		return false
 	}
 	addr, err := dearpost.NormalizeAddress(strings.ToLower(rcpt.Local) + "@" + strings.ToLower(rcpt.Domain))
-	if err != nil || !o.oldMailDomain(rcpt.Domain) {
+	if err != nil || !o.oldMailDomain(rcpt.Domain) || o.keptInFront(addr) {
 		return true
 	}
 	issued, err := o.store.NameIssued(ctx, dearpost.AddressHash(addr))
 	return err != nil || !issued
 }
 
-// frontMailbox tells whether a recipient on an old email domain has a
-// reserved name, which only the front mail server can keep: never a
-// DearPost address.
+// frontMailbox tells whether a recipient on an old email domain is a
+// mailbox only the front mail server can keep: one it is told to keep, or
+// a reserved name.
 func (o *Office) frontMailbox(to smtpd.Path) bool {
 	addr, err := dearpost.NormalizeAddress(strings.ToLower(to.Local) + "@" + strings.ToLower(to.Domain))
-	return err == nil && o.reservedName(addr)
+	return err == nil && (o.keptInFront(addr) || o.reservedName(addr))
 }
 
 // reservedName tells whether the name of an address on one of our domains
@@ -1134,6 +1159,9 @@ func (o *Office) SocketmapHandler() smtpd.SocketmapHandler {
 		}
 		local, domain := dearpost.SplitAddress(addr)
 		if !o.oldMailDomain(domain) {
+			return smtpd.SocketmapNotFound, ""
+		}
+		if o.keptInFront(addr) {
 			return smtpd.SocketmapNotFound, ""
 		}
 		if !o.isRole(smtpd.Path{Local: local, Domain: domain}) {

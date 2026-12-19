@@ -48,11 +48,14 @@ var rfcNames = []string{"postmaster", "abuse", "hostmaster", "webmaster", "secur
 // service. "yourname" is the example of a person's own address on the sites
 // and in the apps (yourname@writeme.here), so nobody may ever have it.
 var serviceNames = []string{
-	"admin", "administrator", "root", "system", "support", "help", "info", "contact", "team", "staff", "official", "noreply", "no-reply", "mailer-daemon", "bounce", "yourname",
+	"admin", "administrator", "root", "system", "support", "help", "info", "contact", "team", "staff", "official", "noreply", "no-reply", "mailer-daemon", "bounce", exampleName,
 	"owner", "operator", "moderator", "office", "postoffice", "service", "services", "account", "accounts", "login", "signup", "register", "registration", "password", "verify", "verification",
 	"notification", "notifications", "alert", "alerts", "mail", "email", "webmail", "mailbox", "inbox", "smtp", "imap", "www", "app", "api",
 	"privacy", "legal", "gdpr", "dpo", "compliance", "complaints", "report", "reports", "spam", "feedback", "press", "media", "news", "newsletter", "sales", "billing", "payment", "payments", "donate", "donations",
 }
+
+// exampleName is the local part of the example address.
+const exampleName = "yourname"
 
 // testNames are reserved on the office's own domains, with digits around
 // them too ("test1", "demo-2024"): words people type to try things out or
@@ -308,6 +311,17 @@ func (p person) count() int {
 // owners, where only names for mail operations and slurs are reserved.
 func (n *Names) Reserved(address string, ownDomain bool) bool {
 	return n.Public(address, ownDomain) || n.Listed(address, ownDomain)
+}
+
+// Grantable reports whether a public rule reserves a normalized address
+// only because the office or its operator may need it, such as
+// postoffice@, so that the operator may grant it
+// (grant-name). Nobody gets an address that mail operations or a service
+// address need, one people type in tests and examples, one that imitates
+// the project, or a slur.
+func (n *Names) Grantable(address string, ownDomain bool) bool {
+	local, _ := dearpost.SplitAddress(address)
+	return ownDomain && local != exampleName && slices.Contains(serviceNames, local) && !dearpost.IsServiceName(address)
 }
 
 // Listed reports whether the operator's file reserves the local part of a

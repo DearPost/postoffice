@@ -42,7 +42,7 @@ type options struct {
 
 	maxPerAccount, deviceLimit int
 	deviceWindow               time.Duration
-	trustedProxies             string
+	trustedProxy               string
 
 	appleTeam, appleBundle, appleAudiences  string
 	appleMacID                              string
@@ -149,7 +149,7 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.IntVar(&o.maxPerAccount, "max-addresses-per-account", envInt("DEARPOST_MAX_ADDRESSES_PER_ACCOUNT", 3), "addresses ever issued to one Apple or Google account")
 	fs.IntVar(&o.deviceLimit, "device-limit", envInt("DEARPOST_DEVICE_LIMIT", 0), "registrations per device within -device-window, 1 to 3 (DeviceCheck and Play device recall); 0 for no limit")
 	fs.DurationVar(&o.deviceWindow, "device-window", envDuration("DEARPOST_DEVICE_WINDOW", 365*24*time.Hour), "how long a device's registrations count")
-	fs.StringVar(&o.trustedProxies, "trusted-proxies", env("DEARPOST_TRUSTED_PROXIES", ""), "comma-separated addresses or prefixes of reverse proxies whose X-Forwarded-For is believed")
+	fs.StringVar(&o.trustedProxy, "trusted-proxy", env("DEARPOST_TRUSTED_PROXY", ""), "address of the reverse proxy in front of the office, e.g. 127.0.0.1; on its connections the client address is the last X-Forwarded-For entry, the one the proxy appended (several proxies: comma-separated addresses)")
 
 	fs.StringVar(&o.appleTeam, "apple-team-id", env("DEARPOST_APPLE_TEAM_ID", ""), "Apple developer team id of the iPhone and Mac app")
 	fs.StringVar(&o.appleBundle, "apple-bundle-id", env("DEARPOST_APPLE_BUNDLE_ID", ""), "bundle id of the app, for App Attest")
@@ -285,16 +285,15 @@ func (o *options) config() (office.Config, error) {
 		}
 		cfg.LookupDNS = r
 	}
-	for _, p := range splitList(o.trustedProxies) {
-		prefix, err := netip.ParsePrefix(p)
-		if err != nil {
-			addr, aerr := netip.ParseAddr(p)
-			if aerr != nil {
-				return cfg, fmt.Errorf("-trusted-proxies: %q is not an address or prefix", p)
-			}
-			prefix = netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen())
+	// Addresses only, no ranges: a range would trust every host of a
+	// shared network, such as a Docker bridge, to name its clients.
+	for _, p := range splitList(o.trustedProxy) {
+		addr, err := netip.ParseAddr(p)
+		if err != nil || addr.Zone() != "" {
+			return cfg, fmt.Errorf("-trusted-proxy: %q is not an IP address", p)
 		}
-		cfg.TrustedProxies = append(cfg.TrustedProxies, prefix.Masked())
+		addr = addr.Unmap()
+		cfg.TrustedProxies = append(cfg.TrustedProxies, netip.PrefixFrom(addr, addr.BitLen()))
 	}
 
 	var development bool

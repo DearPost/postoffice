@@ -85,7 +85,7 @@ func TestFlagsAttestedConfig(t *testing.T) {
 		"DEARPOST_PLAY_CERT_DIGESTS":    strings.Repeat("ab:", 31) + "ab",
 		"DEARPOST_PLAY_SERVICE_ACCOUNT": saFile,
 		"DEARPOST_DEVICE_LIMIT":         "2",
-		"DEARPOST_TRUSTED_PROXIES":      "127.0.0.1, 10.0.0.0/8, ::1",
+		"DEARPOST_TRUSTED_PROXY":        "127.0.0.1, ::ffff:172.17.0.1, ::1",
 		"DEARPOST_DNS_RESOLVER":         "tls://dns.example:853",
 	}
 	o, err := parseFlags([]string{"-app-attest-env", "development", "-app-attest-categories", "4,2"}, func(n string) string { return env[n] })
@@ -102,7 +102,7 @@ func TestFlagsAttestedConfig(t *testing.T) {
 	if cfg.APIBase != "https://post.dearpost.app" || len(cfg.Domains) != 2 || cfg.DeviceLimit != 2 {
 		t.Fatalf("config %+v", cfg)
 	}
-	want := []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32"), netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("::1/128")}
+	want := []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32"), netip.MustParsePrefix("172.17.0.1/32"), netip.MustParsePrefix("::1/128")}
 	if len(cfg.TrustedProxies) != 3 || cfg.TrustedProxies[0] != want[0] || cfg.TrustedProxies[1] != want[1] || cfg.TrustedProxies[2] != want[2] {
 		t.Fatalf("trusted proxies %v", cfg.TrustedProxies)
 	}
@@ -173,7 +173,8 @@ func TestFlagsAttestedConfig(t *testing.T) {
 
 	for _, bad := range [][]string{
 		{"-app-attest-env", "staging"},
-		{"-trusted-proxies", "proxy.local"},
+		{"-trusted-proxy", "proxy.local"},
+		{"-trusted-proxy", "10.0.0.0/8"}, // a range would trust its every host
 		{"-play-cert-digests", "nothex"},
 		{"-devicecheck-key", filepath.Join(dir, "missing.p8")},
 		{"-max-addresses-per-account", "0"},

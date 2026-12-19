@@ -101,8 +101,11 @@ type Config struct {
 	// at most MaxKTNewPerEpoch; 0 means that.
 	KTNewPerEpoch int
 
-	// Reverse proxies whose X-Forwarded-For is believed when limiting
-	// requests per network.
+	// TrustedProxies are the reverse proxies in front of the office
+	// (-trusted-proxy). Only on their connections is X-Forwarded-For
+	// believed: every limit per client address or network counts the
+	// address the proxy appended there. Without them, behind a proxy all
+	// clients would share the proxy's limits.
 	TrustedProxies []netip.Prefix
 
 	SweepEvery  time.Duration // housekeeping (history, limiters) and retries of returns

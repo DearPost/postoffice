@@ -51,14 +51,14 @@ go build ./cmd/postoffice
 | `-remote-share` | Most of the cache all other post offices together may hold (default `0.75`); local senders keep the rest. |
 | `-memory` | Most memory for request and answer bodies at once (default `256MiB`, at least `48MiB`). |
 | `-network-requests` | Most requests in flight from one IPv4 address or IPv6 /64, four times that from a /24 or /48, of those that cannot be authenticated before their body is read; streams are not counted (default `256`). Authenticated requests count against their device and address, or against the other post office that sent them (four times this value per registrable domain). |
-| `-network-conns` | Most open connections from one IPv4 address or IPv6 /64 (default `1024`). Connections from `-trusted-proxies` are not limited; their clients are counted by `-network-requests`. |
+| `-network-conns` | Most open connections from one IPv4 address or IPv6 /64 (default `1024`). Connections from `-trusted-proxy` are not limited; their clients are counted by `-network-requests`. |
 | `-metrics-listen` | Private address for `/metrics`, `/healthz` and `/readyz`, for example `127.0.0.1:9090`. |
 | `-drain-timeout` | How long a shutdown waits for requests in flight (default `25s`). |
 | `-registration` | `attested` (default), `closed` or `open`. Attested registration needs the app credentials below; an office without its own app uses `closed`. Open registration is for tests and private offices only. A closed office with the app credentials still serves rebinds. |
 | `-reserved-file` | Extra reserved names and people's names on the office's own domains, see [Reserved names file](#reserved-names-file). |
 | `-push-gateways` | Origins of the push gateways this office signals through, comma-separated, for example `https://push.dearpost.app`. Devices register only with these. Empty: no push signals. The older `-push-gateway` and `DEARPOST_PUSH_GATEWAY` still work and log a deprecation warning. |
 | `-peer domain=url` | Reach another office at a fixed URL (tests, private networks). |
-| `-trusted-proxies` | Addresses or prefixes of reverse proxies whose `X-Forwarded-For` is believed, comma-separated. Set it when the office runs behind a proxy, so that limits per client network see the clients rather than the proxy. Without it, behind a reverse proxy every request seems to come from the proxy: per-network limits count all clients together, and as a witness the office counts the cosign requests of all logs as one network (2 updates in memory at once for all of them). |
+| `-trusted-proxy` | The address of the reverse proxy in front of the office, for example `127.0.0.1` (several proxies: their addresses, comma-separated; ranges are refused). Only on connections from it does the office believe `X-Forwarded-For`, and it takes the client's address from the last entry, the one the proxy appended. See [Behind Apache](#behind-apache). |
 | `-kt-witnesses` | Primary domains of the witnesses asked to cosign this office's key transparency heads, comma-separated, at most 16. A witness answers 403 to a cosign request that names it by another of its domains. |
 | `-kt-witness-for` | Logs (primary domains of other offices) this office audits and cosigns as a witness, comma-separated. |
 | `-kt-new-per-epoch` | Most new addresses one hourly epoch of the key transparency log admits: at most, and by default, 8192, about 196,000 a day, which is the ceiling of one office. Registrations beyond it go to the next epochs with room, up to 6 hours ahead, and are then refused with `Retry-After` until there is room. Lower it to slow down mass registrations. |
@@ -114,7 +114,37 @@ App Attest keys are judged by what Apple signs into the attestation, not by the 
 
 For a domain to point at this office, publish either `_dearpost._tcp.<domain>` SRV to the office host, or serve `/.well-known/dearpost` on the domain itself (the office answers it at `/.well-known/dearpost?domain=<domain>`). A domain hosted for someone with an address here is added from the app (`/v0/domains`, PROTOCOL.md section 5.3), which shows the TXT and SRV records to publish.
 
-Behind a reverse proxy, pass through `/.well-known/dearpost` and `/v0/`, allow WebSocket upgrades on `/v0/stream`, set `X-Forwarded-For` and list the proxy in `-trusted-proxies`. Allow request bodies of 34 MiB (for nginx, `client_max_body_size 34m`). Turn off access logs for the office. A witness refuses cosign requests (`/v0/federation/kt/cosign/{witness}`) without `Content-Length`, so the proxy must pass it through and not re-chunk request bodies.
+### Behind Apache
+
+Behind a reverse proxy every connection comes from the proxy. Name it with `-trusted-proxy` (`DEARPOST_TRUSTED_PROXY`): without it every client seems to be the proxy, and the limits per client address and network (registrations, lookups, prekey claims, reports, requests and connections in flight, a witness's cosign requests) become one limit that all clients share, so a single busy client holds back everyone. With it, on connections from that address only, the client is the last `X-Forwarded-For` entry, the one the proxy appended; what a client puts in the header itself comes before it and is ignored, and from any other address the header means nothing.
+
+With the office listening on loopback (`-listen 127.0.0.1:8080 -trusted-proxy 127.0.0.1`), the virtual host of the office's host name, with TLS as for any site, needs Apache 2.4.47 or later with `mod_proxy` and `mod_proxy_http`:
+
+```apache
+<VirtualHost *:443>
+    ServerName post.example.org
+    # SSLEngine, certificate and key as for any site
+
+    ProxyRequests     Off
+    ProxyPreserveHost On
+    ProxyAddHeaders   On
+    ProxyPass        /.well-known/dearpost http://127.0.0.1:8080/.well-known/dearpost
+    ProxyPass        /v0/ http://127.0.0.1:8080/v0/ upgrade=websocket timeout=120
+    ProxyPassReverse /v0/ http://127.0.0.1:8080/v0/
+
+    # Envelopes up to 32 MiB with their framing.
+    LimitRequestBody 35651584
+
+    # No client addresses in Apache's logs for the office.
+    SetEnvIf Request_URI "^/(v0/|\.well-known/dearpost)" dearpost
+    CustomLog ${APACHE_LOG_DIR}/access.log combined env=!dearpost
+    ErrorLogFormat "[%t] [%-m:%l] %M"
+</VirtualHost>
+```
+
+`ProxyAddHeaders On` (the default) makes Apache append the address of the connecting client to `X-Forwarded-For`. `upgrade=websocket` carries the device streams on `/v0/stream`; the office pings them every 45 seconds, within the 120-second `timeout`. Apache passes `Content-Length` through as long as `proxy-sendchunked` is not set, which a witness needs: it refuses cosign requests (`/v0/federation/kt/cosign/{witness}`) without it. Every `CustomLog` that sees the office's requests, a server-wide one included, must skip them (`env=!dearpost`), and the error log format leaves out the client's address; check after a test request that no log line names it.
+
+When the office runs in Docker with its port published on loopback (`-p 127.0.0.1:8080:8080`), it sees Apache's connections coming from the gateway of its Docker network: `-trusted-proxy 172.17.0.1` on the default bridge, `127.0.0.1` with `--network host`. Any other proxy is set up the same way: pass `/.well-known/dearpost` and `/v0/` through, allow WebSocket upgrades on `/v0/stream`, append the client's address to `X-Forwarded-For`, allow request bodies of 34 MiB (for nginx, `client_max_body_size 34m`), keep `Content-Length` and turn off its access log for the office.
 
 ### Sizing the cache
 

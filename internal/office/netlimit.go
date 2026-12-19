@@ -28,9 +28,13 @@ import (
 // tables are bounded: when one is full, a new network takes the place of
 // an idle one and never waits for room.
 
-// clientAddr returns the address of the client. Behind trusted reverse
-// proxies it takes the right-most address in X-Forwarded-For that is not
-// one of them.
+// clientAddr returns the address of the client, which every limit per
+// address or network counts (PROTOCOL.md, section 9.2). On a connection
+// from a trusted reverse proxy it is the last X-Forwarded-For entry, the
+// one the proxy appended: entries before it come from the client and are
+// never believed. Behind a chain of trusted proxies it is the right-most
+// entry that is not one of them. A malformed entry, or none, counts as
+// the proxy itself; on any other connection the header is ignored.
 func (o *Office) clientAddr(r *http.Request) netip.Addr {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

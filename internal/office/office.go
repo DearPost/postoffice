@@ -24,11 +24,12 @@ import (
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
-// Registration modes (PROTOCOL.md, section 9.1).
+// Registration modes (PROTOCOL.md, section 9.1), named as the descriptor
+// states them (section 5.1).
 const (
-	RegistrationClosed   = "closed"   // no new addresses
-	RegistrationOpen     = "open"     // anyone may register; for tests and private offices
-	RegistrationAttested = "attested" // the office's app on a real device, signed in with Apple or Google
+	RegistrationClosed   = dearpost.RegistrationClosed   // no new addresses
+	RegistrationOpen     = dearpost.RegistrationOpen     // anyone may register; for tests and private offices
+	RegistrationAttested = dearpost.RegistrationAttested // the office's app on a real device, signed in with Apple or Google
 )
 
 // MaxKTNewPerEpoch is the most new addresses one epoch of the log admits:
@@ -300,6 +301,13 @@ type Office struct {
 	// partLimit counts upload parts per device (PUT /v0/uploads).
 	partLimit *limiter
 
+	// Requests signed by an identity key (ownlookup.go): those that fail
+	// per network, lookups that pass per address. decoyIdentity is what a
+	// request about an address without a record is checked against.
+	identityFailures *netLimiter
+	ownLookups       *limiter
+	decoyIdentity    dearpost.HybridPublicKey
+
 	// spread is the random part added to a Retry-After of a full cache
 	// (writeFull); tests set it to nothing to compare answers exactly.
 	spread func(wait time.Duration) time.Duration
@@ -390,6 +398,11 @@ func New(cfg Config) (*Office, error) {
 		st.Close()
 		return nil, err
 	}
+	decoy, err := dearpost.NewSigningKey()
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
 	res := &Resolver{Client: cfg.HTTPClient, Overrides: cfg.Peers, CacheFor: time.Hour, Now: cfg.Now}
 	o := &Office{
 		cfg:          cfg,
@@ -435,6 +448,13 @@ func New(cfg Config) (*Office, error) {
 		// A 32 MiB letter at 64 KiB a part is 512 parts; a bad link may
 		// need each several times.
 		partLimit: newLimiter(6000, 600),
+
+		// A person coming back with the recovery code looks the address
+		// up a few times; failures count per network, successes per
+		// address, so nobody can lock the owner out (ownlookup.go).
+		identityFailures: newNarrowLimiter(identityFailuresPerHour, identityFailuresBurst, identityNetworks),
+		ownLookups:       newLimiter(ownLookupsPerHour, ownLookupsBurst),
+		decoyIdentity:    decoy.Public(),
 	}
 	step := defaultAnswerStep
 	switch {
@@ -660,6 +680,7 @@ func (o *Office) Descriptor(domain string) (dearpost.OfficeDescriptor, error) {
 		KTGeneration: o.kt.gen,
 		KTStart:      uint64(o.kt.genStart),
 		VRFKey:       o.kt.vrf.Public(),
+		Registration: o.cfg.Registration, // apps ask for a sign-in only where it is needed
 		ValidUntil:   uint64(o.cfg.Now().Add(30 * 24 * time.Hour).Unix()),
 	}
 	if len(o.push.gateways) > 0 {

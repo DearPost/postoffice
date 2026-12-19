@@ -275,13 +275,26 @@ func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *ap
 }
 
 // handleRebindCancel takes the record that cancels a rebind on hold. It is
-// signed by the old identity key and sent by one of its devices.
+// signed by the old identity key and sent by one of its devices, or by a
+// request signed by the old identity key itself (handleOwnCancel).
 func (o *Office) handleRebindCancel(w http.ResponseWriter, r *http.Request) {
-	now := o.cfg.Now()
+	if identitySigned(r) {
+		o.handleOwnCancel(w, r) // by a person without a device (ownlookup.go)
+		return
+	}
 	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
 	if !ok {
 		return
 	}
+	o.cancelRebind(w, r, a.record, body, a.deviceID)
+}
+
+// cancelRebind restores the previous identity of the address whose
+// current record is cur with the record in body. device is the device
+// that sent it, which must be one of the previous identity, or nil for a
+// request the previous identity key signed.
+func (o *Office) cancelRebind(w http.ResponseWriter, r *http.Request, cur dearpost.AddressRecord, body, device []byte) {
+	now := o.cfg.Now()
 	var rec dearpost.AddressRecord
 	if !decode(w, body, &rec) {
 		return
@@ -291,7 +304,6 @@ func (o *Office) handleRebindCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	encoded := dearpost.MustMarshal(rec)
-	cur := a.record
 	// The device knows the record it cancels, or an older one.
 	since := cur.Version
 	if s, err := strconv.ParseUint(r.URL.Query().Get("kt_since"), 10, 64); err == nil && s < since {
@@ -307,7 +319,7 @@ func (o *Office) handleRebindCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prev := cur.Rebind.Previous
-	if _, ok := prev.Device(a.deviceID); !ok || prev.IsRevoked(a.deviceID) {
+	if _, ok := prev.Device(device); device != nil && (!ok || prev.IsRevoked(device)) {
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "only a device of the previous identity cancels a rebind")
 		return
 	}

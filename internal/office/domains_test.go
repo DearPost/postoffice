@@ -816,6 +816,20 @@ func TestHostedDomainNewOwner(t *testing.T) {
 	if _, err := ic.Inbox(ctx); errCode(err) != dearpost.ErrCodeUnauthorized {
 		t.Fatalf("closed address told to a request that does not verify: %v", err)
 	}
+	// So does a lookup signed by her identity key, by someone who lost
+	// every device.
+	if _, err := carol.LookupOwn(ctx); errCode(err) != dearpost.ErrCodeAddressClosed {
+		t.Fatalf("own lookup of a closed address: %v", err)
+	}
+	other, err := dearpost.NewSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stray := client.New(carol.Base, &dearpost.Device{Address: carol.Device.Address, Identity: other, Key: carol.Device.Key, ID: carol.Device.ID, Cert: carol.Device.Cert})
+	stray.Now = carol.Now
+	if _, err := stray.LookupOwn(ctx); errCode(err) != dearpost.ErrCodeUnauthorized {
+		t.Fatalf("closed address told to an own lookup that does not verify: %v", err)
+	}
 	a.Sweep(ctx)
 	w.offices["b.test"].Sweep(ctx)
 	returned := false

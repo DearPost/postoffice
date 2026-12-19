@@ -499,10 +499,10 @@ func (o *Office) housekeeping(ctx context.Context) {
 	o.om.cleanup(now)
 	o.acceptKeys.cleanup(now)
 	o.adjustStep(ctx, now)
-	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.partLimit, o.replaceLimit} {
+	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.partLimit, o.replaceLimit, o.ownLookups} {
 		l.cleanup(now)
 	}
-	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit} {
+	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit, o.identityFailures} {
 		l.cleanup(now)
 	}
 	o.logStats(now)

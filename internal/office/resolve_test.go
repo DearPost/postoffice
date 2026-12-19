@@ -126,3 +126,45 @@ func TestResolverBoundsDescriptors(t *testing.T) {
 		t.Fatalf("%d descriptors held when all are fresh, want %d", n, maxDescriptors-1)
 	}
 }
+
+// The descriptor of a newer post office, with a field this one does not
+// know, verifies here: the signature covers every field as received
+// (PROTOCOL.md, section 5.1).
+func TestResolverTakesNewerDescriptor(t *testing.T) {
+	key, err := dearpost.NewSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", dearpost.ContentType)
+		w.Write(body)
+	}))
+	defer srv.Close()
+	r, now := testResolver(srv, "newer.test")
+	d := dearpost.OfficeDescriptor{V: dearpost.Version, Domain: "newer.test", API: "https://newer.test", Registration: dearpost.RegistrationAttested, ValidUntil: uint64(now.Add(24 * time.Hour).Unix())}
+	if err := d.Sign(key); err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := dearpost.Unmarshal(dearpost.MustMarshal(d), &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "sig")
+	fields["a_later_field"] = map[string]any{"limit": 3}
+	msg, err := dearpost.SignedBytes(dearpost.TypeOfficeDescriptor, fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fields["sig"], err = key.SignRaw(msg); err != nil {
+		t.Fatal(err)
+	}
+	body = dearpost.MustMarshal(fields)
+	got, err := r.Descriptor(context.Background(), "newer.test")
+	if err != nil {
+		t.Fatalf("descriptor with a field this office does not know: %v", err)
+	}
+	if !got.DomainKey.Equal(key.Public()) || got.Registration != dearpost.RegistrationAttested {
+		t.Fatalf("descriptor %+v", got)
+	}
+}

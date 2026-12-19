@@ -77,6 +77,10 @@ func (o *Office) clientAcceptances(w http.ResponseWriter, r *http.Request) (*dev
 }
 
 func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
+	if identitySigned(r) {
+		o.handleOwnLookup(w, r) // by a person without a device (ownlookup.go)
+		return
+	}
 	a, acc, ok := o.clientAcceptances(w, r)
 	if !ok {
 		return
@@ -396,6 +400,14 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	case rec.Version != old.Version+1:
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "version must grow by exactly 1")
+		return
+	}
+	if c, known := old.Device(a.deviceID); known && !old.IsRevoked(a.deviceID) && c.ActiveFrom > uint64(now.Add(dearpost.MaxClockSkew).Unix()) {
+		// A device that is not active yet changes nothing: it could
+		// otherwise make itself active at once, or revoke the owner's
+		// devices, and so skip the 24 hours that let the owner see it and
+		// revoke it (PROTOCOL.md 6.5).
+		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "a device changes the address record only once it is active")
 		return
 	}
 	if _, known := old.Device(a.deviceID); !known || old.IsRevoked(a.deviceID) {

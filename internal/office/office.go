@@ -105,6 +105,11 @@ type Config struct {
 	// IPv4 address or IPv6 /64; four times that for a /24 or /48), streams
 	// apart. Default 256: generous for carrier-grade NAT.
 	NetworkRequests int
+	// NetworkRegistrations bounds the registrations per hour from one
+	// network (an IPv4 address or IPv6 /64; four times that for a /24 or
+	// /48), with a third of it at once. Default 30. A test or a private
+	// office whose people share one address may raise it.
+	NetworkRegistrations int
 
 	// Key transparency (PROTOCOL.md, section 16).
 	KTWitnesses  []string // witness domains asked to cosign this office's heads
@@ -149,12 +154,13 @@ type Config struct {
 
 // Defaults.
 const (
-	DefaultCacheBytes      = 5 << 30
-	DefaultSenderShare     = 1.0 / 20
-	DefaultDomainShare     = 1.0 / 4
-	DefaultRemoteShare     = 3.0 / 4
-	DefaultMemoryBytes     = 256 << 20
-	DefaultNetworkRequests = 256
+	DefaultCacheBytes           = 5 << 30
+	DefaultSenderShare          = 1.0 / 20
+	DefaultDomainShare          = 1.0 / 4
+	DefaultRemoteShare          = 3.0 / 4
+	DefaultMemoryBytes          = 256 << 20
+	DefaultNetworkRequests      = 256
+	DefaultNetworkRegistrations = 30
 )
 
 // SoftMemoryLimit is the Go runtime memory limit for an office with the
@@ -193,6 +199,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.NetworkRequests <= 0 {
 		c.NetworkRequests = DefaultNetworkRequests
+	}
+	if c.NetworkRegistrations <= 0 {
+		c.NetworkRegistrations = DefaultNetworkRegistrations
 	}
 	if c.MemoryBytes == 0 {
 		c.MemoryBytes = DefaultMemoryBytes
@@ -500,7 +509,7 @@ func New(cfg Config) (*Office, error) {
 		// /24 or /48 does not lock an owner out of their address.
 		// Challenges cost nothing to issue and count only the narrow
 		// network; the requests that use them are limited.
-		registerLimit:  newNetLimiter(30, 10, 120, 30, 100_000),
+		registerLimit:  newNetLimiter(float64(cfg.NetworkRegistrations), max(10, cfg.NetworkRegistrations/3), float64(4*cfg.NetworkRegistrations), max(30, cfg.NetworkRegistrations), 100_000),
 		challengeLimit: newNarrowLimiter(120, 30, 100_000),
 		rebindLimit:    newRebindLimit(),
 		registering:    inFlight{n: map[string]int{}},

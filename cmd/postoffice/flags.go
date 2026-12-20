@@ -37,7 +37,7 @@ type options struct {
 
 	senderShare, domainShare, remoteShare float64
 	memory                                string
-	netRequests, netConns                 int
+	netRequests, netConns, netRegs        int
 	drainTimeout                          time.Duration
 
 	maxPerAccount, deviceLimit int
@@ -139,6 +139,7 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.Float64Var(&o.remoteShare, "remote-share", envFloat("DEARPOST_REMOTE_SHARE", office.DefaultRemoteShare), "most of the cache all other post offices together may hold, as a fraction; local senders keep the rest")
 	fs.StringVar(&o.memory, "memory", env("DEARPOST_MEMORY", "256MiB"), "most memory for request and answer bodies at once (at least 48MiB)")
 	fs.IntVar(&o.netRequests, "network-requests", envInt("DEARPOST_NETWORK_REQUESTS", office.DefaultNetworkRequests), "most requests in flight from one IPv4 address or IPv6 /64 (four times that from a /24 or /48), streams apart")
+	fs.IntVar(&o.netRegs, "network-registrations", envInt("DEARPOST_NETWORK_REGISTRATIONS", office.DefaultNetworkRegistrations), "most registrations per hour from one IPv4 address or IPv6 /64 (four times that from a /24 or /48); raise it only for tests or a private office")
 	fs.IntVar(&o.netConns, "network-conns", envInt("DEARPOST_NETWORK_CONNS", 1024), "most open connections from one IPv4 address or IPv6 /64; trusted proxies are not limited")
 	// No environment variable: left set, it would delete the stock at
 	// every start.
@@ -255,6 +256,7 @@ func (o *options) config() (office.Config, error) {
 		RemoteShare:            o.remoteShare,
 		MemoryBytes:            memBytes,
 		NetworkRequests:        o.netRequests,
+		NetworkRegistrations:   o.netRegs,
 		Registration:           o.registration,
 		ReservedFile:           o.reserved,
 		ProjectNames:           lowerList(o.projects),

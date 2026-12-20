@@ -99,6 +99,7 @@ Every flag except `-restored`, `-peer` and `-print-header-checks` can also be se
 | `-remote-share` | Most of the cache all other post offices together may hold (default `0.75`); local senders keep the rest. |
 | `-memory` | Most memory for request and answer bodies at once (default `256MiB`, at least `48MiB`). |
 | `-network-requests` | Most requests in flight from one IPv4 address or IPv6 /64, four times that from a /24 or /48, of those that cannot be authenticated before their body is read; streams are not counted (default `256`). Authenticated requests count against their device and address, or against the other post office that sent them (four times this value per registrable domain). |
+| `-network-registrations` | Most registrations per hour from one IPv4 address or IPv6 /64, a third of them at once, four times that from a /24 or /48 (default `30`). Raise it only for tests, or for a private office whose people share one address. |
 | `-network-conns` | Most open connections from one IPv4 address or IPv6 /64 (default `1024`). Connections from `-trusted-proxy` are not limited; their clients are counted by `-network-requests`. |
 | `-metrics-listen` | Private address for `/metrics`, `/healthz` and `/readyz`, for example `127.0.0.1:9090`. |
 | `-drain-timeout` | How long a shutdown waits for requests in flight (default `25s`). |

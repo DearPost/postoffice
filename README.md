@@ -56,16 +56,16 @@ Next:
 | [Configuration](docs/configuration.md) | Every flag, environment variable and command of `postoffice`. |
 | [Registration](docs/registration.md) | Registration modes, grants of an address, and the checks of attested registration. |
 | [Reserved names](docs/reserved-names.md) | Names nobody can register, and the file for mailbox names and people's names. |
+| [Changing, deleting and recovering addresses](docs/addresses.md) | Address changes, deletion, rebinding, the recovery code, devices that wait. |
 | [Data, backups, upgrades and restores](docs/data.md) | The data directory, what to back up, migrations, going back, restoring. |
-| [Old email](docs/old-email.md) | Ordinary email over LMTP from Postfix or over the built-in SMTP receiver. |
-| [Hosted domains](docs/hosted-domains.md) | Domains hosted for their owners, suspension and takeover, and the DNS resolvers that check them. |
-| [Federation and domain keys](docs/federation.md) | How post offices find and trust each other, and how to replace a domain key. |
-| [Key transparency](docs/key-transparency.md) | The public log of address records, witnesses, metrics and new generations of the log. |
-| [Push signals and the push gateway](docs/push-gateway.md) | How the office wakes devices, and how to run a push gateway. |
 | [Operations](docs/operations.md) | Health checks, metrics, logs and shutdown. |
 | [Letters and the envelope cache](docs/envelopes.md) | Shares of the cache, the answer step, returns, and sizing the cache. |
 | [Limits and abuse resistance](docs/limits.md) | Memory, requests in flight, and the limits that hold back abuse. |
-| [Changing, deleting and recovering addresses](docs/addresses.md) | Address changes, deletion, rebinding, the recovery code, devices that wait. |
+| [Old email](docs/old-email.md) | Ordinary email over LMTP from Postfix or over the built-in SMTP receiver. |
+| [Federation and domain keys](docs/federation.md) | How post offices find and trust each other, and how to replace a domain key. |
+| [Hosted domains](docs/hosted-domains.md) | Domains hosted for their owners, suspension and takeover, and the DNS resolvers that check them. |
+| [Key transparency](docs/key-transparency.md) | The public log of address records, witnesses, metrics and new generations of the log. |
+| [Push signals and the push gateway](docs/push-gateway.md) | How the office wakes devices, and how to run a push gateway. |
 | [Push gateway limits](docs/push-gateway-limits.md) | The gateway's limits per post office, its handling of post office keys, and its abuse model. |
 | [Testing](docs/testing.md) | What the tests cover, and the tests that run only when asked. |
 

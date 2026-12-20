@@ -14,7 +14,7 @@ Who can get an address on the post office, and how: the registration modes, the 
 
 ## Registration modes
 
-Who can get an address on your post office is the first thing to decide. `attested` registration, the default, lets people in from an app that the office can check, on a real device, signed in with Apple or Google, and needs the ids of that app. Without an app of your own, register the addresses yourself with `open` registration that only you can reach, and run the office `closed`.
+Who can get an address on your post office is the first thing to decide. `attested` registration, the default, lets people in from an app that the office can check, on a real device, signed in with Apple or Google, and needs the ids of that app. Without an app of your own, run the office `closed` and give each person a one-time grant of their address ([Granting an address](#granting-an-address)).
 
 `-registration` sets who can get an address:
 

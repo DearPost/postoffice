@@ -248,9 +248,9 @@ func newKTEngine(o *Office) (*ktEngine, error) {
 	e.witness = newKTWitness(o)
 	switch n := len(o.cfg.KTWitnesses); {
 	case n == 0:
-		o.log.Warn("kt: no witnesses: the directory lists only post offices with at least one, and recommends at least 3 of at least 2 other operators")
+		o.log.Warn("kt: no witnesses: the directory lists only post offices with at least one, and recommends at least 3, each on a server of its own")
 	case n < 3:
-		o.log.Warn("kt: fewer than 3 witnesses: while one is away, clients that follow the directory accept no new heads of this office; the directory recommends at least 3 of at least 2 other operators", "witnesses", n)
+		o.log.Warn("kt: fewer than 3 witnesses: while one is away, clients that follow the directory accept no new heads of this office; the directory recommends at least 3, each on a server of its own", "witnesses", n)
 	}
 	return e, nil
 }

@@ -575,7 +575,14 @@ func TestDeviceClaimShares(t *testing.T) {
 	ctx := context.Background()
 	bob := w.user("bob@b.test")
 	friend := w.user("friend@e.test")
-	if _, err := bob.UploadPrekeys(ctx, 100, false); err != nil {
+	b := w.offices["b.test"]
+	stock := func() int {
+		n, _ := b.store.OneTimeCount(ctx, bob.Device.ID)
+		return n
+	}
+	// A stock of what strangers take in one burst and one share more, so
+	// that only the reserve stops them.
+	if _, err := bob.UploadPrekeys(ctx, historyReserve+strangerBurst+domainShareBurst-stock(), false); err != nil {
 		t.Fatal(err)
 	}
 	// Bob wrote to his friend earlier, so the friend holds his acceptances.
@@ -586,11 +593,6 @@ func TestDeviceClaimShares(t *testing.T) {
 	fromBob := heldFrom(friend, letters, items, "bob@b.test")
 	if len(fromBob) != 2 {
 		t.Fatalf("acceptances %+v", fromBob)
-	}
-	b := w.offices["b.test"]
-	stock := func() int {
-		n, _ := b.store.OneTimeCount(ctx, bob.Device.ID)
-		return n
 	}
 	before := stock()
 	// A hostile post office inventing writers gets its share and no more.

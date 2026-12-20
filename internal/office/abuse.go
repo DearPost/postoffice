@@ -119,19 +119,19 @@ const (
 	// together, and each requesting post office and each local writer only
 	// its own share of that. Past that, claims get the last-resort prekey:
 	// letters still go out, and nobody can empty the stock.
-	historyReserve     = 20
-	historyPerHour     = 30
-	historyBurst       = 60
-	strangerPerHour    = 30
-	strangerBurst      = 60
-	domainSharePerHour = 10
-	domainShareBurst   = 20
-	writerSharePerHour = 3
-	writerShareBurst   = 6
+	historyReserve     = 5
+	historyPerHour     = 10
+	historyBurst       = 20
+	strangerPerHour    = 6
+	strangerBurst      = 12
+	domainSharePerHour = 2
+	domainShareBurst   = 4
+	writerSharePerHour = 1
+	writerShareBurst   = 2
 	// lowPrekeys is the stock of one-time prekeys below which a device is
 	// asked to upload more: above historyReserve, which strangers never
 	// take, so that their claims too lead to a refill.
-	lowPrekeys = historyReserve + 20
+	lowPrekeys = historyReserve + 5
 )
 
 // abuse holds the in-memory state of section 13.

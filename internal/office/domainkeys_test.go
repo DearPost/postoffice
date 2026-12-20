@@ -172,6 +172,9 @@ func TestDomainKeyChangeUnsigned(t *testing.T) {
 	if _, err := alice.Send(ctx, "boris@b.test", "asks", client.SendOptions{}); !errors.Is(err, client.ErrRelinked) {
 		t.Fatalf("the first letter after the change: %v", err)
 	}
+	// Her tries of the 72 hours claimed prekeys and no letter came of them,
+	// so her next claim waits (section 13.5); her app sends when it is over.
+	w.clk.Advance(maxClaimDelay)
 	if _, err := alice.Send(ctx, "boris@b.test", "after", client.SendOptions{}); err != nil {
 		t.Fatal(err)
 	}

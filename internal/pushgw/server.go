@@ -81,7 +81,7 @@ type Config struct {
 	SendShare int
 
 	// Per registrable domain: handles signalled and tokens registered per
-	// hour. See README for sizing.
+	// hour. See docs/push-gateway-limits.md for sizing.
 	OfficeSignalsPerHour       float64 // default 1,000,000
 	OfficeSignalBurst          int     // default 50,000
 	OfficeRegistrationsPerHour float64 // default 200,000

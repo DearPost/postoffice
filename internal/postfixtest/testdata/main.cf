@@ -1,5 +1,5 @@
-# Postfix in front of a post office, configured as the README says, with
-# every header and body line logged as Postfix reads it.
+# Postfix in front of a post office, configured as docs/old-email.md says,
+# with every header and body line logged as Postfix reads it.
 compatibility_level = 3.6
 myhostname = mx.example.net
 mydomain = example.net

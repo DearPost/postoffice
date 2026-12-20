@@ -142,7 +142,7 @@ func (w *ktWorld) open(s ktSpec, cfg Config) (*Office, error) {
 		o.kt.start.done = true
 	}
 	// The operator removes -kt-new-generation once the office started
-	// with it (README): later restarts run without it.
+	// with it (docs/key-transparency.md): later restarts run without it.
 	cfg.KTNewGeneration = 0
 	w.cfgs[s.name], w.specs[s.name] = cfg, s
 	return o, nil

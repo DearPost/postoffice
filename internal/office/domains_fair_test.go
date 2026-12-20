@@ -89,7 +89,7 @@ type fairShape struct {
 // shape, DEARPOST_FAIR_SHAPE runs one shape alone, DEARPOST_FAIR_CHURN=0
 // keeps the claims of the lookup loads in place, and
 // DEARPOST_FAIR_UNLIMITED=1 lets their accounts add claims without the
-// office's daily limit (README, "Test").
+// office's daily limit (docs/testing.md, "Many accounts").
 func TestFairWithManyAccounts(t *testing.T) {
 	shapes := []fairShape{
 		{name: "lookups", accounts: 150},

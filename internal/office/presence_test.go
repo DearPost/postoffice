@@ -451,7 +451,7 @@ var probeSlack = func() time.Duration {
 // DEARPOST_TIMING is set. On a shared machine the scheduler decides such
 // times as much as the office does, and the suites must give the same
 // result however busy the machine is; the probes run on a quiet machine
-// with DEARPOST_TIMING=1 (README, Test).
+// with DEARPOST_TIMING=1 (docs/testing.md, "Timing probes").
 func timingProbe(t *testing.T) {
 	t.Helper()
 	if os.Getenv("DEARPOST_TIMING") == "" {

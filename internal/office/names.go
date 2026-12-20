@@ -111,12 +111,12 @@ const (
 )
 
 // NewNames builds the rules from the defaults plus an optional file
-// (-reserved-file, see the README) whose lines are names, for example
-// mailboxes that already exist on an ordinary mail server in front of this
-// office, or people, whose names are reserved in their main forms. A line
-// it cannot read fails it, with the line's number: the office never runs
-// on a file read in part. projects are names of the operator's service,
-// reserved with their variants like the project's own.
+// (-reserved-file, see docs/reserved-names.md) whose lines are names, for
+// example mailboxes that already exist on an ordinary mail server in front
+// of this office, or people, whose names are reserved in their main forms.
+// A line it cannot read fails it, with the line's number: the office never
+// runs on a file read in part. projects are names of the operator's
+// service, reserved with their variants like the project's own.
 func NewNames(file string, projects ...string) (*Names, error) {
 	n := newNames()
 	for _, p := range projects {

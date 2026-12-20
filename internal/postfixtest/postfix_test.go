@@ -22,7 +22,7 @@ import (
 )
 
 // The differential test runs a real Postfix in Docker in front of a post
-// office, configured as the README says, sends it messages with the
+// office, configured as docs/old-email.md says, sends it messages with the
 // header quirks that matter (bare CRs, odd and long field names, long
 // lines, mass mail signs), and checks that the post office and its
 // clients see the header section of every message the post office takes

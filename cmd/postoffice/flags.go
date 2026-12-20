@@ -150,7 +150,7 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.StringVar(&o.service, "service-address", env("DEARPOST_SERVICE_ADDRESS", ""), "DearPost address of the operator that answers letters to abuse@, privacy@ and the other service addresses of -domains; everyone can see it")
 	fs.StringVar(&o.roleMailFrom, "role-mail-from", env("DEARPOST_ROLE_MAIL_FROM", ""), "comma-separated domains of your other post offices whose role mail this office takes for -service-address, one of its own")
 	fs.StringVar(&o.projects, "project-names", env("DEARPOST_PROJECT_NAMES", ""), "names of your own service, reserved on -domains with names that contain or imitate them")
-	fs.StringVar(&o.reserved, "reserved-file", env("DEARPOST_RESERVED_FILE", ""), "local file with extra reserved names and people's names, read at start (see the README)")
+	fs.StringVar(&o.reserved, "reserved-file", env("DEARPOST_RESERVED_FILE", ""), "local file with extra reserved names and people's names, read at start (see docs/reserved-names.md)")
 	fs.StringVar(&o.push, "push-gateways", env("DEARPOST_PUSH_GATEWAYS", ""), "comma-separated origins of the push gateways this office signals through, e.g. https://push.dearpost.app")
 	fs.BoolVar(&o.acme, "acme", envBool("DEARPOST_ACME"), "serve HTTPS on :443 with Let's Encrypt certificates for -domains and the -api host")
 	fs.Var(o.peers, "peer", "domain=url: reach the post office of domain at url (private networks and tests); repeatable")
@@ -193,7 +193,7 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 
 	fs.StringVar(&o.ktWitnesses, "kt-witnesses", env("DEARPOST_KT_WITNESSES", ""), "comma-separated domains of the witnesses that cosign this office's key transparency heads")
 	fs.StringVar(&o.ktWitnessFor, "kt-witness-for", env("DEARPOST_KT_WITNESS_FOR", ""), "comma-separated logs this office audits and cosigns as a witness")
-	fs.Uint64Var(&o.ktNewGeneration, "kt-new-generation", envUint("DEARPOST_KT_NEW_GENERATION"), "start this generation of the key transparency log if it is the next one (README, key transparency); 0 does nothing")
+	fs.Uint64Var(&o.ktNewGeneration, "kt-new-generation", envUint("DEARPOST_KT_NEW_GENERATION"), "start this generation of the key transparency log if it is the next one (docs/key-transparency.md); 0 does nothing")
 	fs.Uint64Var(&o.ktNewPerEpoch, "kt-new-per-epoch", envUint("DEARPOST_KT_NEW_PER_EPOCH"), "most new addresses one hourly epoch of the key transparency log admits, at most and by default 8192 (about 196,000 a day)")
 
 	o.om.register(fs, env, envInt)

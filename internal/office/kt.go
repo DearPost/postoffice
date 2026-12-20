@@ -102,8 +102,8 @@ type ktCachedDescriptor struct {
 	until time.Time
 }
 
-// ktMetrics are counters for the operator (README, "Key transparency").
-// They never name an address.
+// ktMetrics are counters for the operator (docs/key-transparency.md,
+// "Metrics"). They never name an address.
 type ktMetrics struct {
 	refusedWrites atomic.Int64 // record writes refused because they do not continue the log
 	logFull       atomic.Int64 // changes refused because every epoch the log may assign is full
@@ -233,7 +233,7 @@ func newKTEngine(o *Office) (*ktEngine, error) {
 		if reason != "" {
 			e.start.behind = true
 			e.metrics.behind.Store(1)
-			o.log.Error("kt: this office signed heads that its database does not have; it publishes nothing until a new generation is started (README, key transparency)", "reason", reason)
+			o.log.Error("kt: this office signed heads that its database does not have; it publishes nothing until a new generation is started (docs/key-transparency.md)", "reason", reason)
 		}
 	}
 	o.store.KTSetAdmission(store.KTAdmission{
@@ -355,9 +355,9 @@ func (e *ktEngine) startLog(ctx context.Context, ours bool) (seeded bool, err er
 				return false, fmt.Errorf("office: the database has no log, but this office published generation %d of %s (%s): start with -kt-new-generation=%d", mk.Gen, e.log, ktMarkFile, mk.Gen+1)
 			}
 		case want == 0 && !e.keyBound && e.bound != nil:
-			return false, fmt.Errorf("office: vrf.key is not the key that key transparency in the database, of %s, was started with, so a log under it may have published from a database that is gone: start with -kt-new-generation=<its last generation + 1> (README, key transparency), or put back the vrf.key of this database", e.bound.Log)
+			return false, fmt.Errorf("office: vrf.key is not the key that key transparency in the database, of %s, was started with, so a log under it may have published from a database that is gone: start with -kt-new-generation=<its last generation + 1> (docs/key-transparency.md), or put back the vrf.key of this database", e.bound.Log)
 		case want == 0 && !e.keyBound:
-			return false, errors.New("office: vrf.key was made before this database, which has no key transparency of its own yet, so a log under it may have published from a database that is gone: start with -kt-new-generation=<its last generation + 1> (README, key transparency); an office that never published starts with a new vrf.key instead")
+			return false, errors.New("office: vrf.key was made before this database, which has no key transparency of its own yet, so a log under it may have published from a database that is gone: start with -kt-new-generation=<its last generation + 1> (docs/key-transparency.md); an office that never published starts with a new vrf.key instead")
 		}
 		if err := e.seed(ctx, want); err != nil {
 			return false, err
@@ -660,7 +660,7 @@ func (e *ktEngine) refusal(err error) *apiError {
 		return &apiError{status: http.StatusServiceUnavailable, code: dearpost.ErrCodeOfficeDown, msg: "the key transparency log is full until the next epoch", retry: e.untilClose(context.Background())}
 	case errors.Is(err, store.ErrKTHistory):
 		e.metrics.refusedWrites.Add(1)
-		e.o.log.Error("kt: refused a record write that does not continue the log; see README, key transparency", "err", err)
+		e.o.log.Error("kt: refused a record write that does not continue the log; see docs/key-transparency.md", "err", err)
 		return &apiError{status: http.StatusServiceUnavailable, code: dearpost.ErrCodeOfficeDown, msg: "the key transparency log cannot take this change", retry: time.Hour}
 	}
 	return nil
@@ -716,7 +716,7 @@ func (e *ktEngine) admitItem(ctx context.Context, it store.KTInboxItem) error {
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrKTHistory):
 		// It cannot enter the log, and it must not hold up the others.
 		e.metrics.stuck.Add(1)
-		e.o.log.Error("kt: a record version cannot enter the log; see README, key transparency", "err", err)
+		e.o.log.Error("kt: a record version cannot enter the log; see docs/key-transparency.md", "err", err)
 		return e.o.store.KTStuck(ctx, it, e.o.cfg.Now())
 	case errors.Is(err, store.ErrKTBusy), errors.Is(err, store.ErrKTFull):
 		return err // stays in the inbox until the next epoch
@@ -1216,7 +1216,7 @@ func (e *ktEngine) startChecked(ctx context.Context) bool {
 	case len(ahead) > 0:
 		s.behind = true
 		e.metrics.behind.Store(1)
-		e.o.log.Error("kt: witnesses have accepted heads of this log that this office does not have; it publishes nothing until a new generation is started (README, key transparency)", "witnesses", strings.Join(ahead, ","))
+		e.o.log.Error("kt: witnesses have accepted heads of this log that this office does not have; it publishes nothing until a new generation is started (docs/key-transparency.md)", "witnesses", strings.Join(ahead, ","))
 		return false
 	case len(silent) == 0:
 		s.done = true

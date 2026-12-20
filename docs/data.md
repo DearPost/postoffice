@@ -1,0 +1,75 @@
+# Data, backups, upgrades and restores
+
+What the data directory holds, what to back up and what never to back up, how upgrades change the database, and how to restore an office or go back to an older release.
+
+- [The data directory](#the-data-directory)
+- [Backups](#backups)
+- [Upgrades](#upgrades)
+- [Going back to an older release](#going-back-to-an-older-release)
+- [Restoring](#restoring)
+- [Durability and lost files](#durability-and-lost-files)
+
+## The data directory
+
+The data directory (`-data`) holds `domain.key`, `registration.key`, `vrf.key`, `office.secret`, `kt-head`, `postoffice.db`, `hash.key` and `cache.area` (or `-cache-path`).
+
+| Files | Backup |
+|---|---|
+| `domain.key`, `domain.key.change` if there is one ([Domain keys](federation.md#replacing-the-domain-key)), `registration.key`, `vrf.key`, `office.secret` | Once, and after each change. |
+| `postoffice.db` | Regularly, for example every day, with `postoffice backup` ([Backups](#backups)). |
+| `cache.area`, `hash.key` | Never. |
+| `kt-head` | Never restore it from a backup. |
+
+Without `registration.key` the office no longer recognises the accounts addresses were registered with, and a new `vrf.key` needs a new generation of the key transparency log ([Key transparency](key-transparency.md#keys-and-files)).
+
+## Backups
+
+```bash
+./postoffice backup /backup/postoffice-$(date +%F).db -data ./data
+```
+
+It works while the office runs, writes a new file that only its owner can read, and checks it.
+
+Do not back up `postoffice.db` itself: a copy of a running office's database can be inconsistent, and it holds what the office forgets after delivery. The backup leaves that out: waiting letters, returns, reports, uploads, push signals and everything else that says who wrote to whom. It also leaves out the one-time prekeys, which must never be handed out twice. So letters that waited for pickup when a server was lost are lost with it, and their senders are not told.
+
+A backup still holds the addresses that their people deleted after it was taken, and a restore brings them back: keep backups for days, not for years.
+
+## Upgrades
+
+The office creates `postoffice.db` at its first start and migrates it at every start. Each migration runs once in its own transaction, and the database keeps the SHA-256 of every migration it applied. Migrations are named `0001_initial`, then a block of a hundred per feature:
+
+| Migrations | Feature |
+|---|---|
+| `0200` | Key transparency |
+| `0300` | Registration |
+| `0400` | Push |
+| `0501` to `0508` | The envelope cache |
+| `0600` | Old email |
+| `0700` | Prekey order |
+| `0800` | Domain keys of other post offices |
+| `0900` | Changing and deleting addresses |
+
+The office refuses to start on a database with a migration it does not know, which a newer version wrote, or with one that differs from its own: it never reads tables it does not understand.
+
+Upgrades change the database in place, and the cache migrations cannot be undone. Before an upgrade, stop the office and keep a plain copy of `postoffice.db`, which is complete only while the office is stopped.
+
+## Going back to an older release
+
+To go back to the older release, put the copy taken before the upgrade back as [Restoring](#restoring) says, and delete `cache.area`. The letters the copy knows are returned to their senders as `lost`, and their apps send them again. Delete the copy within a few days, since it holds what the office forgets.
+
+## Restoring
+
+To restore:
+
+1. Stop the office.
+2. Put the backup or the copy in place of `postoffice.db`, and delete `postoffice.db-wal` and `postoffice.db-shm`. On a new server, put the keys beside it.
+3. Start the office once with `-restored` and a new generation of the key transparency log (`-kt-new-generation`, see [Starting a new generation](key-transparency.md#starting-a-new-generation)), since the log has published heads the backup does not have.
+
+`-restored` deletes all one-time prekeys, so that none goes out a second time; devices upload new ones as they connect. Do the same after any other way back, such as a snapshot of the whole server.
+
+## Durability and lost files
+
+- Accepted envelopes survive a power cut: commits reach the disk before the office answers. On macOS this takes `F_FULLFSYNC`, which the office uses; macOS is still meant for development, Linux for production. Other systems are refused at start, because the cache cannot be reserved there.
+- The cache file holds only sealed bodies, each under its own key that lives in the database. If the file is lost, the office starts with an empty cache and the senders of the lost letters get a return and send again.
+- `hash.key` (mode 0600, next to the database) keys the hashes under which the office keeps charges, repeat tags and finished uploads, so that a copy of the database alone cannot test them against addresses. Leave it out of backups. If it is lost, the office makes a new one: shares start empty, letters sent before are no longer recognised as repeats, and nothing else changes.
+- Two offices cannot share one database: the second refuses to start, even with another `-cache-path`.

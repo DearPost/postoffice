@@ -1,0 +1,40 @@
+# Operations
+
+Health checks, metrics, logs and shutdown of a running post office.
+
+## Health checks
+
+`/healthz` answers 200 while the process can serve; `/readyz` answers 503 while the office shuts down or when the cache can no longer be written safely. Both are on `-metrics-listen` and also on the public listener.
+
+## Metrics
+
+`/metrics` (only on `-metrics-listen`) has aggregate counters in Prometheus format:
+
+- envelopes received, forwarded, refused (by the limit that was hit) and answered as repeats of letters accepted before;
+- uploads;
+- returns;
+- cache usage: held, charged to shares, and freed since the top of the hour;
+- memory by pool (`dearpost_memory_in_use_bytes{pool="senders"|"pickups"|"returns"|"unauthenticated"}`);
+- the database writer: `dearpost_writer_p999_seconds`, the answer step it sets in `dearpost_answer_step_seconds`, and `dearpost_ack_batches_total`;
+- requests by route and status class.
+
+No addresses, no IP addresses, no per-sender or per-domain figures, nothing per user.
+
+Alert on `dearpost_returns_oldest_pending_seconds` above a day or two: another post office has not taken returns for that long, and they are given up after 7 days (`dearpost_returns_given_up_total`).
+
+Two other pages explain the metrics of their topics:
+
+- [Sizing the cache](envelopes.md#metrics): whether the cache size fits, and refusals by limit;
+- [Key transparency](key-transparency.md#metrics): the state of the log and of the logs this office witnesses.
+
+## Logs
+
+The office logs no client IP addresses, and keeps none. Its HTTP servers drop the lines the standard library would write with a client's address (TLS handshake errors, handler panics), and the office logs a panic itself with its route and stack only. Keep the reverse proxy's logs free of them too ([Behind a reverse proxy](deploy.md#behind-a-reverse-proxy)).
+
+## Shutdown
+
+On `SIGTERM` the office stops accepting, closes open streams so devices reconnect elsewhere or later, finishes the writes in flight and closes the database. `-drain-timeout` sets how long it waits for requests in flight.
+
+## Protocol version
+
+The protocol is at v0: until v1 a later version may change it in ways this one does not understand.

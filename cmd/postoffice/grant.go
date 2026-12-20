@@ -29,9 +29,9 @@ const registerLink = "https://dearpost.app/register"
 // grantName runs "postoffice grant-name": it prints a one-time code, and a
 // registration link with it, that lets the next registration of exactly
 // the address NAME@DOMAIN carrying the code pass the reserved file, until
-// the grant expires (README, "How a listed person gets their own
-// address"). Service names the operator may need, such as postoffice, can
-// be granted too; the other public name rules still apply. At a post
+// the grant expires (docs/registration.md, "Granting an address").
+// Service names the operator may need, such as postoffice, can be
+// granted too; the other public name rules still apply. At a post
 // office whose registration is closed the grant is what lets the person
 // register at all, without a sign-in or an attestation. A NAME without a
 // domain is on the first of -domains. It writes to the database of the

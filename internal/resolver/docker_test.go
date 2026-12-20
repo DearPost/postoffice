@@ -19,13 +19,13 @@ import (
 )
 
 // Tests against real recursive resolvers, run in Docker: BIND and Unbound
-// set up without a cache, as the counting resolver must be (README,
-// "Resolver for domain checks"); with a cache for contrast; and BIND
-// without a cache of its own but with one it cannot show: forwarding to a
-// caching resolver, or keeping negative answers. The test binary is built
-// for Linux and run in one container per setup, next to an authoritative
-// server for two test zones that counts every fetch of a victim's TXT
-// record set, so an answer from a cache shows.
+// set up without a cache, as the counting resolver must be
+// (docs/hosted-domains.md, "The counting resolver"); with a cache for
+// contrast; and BIND without a cache of its own but with one it cannot
+// show: forwarding to a caching resolver, or keeping negative answers. The
+// test binary is built for Linux and run in one container per setup, next
+// to an authoritative server for two test zones that counts every fetch of
+// a victim's TXT record set, so an answer from a cache shows.
 //
 // Without a cache, no lookup another client makes (through a chain of
 // CNAMEs longer than any limit, or one answered so slowly that the client
@@ -157,9 +157,9 @@ named-checkconf /etc/bind/office.conf
 named -4 -u bind -c /etc/bind/office.conf
 `
 
-// bindSetup is BIND as the README sets it up, keeping records and
-// negative answers for at most ttl seconds; without a cache it keeps no
-// SERVFAIL either.
+// bindSetup is BIND as docs/hosted-domains.md sets it up, keeping records
+// and negative answers for at most ttl seconds; without a cache it keeps
+// no SERVFAIL either.
 func bindSetup(ttl string) string {
 	servfail := "1"
 	if ttl == "0" {

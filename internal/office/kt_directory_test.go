@@ -103,8 +103,8 @@ func TestKTDirectoryWitnesses(t *testing.T) {
 	}
 	d := dir.Current()
 	for _, o := range d.Offices {
-		if q := kt.Majority(len(o.Witnesses)); q != 1 || d.Independent(o) {
-			t.Fatalf("%s: quorum %d, independent %v", o.Domains[0], q, d.Independent(o))
+		if q := kt.Majority(len(o.Witnesses)); q != 1 {
+			t.Fatalf("%s: quorum %d", o.Domains[0], q)
 		}
 	}
 

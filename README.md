@@ -72,10 +72,11 @@ Next:
 ## Test
 
 ```bash
-go test -race -timeout 40m ./...
+go test -timeout 40m ./...
+go test -race -timeout 2h ./...
 ```
 
-Under `-race` the office's tests take longer than `go test`'s default 10 minutes, hence the timeout. [Testing](docs/testing.md) describes what the tests cover and how to run the tests that are skipped by default.
+The office's tests take longer than `go test`'s default 10 minutes, and about four times as long under `-race`, hence the timeouts. [Testing](docs/testing.md) describes what the tests cover and how to run the tests that are skipped by default.
 
 ## License
 

@@ -2,9 +2,11 @@ module github.com/DearPost/postoffice
 
 go 1.26.1
 
+toolchain go1.27.5
+
 require (
 	github.com/DearPost/protocol/go v0.0.0
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/fxamacker/cbor/v2 v2.10.0
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0

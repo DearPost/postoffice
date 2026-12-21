@@ -102,7 +102,7 @@ const (
 	// This post office holds its own people to the same per-writer limit
 	// before it asks another post office.
 	writerMissesPerDay  = 10
-	writerMissesBurst   = 3
+	writerMissesBurst   = 5
 	writerMissFloor     = 2
 	domainMissesPerDay  = 200
 	domainMissesMaxPlus = 5000

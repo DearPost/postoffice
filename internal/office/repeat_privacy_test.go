@@ -337,7 +337,7 @@ func TestOwnMissesPerPostOffice(t *testing.T) {
 		}
 	}
 	if _, err := s.Lookup(ctx, "typo9@b.test"); !isCode(err, dearpost.ErrCodeRateLimited) {
-		t.Errorf("a fourth miss at the same post office: %v, want rate-limited", err)
+		t.Errorf("a miss past the burst at the same post office: %v, want rate-limited", err)
 	}
 	if _, err := s.Lookup(ctx, "friend@c.test"); err != nil {
 		t.Errorf("an existing address at another post office after misses at b.test: %v", err)

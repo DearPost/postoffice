@@ -687,8 +687,9 @@ func TestOwnRequestsAtOnceWithinMissesLeft(t *testing.T) {
 			t.Fatalf("typo: %v", err)
 		}
 	}
+	// As many letters at once as a sender may upload, up to the misses left.
 	var envs []dearpost.Envelope
-	for i := 0; i < writerMissesBurst; i++ {
+	for i := 0; i < min(writerMissesBurst, uploadsPerSender); i++ {
 		to := "friend" + strconv.Itoa(i) + "@b.test"
 		w.user(to)
 		envs = append(envs, sealFor(t, s, to, "hi"))

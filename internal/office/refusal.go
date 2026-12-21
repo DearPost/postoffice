@@ -15,7 +15,7 @@ import "fmt"
 // takes the address and the link.
 const (
 	refusalFull = "%s receives letters only through DearPost, calm mail for the people you care about, " +
-		"where only the recipient can read a letter. Write there, it is free: %s"
+		"where only the recipient can read a letter. You can write to this address for free in DearPost: %s"
 	// refusalShort is for when the full text would not leave room for the
 	// whole link.
 	refusalShort = "Write to %s through DearPost: %s"

@@ -306,3 +306,67 @@ func TestStreamSlowLinkLargeItem(t *testing.T) {
 		t.Fatalf("written whole, the pong passed the item: %v", err)
 	}
 }
+
+// A new device that waits for confirmation holds its stream open; when
+// the phone confirms it, the post office tells it at once with a record
+// message carrying the new version (PROTOCOL.md 9.6), so the device stops
+// showing that it waits without looking up its record on a timer.
+func TestStreamTellsTheRecordChanged(t *testing.T) {
+	w := newWorld(t, 64<<20, "a.test")
+	ctx := context.Background()
+	bob := w.user("bob@a.test")
+	o := w.offices["a.test"]
+	mac, _ := dearpost.NewDevice("bob@a.test", bob.Device.Identity, w.clk.Now().Add(24*time.Hour))
+	mc := client.New(o.base, mac)
+	mc.Now = w.clk.Now
+	devices := []dearpost.DeviceCertificate{bob.Device.Cert, mac.Cert}
+	waiting, _ := dearpost.NewRecord(bob.Device.Identity, "bob@a.test", 2, devices, nil)
+	if err := mc.UpdateRecord(ctx, waiting); err != nil {
+		t.Fatal(err)
+	}
+	ws := dialStream(t, mc, func() net.Conn {
+		c, err := net.Dial("tcp", o.srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	})
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		o.hub.mu.Lock()
+		n := len(o.hub.of("bob@a.test"))
+		o.hub.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the stream did not open")
+		}
+	}
+	// The phone confirms the Mac with one tap.
+	devices[1].ActiveFrom = uint64(w.clk.Now().Unix())
+	if err := devices[1].Sign(bob.Device.Identity); err != nil {
+		t.Fatal(err)
+	}
+	confirmed, _ := dearpost.NewRecord(bob.Device.Identity, "bob@a.test", 3, devices, nil)
+	if err := bob.UpdateRecord(ctx, confirmed); err != nil {
+		t.Fatal(err)
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for {
+		_, data, err := ws.Read(rctx)
+		if err != nil {
+			t.Fatalf("no record message: %v", err)
+		}
+		var m dearpost.StreamMessage
+		if err := dearpost.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		if m.T == dearpost.StreamRecord {
+			if m.Version != 3 {
+				t.Fatalf("record message for version %d, want 3", m.Version)
+			}
+			return
+		}
+	}
+}

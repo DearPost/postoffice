@@ -480,6 +480,7 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	}
 	o.hub.dropDevices(rec.Address, gone) // revoked devices lose their stream
 	o.hub.wakeAddress(rec.Address)       // other devices learn about the change
+	o.hub.recordChanged(rec.Address, rec.Version)
 	// The answer carries the pending binding of the new version (16.6),
 	// with the steps from the version the device knows.
 	since := old.Version

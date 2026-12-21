@@ -85,6 +85,7 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 		address:  a.address,
 		deviceID: a.deviceID,
 		wake:     make(chan struct{}, 1),
+		recordAt: make(chan uint64, 1),
 		quit:     make(chan struct{}),
 	}
 	if !o.hub.add(sc) {
@@ -227,6 +228,10 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-sc.wake:
 			if err := flush(); err != nil {
+				return
+			}
+		case v := <-sc.recordAt:
+			if err := send(dearpost.StreamMessage{T: dearpost.StreamRecord, Version: v}, nil); err != nil {
 				return
 			}
 		case <-ping.C:

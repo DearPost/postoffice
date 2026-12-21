@@ -34,6 +34,7 @@ type streamConn struct {
 	address  string
 	deviceID []byte
 	wake     chan struct{} // new stored items for this device
+	recordAt chan uint64   // the new version of the address record, latest only
 	quit     chan struct{} // closed when the office drains or the stream is replaced
 
 	lastActive atomic.Int64 // unix nanoseconds of the last sign of life
@@ -189,6 +190,25 @@ func (h *hub) wakeAddress(address string) {
 		select {
 		case c.wake <- struct{}{}:
 		default:
+		}
+	}
+}
+
+// recordChanged tells every open stream of an address that its record is
+// now at version (PROTOCOL.md 9.6): a device that waits for confirmation
+// learns at once that it was confirmed, the others of a new device. Only
+// the latest version waits on each stream.
+func (h *hub) recordChanged(address string, version uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for c := range h.of(address) {
+		select {
+		case <-c.recordAt: // an older version not sent yet
+		default:
+		}
+		select {
+		case c.recordAt <- version:
+		default: // a connection made without the channel
 		}
 	}
 }

@@ -447,7 +447,7 @@ func TestPolicyAndSocketmap(t *testing.T) {
 		t.Fatalf("postmaster: %q", a)
 	}
 	a := ask("friend@example.org", "boris@b.test", "192.0.2.1")
-	if !regexp.MustCompile(`^550 5\.7\.1 boris@b\.test receives letters only through DearPost, .* it is free: https://dearpost\.app/invite\?lang=en#[A-Za-z0-9_-]+$`).MatchString(a) {
+	if !regexp.MustCompile(`^550 5\.7\.1 boris@b\.test receives letters only through DearPost, .* for free in DearPost: https://dearpost\.app/invite\?lang=en#[A-Za-z0-9_-]+$`).MatchString(a) {
 		t.Fatalf("refusal: %q", a)
 	}
 	if a := ask("friend@example.org", "absent@b.test", "192.0.2.1"); !strings.HasPrefix(a, "550 5.1.1") {

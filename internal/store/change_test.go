@@ -38,7 +38,7 @@ func person(t testing.TB, s *Store, address string, account []byte, now time.Tim
 func changeTo(from string, fromVersion uint64, to string, version uint64) AddressChange {
 	return AddressChange{
 		Leaving: Leaving{Address: from, Version: fromVersion, Pointer: []byte(from + " to " + to), Issued: 1, Show: true, Body: sumOf([]byte(from + to + fmt.Sprint(fromVersion)))},
-		To:      to, Record: []byte(fmt.Sprintf("record %d of %s", version, to)), Version: version, Limit: 3,
+		To:      to, Record: []byte(fmt.Sprintf("record %d of %s", version, to)), Version: version, Limit: 3, OwnDomainLimit: 10,
 		NameHash: nameOf(to), Skeleton: nameOf("skeleton " + to),
 	}
 }

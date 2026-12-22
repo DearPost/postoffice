@@ -27,6 +27,11 @@ const (
 	// defaultAddressChanges is how often a person may change the address.
 	// Every change uses up a name for good.
 	defaultAddressChanges = 3
+	// defaultOwnDomainChanges is how often a person may change the address
+	// to a new name on a domain they host here, apart from the others: it
+	// uses up only a name of their own domain, but every address left stays
+	// theirs for good, with its pointer and its leaf in the log.
+	defaultOwnDomainChanges = 10
 	// awayTime is how long the devices of a person who moved to another
 	// post office may take what still waits for them here.
 	awayTime = dearpost.EnvelopeTTL
@@ -327,11 +332,25 @@ func (o *Office) change(r *http.Request, a *addressOwner, c *dearpost.AddressCha
 	// Taking an address back uses up no name and does not count, so that
 	// the person can always undo a change, also one made by someone who got
 	// past the device's lock. For any other name the limit comes first, so
-	// that a person without changes left learns nothing about names.
+	// that a person without changes left learns nothing about names. A new
+	// name on a domain the person hosts here counts apart (section 6.8).
+	own := o.isOwnDomain(domain)
 	if !mine {
-		if left, err := o.changesLeft(ctx, a.person); err != nil {
+		others, onOwn, err := o.changesLeft(ctx, a.person)
+		if err != nil {
 			return internalError(o, err)
-		} else if left != nil && *left == 0 {
+		}
+		left := others
+		if !own {
+			hosts, err := o.hostsDomain(ctx, a.person, domain)
+			if err != nil {
+				return internalError(o, err)
+			}
+			if hosts {
+				left = onOwn
+			}
+		}
+		if left != nil && *left == 0 {
 			return refuse(http.StatusForbidden, dearpost.ErrCodeChangeLimit, "")
 		}
 	}
@@ -351,7 +370,6 @@ func (o *Office) change(r *http.Request, a *addressOwner, c *dearpost.AddressCha
 			return refuse(http.StatusForbidden, dearpost.ErrCodeForbidden, err.Error())
 		}
 	}
-	own := o.isOwnDomain(domain)
 	reg := store.Registration{Address: to, NameHash: dearpost.AddressHash(to), Skeleton: dearpost.SkeletonHash(to)}
 	if !own {
 		reg.HostedDomain, reg.MaxHostedAddresses = domain, o.cfg.MaxHostedAddresses
@@ -362,7 +380,8 @@ func (o *Office) change(r *http.Request, a *addressOwner, c *dearpost.AddressCha
 		}
 	}
 	ch := store.AddressChange{
-		Leaving: leaving, To: to, Record: dearpost.MustMarshal(*c.Record), Version: version, Limit: o.cfg.MaxAddressChanges,
+		Leaving: leaving, To: to, Record: dearpost.MustMarshal(*c.Record), Version: version,
+		Limit: o.cfg.MaxAddressChanges, OwnDomainLimit: o.cfg.MaxOwnDomainChanges,
 		NameHash: reg.NameHash, Skeleton: reg.Skeleton, GrantHash: reg.GrantHash, NameGrant: reg.NameGrant,
 		HostedDomain: reg.HostedDomain, MaxHostedAddresses: reg.MaxHostedAddresses,
 	}
@@ -444,18 +463,38 @@ func (o *Office) refusalAccount(ctx context.Context, person string) ([]byte, err
 	return account, err
 }
 
-// changesLeft returns how often a person may still change the address, or
-// nil without a limit.
-func (o *Office) changesLeft(ctx context.Context, person string) (*uint64, error) {
-	if o.cfg.MaxAddressChanges < 0 {
-		return nil, nil
+// changesLeft returns how often a person may still change the address to
+// a new name: on a domain they host here (ownDomain), and anywhere else
+// (others); nil without a limit.
+func (o *Office) changesLeft(ctx context.Context, person string) (others, ownDomain *uint64, err error) {
+	left := func(limit int, made func(context.Context, string) (int, error)) (*uint64, error) {
+		if limit < 0 {
+			return nil, nil
+		}
+		n, err := made(ctx, person)
+		if err != nil {
+			return nil, err
+		}
+		l := uint64(max(0, limit-n))
+		return &l, nil
 	}
-	made, err := o.store.ChangesMade(ctx, person)
-	if err != nil {
-		return nil, err
+	if others, err = left(o.cfg.MaxAddressChanges, o.store.ChangesMade); err != nil {
+		return nil, nil, err
 	}
-	left := uint64(max(0, o.cfg.MaxAddressChanges-made))
-	return &left, nil
+	if ownDomain, err = left(o.cfg.MaxOwnDomainChanges, o.store.OwnDomainChangesMade); err != nil {
+		return nil, nil, err
+	}
+	return others, ownDomain, nil
+}
+
+// hostsDomain reports whether the served claim of a hosted domain is the
+// person's own. The store decides again in the transaction of the change.
+func (o *Office) hostsDomain(ctx context.Context, person, domain string) (bool, error) {
+	d, err := o.store.Domain(ctx, domain, person)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && d.State == store.DomainActive, err
 }
 
 // changeError maps a store refusal of a change.
@@ -547,7 +586,7 @@ func (o *Office) handleMove(w http.ResponseWriter, r *http.Request) {
 // before a person changes or deletes the address (section 9.9).
 func (o *Office) changeSettings(ctx context.Context, a *deviceAuth, resp *dearpost.SettingsResponse) error {
 	var err error
-	if resp.ChangesLeft, err = o.changesLeft(ctx, a.person); err != nil {
+	if resp.ChangesLeft, resp.OwnDomainChangesLeft, err = o.changesLeft(ctx, a.person); err != nil {
 		return err
 	}
 	rows, err := o.store.AddressesOf(ctx, a.person)

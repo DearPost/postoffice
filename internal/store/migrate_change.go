@@ -4,6 +4,7 @@ package store
 // Block 0900-0999.
 func init() {
 	register("0900_address_change", schemaAddressChange)
+	register("0901_own_domain_changes", schemaOwnDomainChanges)
 }
 
 // schemaAddressChange ties the addresses of one person at this post office
@@ -62,4 +63,14 @@ CREATE TABLE address_deletions (
 CREATE INDEX address_deletions_at ON address_deletions(at);
 ALTER TABLE push_handles ADD COLUMN domain TEXT NOT NULL DEFAULT '';
 CREATE INDEX kt_former_devices_address ON kt_former_devices(address);
+`
+
+// schemaOwnDomainChanges counts apart the changes to a new name on a domain
+// the person hosts here (section 6.8): they use up only names of the
+// person's own domain, so they have a limit of their own. Like the other
+// changes they are counted per registration account in address_changes,
+// for good, and in address_people for a person without one.
+const schemaOwnDomainChanges = `
+ALTER TABLE address_people ADD COLUMN own_domain_changes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE address_changes ADD COLUMN own_domain_changes INTEGER NOT NULL DEFAULT 0;
 `

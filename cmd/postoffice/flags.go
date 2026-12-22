@@ -42,6 +42,7 @@ type options struct {
 
 	maxPerAccount, deviceLimit int
 	addressChanges             int
+	ownDomainChanges           int
 	deletionDays               int
 	deviceWindow               time.Duration
 	trustedProxy               string
@@ -157,6 +158,7 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 
 	fs.IntVar(&o.maxPerAccount, "max-addresses-per-account", envInt("DEARPOST_MAX_ADDRESSES_PER_ACCOUNT", 3), "addresses ever issued to one Apple or Google account")
 	fs.IntVar(&o.addressChanges, "address-changes", envInt("DEARPOST_ADDRESS_CHANGES", 3), "changes of address to a new name per Apple or Google account, for good (each uses one up); -1 for no limit")
+	fs.IntVar(&o.ownDomainChanges, "own-domain-changes", envInt("DEARPOST_OWN_DOMAIN_CHANGES", 10), "changes of address to a new name on a domain the person hosts here, counted apart from -address-changes in the same way; -1 for no limit, only with -address-changes -1")
 	fs.IntVar(&o.deletionDays, "deletion-days", envInt("DEARPOST_DELETION_DAYS", 7), "days an address stays in use after its owner asked to delete it, while any of their devices can cancel; 7 to 365")
 	fs.IntVar(&o.deviceLimit, "device-limit", envInt("DEARPOST_DEVICE_LIMIT", 0), "registrations per device within -device-window, 1 to 3 (DeviceCheck and Play device recall); 0 for no limit")
 	fs.DurationVar(&o.deviceWindow, "device-window", envDuration("DEARPOST_DEVICE_WINDOW", 365*24*time.Hour), "how long a device's registrations count")
@@ -267,6 +269,7 @@ func (o *options) config() (office.Config, error) {
 		MaxAddressesPerAccount: o.maxPerAccount,
 		DeviceLimit:            o.deviceLimit,
 		MaxAddressChanges:      o.addressChanges,
+		MaxOwnDomainChanges:    o.ownDomainChanges,
 		DeletionDelay:          time.Duration(o.deletionDays) * 24 * time.Hour,
 		DeviceWindow:           o.deviceWindow,
 		MaxHostedDomains:       o.maxHostedDomains,
@@ -284,6 +287,9 @@ func (o *options) config() (office.Config, error) {
 	}
 	if o.addressChanges == 0 || o.addressChanges < -1 {
 		return cfg, errors.New("-address-changes must be positive, or -1 for no limit")
+	}
+	if o.ownDomainChanges == 0 || o.ownDomainChanges < -1 || o.ownDomainChanges == -1 && o.addressChanges != -1 {
+		return cfg, errors.New("-own-domain-changes must be positive, or -1 for no limit together with -address-changes -1")
 	}
 	if o.deletionDays < 7 || o.deletionDays > 365 {
 		return cfg, errors.New("-deletion-days must be between 7 and 365")

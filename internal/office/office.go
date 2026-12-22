@@ -73,6 +73,13 @@ type Config struct {
 	// good. 0 means the default of 3, below 0 no limit. Every change uses
 	// up a name.
 	MaxAddressChanges int
+	// MaxOwnDomainChanges is how often a person may change the address to a
+	// new name on a domain they host here, counted apart from
+	// MaxAddressChanges and in the same way: such a change uses up only a
+	// name of their own domain. 0 means the default of 10, below 0 no
+	// limit, which only goes with no limit on the other changes, since apps
+	// count these with the others where the post office gives no number.
+	MaxOwnDomainChanges int
 	// DeletionDelay is how long an address stays in use after its owner
 	// asked to delete it, while any of their devices can cancel (section
 	// 6.9). Default and least 7 days.

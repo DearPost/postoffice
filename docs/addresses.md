@@ -10,7 +10,7 @@ What happens to an address after it is registered: a change to another address, 
 
 ## Changing an address
 
-A person can take another address on any domain of the office, or at another office, and keep the mailbox: devices, prekeys, waiting letters, blocks, settings and everything counted for or against them (PROTOCOL.md, sections 6.8 and 6.9). How many changes one account gets is set by `-address-changes` ([Configuration](configuration.md#registration-and-names)).
+A person can take another address on any domain of the office, or at another office, and keep the mailbox: devices, prekeys, waiting letters, blocks, settings and everything counted for or against them (PROTOCOL.md, sections 6.8 and 6.9). How many changes one account gets is set by `-address-changes`, and those to a new name on a domain the person hosts here, counted apart, by `-own-domain-changes` ([Configuration](configuration.md#registration-and-names)).
 
 The office keeps all of that under the first address the person had here, so a change moves only what says where letters go. `internal/store/change.go` lists each table and `internal/office/person.go` each counter in memory.
 

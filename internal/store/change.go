@@ -43,7 +43,9 @@ import (
 // what happened to the address.
 const KindAddress = "address"
 
-// ErrChangeLimit means the account used up its changes of address.
+// ErrChangeLimit means the account used up its changes of address of the
+// kind asked for: those to a new name, or those to a new name on a domain
+// the person hosts here, which are counted apart.
 var ErrChangeLimit = errors.New("store: the account reached its limit of address changes")
 
 // AddressRow is an address this post office issued and did not delete.
@@ -243,49 +245,70 @@ func (s *Store) LastChange(ctx context.Context, person string) ([]byte, error) {
 	return h, err
 }
 
-// ChangesMade returns how many changes of address count against a person:
-// those of the registration account, or the person's own without one.
+// ChangesMade returns how many changes of address to a new name count
+// against a person: those of the registration account, or the person's own
+// without one. Changes to a new name on a domain the person hosts here are
+// counted apart (OwnDomainChangesMade).
 func (s *Store) ChangesMade(ctx context.Context, person string) (int, error) {
-	n, _, err := changesMade(ctx, s.rdb, person)
-	return n, err
+	c, _, err := changesMade(ctx, s.rdb, person)
+	return c.others, err
+}
+
+// OwnDomainChangesMade returns how many changes to a new name on a domain
+// the person hosts here count against them, counted like ChangesMade.
+func (s *Store) OwnDomainChangesMade(ctx context.Context, person string) (int, error) {
+	c, _, err := changesMade(ctx, s.rdb, person)
+	return c.ownDomain, err
+}
+
+// changeCounts are the two numbers of changes of a person (section 6.8).
+type changeCounts struct {
+	others    int // to a new name anywhere but on a domain the person hosts here
+	ownDomain int // to a new name on a domain the person hosts here
 }
 
 // changesMade also returns the account the changes are counted under, nil
 // for a person without one.
-func changesMade(ctx context.Context, q rowQuerier, person string) (int, []byte, error) {
+func changesMade(ctx context.Context, q rowQuerier, person string) (changeCounts, []byte, error) {
 	var account []byte
 	err := q.QueryRowContext(ctx, `SELECT account FROM reg_address_accounts WHERE address = ?`, person).Scan(&account)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, nil, err
+		return changeCounts{}, nil, err
 	}
-	var n int
+	var c changeCounts
 	if account != nil {
-		err = q.QueryRowContext(ctx, `SELECT changes FROM address_changes WHERE account = ?`, account).Scan(&n)
+		err = q.QueryRowContext(ctx, `SELECT changes, own_domain_changes FROM address_changes WHERE account = ?`, account).Scan(&c.others, &c.ownDomain)
 	} else {
-		err = q.QueryRowContext(ctx, `SELECT changes FROM address_people WHERE person = ?`, person).Scan(&n)
+		err = q.QueryRowContext(ctx, `SELECT changes, own_domain_changes FROM address_people WHERE person = ?`, person).Scan(&c.others, &c.ownDomain)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
-	return n, account, err
+	return c, account, err
 }
 
 // countChange counts one change against a person, within limit (below 0:
-// none).
-func (w *wtx) countChange(person string, limit int) error {
-	n, account, err := changesMade(w.ctx, w.tx, person)
+// none): one to a new name on a domain the person hosts here if ownDomain,
+// any other to a new name otherwise.
+func (w *wtx) countChange(person string, limit int, ownDomain bool) error {
+	c, account, err := changesMade(w.ctx, w.tx, person)
 	if err != nil {
 		return err
+	}
+	n, others, own := c.others, 1, 0
+	if ownDomain {
+		n, others, own = c.ownDomain, 0, 1
 	}
 	if limit >= 0 && n >= limit {
 		return ErrChangeLimit
 	}
 	if account != nil {
-		_, err = w.tx.ExecContext(w.ctx, `INSERT INTO address_changes(account, changes) VALUES (?, 1)
-			ON CONFLICT(account) DO UPDATE SET changes = changes + 1`, account)
+		_, err = w.tx.ExecContext(w.ctx, `INSERT INTO address_changes(account, changes, own_domain_changes) VALUES (?, ?, ?)
+			ON CONFLICT(account) DO UPDATE SET changes = changes + excluded.changes, own_domain_changes = own_domain_changes + excluded.own_domain_changes`,
+			account, others, own)
 		return err
 	}
-	_, err = w.tx.ExecContext(w.ctx, `UPDATE address_people SET changes = changes + 1 WHERE person = ?`, person)
+	_, err = w.tx.ExecContext(w.ctx, `UPDATE address_people SET changes = changes + ?, own_domain_changes = own_domain_changes + ? WHERE person = ?`, others, own, person)
 	return err
 }
 
@@ -312,7 +335,10 @@ type AddressChange struct {
 	// Settings, if set, are the settings of the new address; otherwise it
 	// starts with the defaults.
 	Settings *Settings
-	Limit    int // changes per account; below 0: none
+	Limit    int // changes to a new name per account; below 0: none
+	// OwnDomainLimit is the limit of changes to a new name on a domain the
+	// person hosts here, which are counted apart; below 0: none.
+	OwnDomainLimit int
 
 	// For an address the person does not take back, as in a Registration.
 	NameHash           []byte
@@ -412,7 +438,9 @@ const itemKinds = `('envelope', 'return', 'rebind', 'domain', 'address')`
 // transaction (see the top of this file). It fails with ErrConflict as
 // leaveAddress does, or if an address to take back changed; with
 // ErrChangeLimit, which an address taken back never gets; and with the
-// errors of a registration: ErrNameTaken, ErrGrant and ErrDomainFull.
+// errors of a registration: ErrNameTaken, ErrGrant and ErrDomainFull. A new
+// name on a domain whose served claim is the person's own counts against
+// OwnDomainLimit, any other against Limit.
 func (s *Store) ChangeAddress(ctx context.Context, c AddressChange, now time.Time) error {
 	return s.wtx(ctx, func(w *wtx) error {
 		tx := w.tx
@@ -429,7 +457,15 @@ func (s *Store) ChangeAddress(ctx context.Context, c AddressChange, now time.Tim
 			return err
 		}
 		if back := err == nil && owner == person && left != 0; !back {
-			if err := w.countChange(person, c.Limit); err != nil {
+			own, err := w.hostsDomain(person, c.HostedDomain)
+			if err != nil {
+				return err
+			}
+			limit := c.Limit
+			if own {
+				limit = c.OwnDomainLimit
+			}
+			if err := w.countChange(person, limit, own); err != nil {
 				return err
 			}
 		}
@@ -465,6 +501,17 @@ func (s *Store) ChangeAddress(ctx context.Context, c AddressChange, now time.Tim
 		}
 		return w.putNotice(c.Notice, c.To, c.Devices)
 	})
+}
+
+// hostsDomain reports whether the served claim of a hosted domain is the
+// person's own: a new name there uses up only a name of their own domain
+// (section 6.8). A domain nobody serves now is ErrGrant, as its grant is.
+func (w *wtx) hostsDomain(person, domain string) (bool, error) {
+	if domain == "" {
+		return false, nil
+	}
+	owner, err := hostedOwnerTx(w.ctx, w.tx, domain)
+	return owner == person, err
 }
 
 // takeName makes the new address the person's: one they left before, or a

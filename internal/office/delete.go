@@ -125,6 +125,12 @@ func checkChangeConfig(cfg *Config) error {
 	if cfg.MaxAddressChanges == 0 {
 		cfg.MaxAddressChanges = defaultAddressChanges
 	}
+	if cfg.MaxOwnDomainChanges == 0 {
+		cfg.MaxOwnDomainChanges = defaultOwnDomainChanges
+	}
+	if cfg.MaxOwnDomainChanges < 0 && cfg.MaxAddressChanges >= 0 {
+		return errors.New("office: changes on a person's own domains need a limit while the other changes have one")
+	}
 	if cfg.DeletionDelay == 0 {
 		cfg.DeletionDelay = minDeletionDelay
 	}

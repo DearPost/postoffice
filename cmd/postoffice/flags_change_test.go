@@ -35,3 +35,32 @@ func TestFlagsOfChangesAndDeletions(t *testing.T) {
 		t.Fatalf("environment: %d, %v, %v", cfg.MaxAddressChanges, cfg.DeletionDelay, err)
 	}
 }
+
+// Changes on a person's own domains have a limit of their own (PROTOCOL.md,
+// section 6.8), unlimited only where the other changes are too.
+func TestFlagOfOwnDomainChanges(t *testing.T) {
+	base := []string{"-domains", "a.test", "-api", "https://post.a.test", "-registration", "open"}
+	o, err := parseFlags(base, noEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := o.config(); err != nil || cfg.MaxOwnDomainChanges != 10 {
+		t.Fatalf("default: %d, %v", cfg.MaxOwnDomainChanges, err)
+	}
+	for _, ok := range [][]string{{"-own-domain-changes", "25"}, {"-own-domain-changes", "-1", "-address-changes", "-1"}} {
+		o, _ = parseFlags(append(base, ok...), noEnv)
+		if _, err := o.config(); err != nil {
+			t.Errorf("%v: %v", ok, err)
+		}
+	}
+	for _, bad := range [][]string{{"-own-domain-changes", "0"}, {"-own-domain-changes", "-2"}, {"-own-domain-changes", "-1"}} {
+		o, _ = parseFlags(append(base, bad...), noEnv)
+		if _, err := o.config(); err == nil || !strings.Contains(err.Error(), bad[0]) {
+			t.Errorf("%v: %v", bad, err)
+		}
+	}
+	o, _ = parseFlags(base, func(n string) string { return map[string]string{"DEARPOST_OWN_DOMAIN_CHANGES": "4"}[n] })
+	if cfg, err := o.config(); err != nil || cfg.MaxOwnDomainChanges != 4 {
+		t.Fatalf("environment: %d, %v", cfg.MaxOwnDomainChanges, err)
+	}
+}

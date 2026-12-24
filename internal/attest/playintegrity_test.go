@@ -263,6 +263,38 @@ func TestDeviceCount(t *testing.T) {
 	}
 }
 
+// Apple and Google tell the month of the last write, read as its first day:
+// a count ends 30 days after that, and not before the month does.
+func TestDeviceCountEnds(t *testing.T) {
+	date := func(y int, m time.Month, d int) time.Time { return time.Date(y, m, d, 0, 0, 0, 0, time.UTC) }
+	const month = 30 * 24 * time.Hour
+	for _, c := range []struct {
+		written time.Time
+		window  time.Duration
+		ends    time.Time
+	}{
+		{date(2026, 12, 1), month, date(2027, 1, 1)}, // 31 days
+		{date(2027, 1, 1), month, date(2027, 2, 1)},
+		{date(2027, 4, 1), month, date(2027, 5, 1)}, // 30 days
+		{date(2027, 2, 1), month, date(2027, 3, 3)}, // 28 days
+		{date(2028, 2, 1), month, date(2028, 3, 2)}, // 29 days
+		{date(2027, 1, 1), 365 * 24 * time.Hour, date(2028, 1, 1)},
+		{date(2027, 1, 1), 24 * time.Hour, date(2027, 2, 1)}, // never within the month
+	} {
+		ends := DeviceCountEnds(c.written, c.window)
+		if !ends.Equal(c.ends) {
+			t.Errorf("written in %s, window %v: ends %v, want %v", c.written.Format("2006-01"), c.window, ends, c.ends)
+		}
+		b := DeviceBits{Bits: []bool{true, true}, Written: c.written}
+		if n := DeviceCount(b, ends.Add(-time.Second), c.window); n != 3 {
+			t.Errorf("a moment before %v: %d", ends, n)
+		}
+		if n := DeviceCount(b, ends, c.window); n != 0 {
+			t.Errorf("at %v: %d", ends, n)
+		}
+	}
+}
+
 // TestPlayRecallAsDocumented decodes device recall exactly as Google's
 // verdict documentation shows it.
 func TestPlayRecallAsDocumented(t *testing.T) {

@@ -191,11 +191,29 @@ func (d *DeviceCheck) call(ctx context.Context, path string, deviceToken []byte,
 	}
 }
 
+// DeviceCountEnds returns when a counter written in a month counts as zero.
+// Apple and Google tell only the month (UTC), and it is read as its first
+// day, so window from then is over sooner than window after the write: with
+// 30 days, a device waits from the day of its last registration to the end
+// of that month, at most. A counter counts at least until the next month
+// starts, whatever the window: otherwise it would count for nothing on the
+// last day of a month of 31 days, and a device could register without limit
+// then. So with 30 days the longest wait is 31 days, for a registration on
+// the first of a month of 31.
+func DeviceCountEnds(written time.Time, window time.Duration) time.Time {
+	written = written.UTC()
+	end := written.Add(window)
+	if next := time.Date(written.Year(), written.Month()+1, 1, 0, 0, 0, 0, time.UTC); next.After(end) {
+		return next
+	}
+	return end
+}
+
 // DeviceCount reads a registration counter kept in a device's bits, most
-// significant bit first. A counter last written before now-window counts as
-// zero, so a device that changed hands long ago is not locked out forever.
+// significant bit first. Past DeviceCountEnds it is zero, so nobody is
+// locked out for good, nor whoever has the device next.
 func DeviceCount(b DeviceBits, now time.Time, window time.Duration) int {
-	if b.Written.IsZero() || now.Sub(b.Written) > window {
+	if b.Written.IsZero() || !now.Before(DeviceCountEnds(b.Written, window)) {
 		return 0
 	}
 	n := 0

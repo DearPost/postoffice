@@ -76,7 +76,7 @@ type testOffice struct {
 func newWorld(t testing.TB, domains ...string) *world {
 	w := &world{t: t, hosts: map[string]http.Handler{}, down: map[string]bool{}, asked: map[string]int{}, writes: map[string][]string{}, offices: map[string]*testOffice{}}
 	names := append([]string{"out1.test", "out2.test", "out3.test"}, domains...)
-	cert, pool := testCertificate(t, append(names, "gone.test", "breaks.test")...)
+	cert, pool := testCertificate(t, append(names, "gone.test", "breaks.test", "push.test")...)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -121,10 +121,25 @@ func newWorld(t testing.TB, domains ...string) *world {
 	for _, n := range names[:3] {
 		w.hosts[n] = http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) { rw.WriteHeader(http.StatusNoContent) })
 	}
+	w.hosts["push.test"] = w.gateway()
 	for _, d := range domains {
 		w.open(d, domains)
 	}
 	return w
+}
+
+// gateway is a push gateway of which only the description is asked for.
+func (w *world) gateway() http.Handler {
+	key, err := dearpost.NewSigningKey()
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		d := dearpost.PushGatewayDescriptor{V: dearpost.Version, URL: "https://push.test", KEMKey: make([]byte, dearpost.KEMPublicKeySize), ValidUntil: uint64(w.now().Add(24 * time.Hour).Unix())}
+		d.Sign(key)
+		rw.Header().Set("Content-Type", dearpost.ContentType)
+		rw.Write(dearpost.MustMarshal(d))
+	})
 }
 
 // witnessOf is the post office that cosigns the heads of another: ours do
@@ -215,7 +230,11 @@ func (w *world) open(domain string, all []string) {
 			for_ = append(for_, d)
 		}
 	}
-	o, err := office.New(office.Config{Domains: []string{domain}, Peers: peers, APIBase: "https://" + domain, DataDir: x.dir, CacheBytes: 64 << 20, MemoryBytes: 256 << 20,
+	var push []string
+	if domain == "good.test" {
+		push = []string{"https://push.test"}
+	}
+	o, err := office.New(office.Config{Domains: []string{domain}, PushGateways: push, Peers: peers, APIBase: "https://" + domain, DataDir: x.dir, CacheBytes: 64 << 20, MemoryBytes: 256 << 20,
 		Registration: office.RegistrationClosed, HTTPClient: &http.Client{Transport: w.http.Transport, Timeout: 20 * time.Second}, Now: w.now, KTWitnesses: []string{witnessOf(domain)}, KTWitnessFor: for_,
 		Logger: officeLog()})
 	if err != nil {

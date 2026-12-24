@@ -390,3 +390,16 @@ func TestPostOfficesOfOthers(t *testing.T) {
 		}
 	}
 }
+
+// A listed post office that names no push gateway is told like a failed
+// check: the directory asks for one.
+func TestPostOfficeWithoutPushGateway(t *testing.T) {
+	x := newTwo(t, "mute.test")
+	x.one.cfg.Review = &Review{Skip: []string{"one.test", "two.test"}}
+	x.one.restart()
+	x.minutes(2)
+	r := x.one.st.Reviewed["mute.test"]
+	if r == nil || len(r.Failing) != 1 || r.Failing["push.gateway"] == nil {
+		t.Fatalf("%+v", r)
+	}
+}

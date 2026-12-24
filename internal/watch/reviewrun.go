@@ -45,6 +45,12 @@ func (w *Watcher) review(ctx context.Context) {
 			switch r.Status {
 			case conformance.Fail:
 				l.Failed[r.ID] = r.Detail
+			case conformance.Warn:
+				// The directory asks for a push gateway; the protocol alone
+				// does not.
+				if r.ID == "push.gateway" {
+					l.Failed[r.ID] = r.Detail
+				}
 			case conformance.Skip:
 				l.Skipped = append(l.Skipped, r.ID)
 			}

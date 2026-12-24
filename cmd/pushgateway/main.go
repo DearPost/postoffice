@@ -1,8 +1,9 @@
 // Command pushgateway runs a DearPost push gateway (PROTOCOL.md, section
 // 11): post offices hand it opaque handles, it wakes the devices behind
 // them through Apple Push Notification service and Firebase Cloud
-// Messaging with empty signals. Only the holder of an app's APNs key and
-// FCM service account can run its gateway.
+// Messaging with empty pushes, and shows a person two fixed notices. Only
+// the holder of an app's APNs key and FCM service account can run its
+// gateway.
 package main
 
 import (

@@ -693,6 +693,8 @@ func (f *fedClient) call(ctx context.Context, domain string, out outbound) (answ
 		switch {
 		case errors.Is(err, errKeyWaits) && !out.lookup:
 			return answer{}, ErrOfficeDown
+		case err != nil && ctx.Err() != nil:
+			return answer{}, ErrOfficeDown // its descriptor took all the time
 		case err != nil && !errors.Is(err, errKeyWaits):
 			return answer{}, fmt.Errorf("%w: %w", errOwnTrouble, err)
 		}
@@ -726,7 +728,7 @@ func (f *fedClient) call(ctx context.Context, domain string, out outbound) (answ
 	}
 	resp, err := f.client.Do(req)
 	if err != nil {
-		if e := own.failed(); e != nil {
+		if e := own.failed(); e != nil && ctx.Err() == nil {
 			return answer{}, fmt.Errorf("%w: %w", errOwnTrouble, e)
 		}
 		return answer{}, ErrOfficeDown

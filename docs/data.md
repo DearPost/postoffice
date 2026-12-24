@@ -65,10 +65,13 @@ The office creates `postoffice.db` at its first start and migrates it at every s
 | `0700` | Prekey order |
 | `0800` | Domain keys of other post offices |
 | `0900` | Changing and deleting addresses, and their limits |
+| `1000` | Notices |
 
 The office refuses to start on a database with a migration it does not know, which a newer version wrote, or with one that differs from its own: it never reads tables it does not understand.
 
 `0902_limits_come_back` replaces the numbers of addresses and changes ever used, which only grew, by the tables [above](#what-the-limits-keep). Nobody loses anything by it: places of addresses deleted before it count as returned, changes made before it as long past, and a deletion that waits gives its place back when it happens.
+
+`1000_push_notices` puts the time of a [notice](push-gateway.md#notices) on the letters and rebind alerts that wait at that moment. A letter that has already waited longer than a day is due at once, so the first start after this upgrade may give one notice to each person who has been away.
 
 Upgrades change the database in place, and the cache migrations cannot be undone. Before an upgrade, stop the office and keep a plain copy of `postoffice.db`, which is complete only while the office is stopped.
 

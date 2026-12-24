@@ -11,7 +11,7 @@ import (
 
 // iOS delivers no background push to an app the person swiped away. So two
 // things are told in a way the system shows by itself (PROTOCOL.md, section
-// 11.5): that a letter waited for a day and no device of the address
+// 11.8): that a letter waited for a day and no device of the address
 // fetched it, and a warning that a device did not fetch within
 // WarningNoticeAfter. The columns are described in migrate_notices.go.
 const (

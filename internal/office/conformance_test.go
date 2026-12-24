@@ -199,7 +199,10 @@ func TestConformance(t *testing.T) {
 		c.PushGateways = []string{"https://push.test"}
 	})
 	w.office("b.test", nil)
-	c := w.office("c.test", func(c *Config) { c.Registration = RegistrationClosed })
+	c := w.office("c.test", func(c *Config) {
+		c.Registration = RegistrationClosed
+		c.PushGateways = []string{"https://push.test"}
+	})
 
 	ctx := context.Background()
 	grant := func(t *testing.T, o *Office, addr string) *conformance.Grant {

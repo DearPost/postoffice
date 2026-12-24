@@ -152,7 +152,7 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.StringVar(&o.roleMailFrom, "role-mail-from", env("DEARPOST_ROLE_MAIL_FROM", ""), "comma-separated domains of your other post offices whose role mail this office takes for -service-address, one of its own")
 	fs.StringVar(&o.projects, "project-names", env("DEARPOST_PROJECT_NAMES", ""), "names of your own service, reserved on -domains with names that contain or imitate them")
 	fs.StringVar(&o.reserved, "reserved-file", env("DEARPOST_RESERVED_FILE", ""), "local file with extra reserved names and people's names, read at start (see docs/reserved-names.md)")
-	fs.StringVar(&o.push, "push-gateways", env("DEARPOST_PUSH_GATEWAYS", ""), "comma-separated origins of the push gateways this office signals through, e.g. https://push.dearpost.app")
+	fs.StringVar(&o.push, "push-gateways", env("DEARPOST_PUSH_GATEWAYS", ""), "comma-separated origins of the push gateways this office signals through; default: "+defaultPushGateway+" (not if -api is on http, as in a local test); none: no push signals, so phones learn of a letter only when the app is opened")
 	fs.BoolVar(&o.acme, "acme", envBool("DEARPOST_ACME"), "serve HTTPS on :443 with Let's Encrypt certificates for -domains and the -api host")
 	fs.Var(o.peers, "peer", "domain=url: reach the post office of domain at url (private networks and tests); repeatable")
 
@@ -235,6 +235,27 @@ func splitList(s string) []string {
 	return out
 }
 
+// defaultPushGateway is the push gateway of the DearPost apps. Only it can
+// wake them (PROTOCOL.md, section 11), so a post office uses it unless its
+// operator says otherwise: one who overlooked the flag would leave everyone
+// here without notice of their letters.
+const defaultPushGateway = "https://push.dearpost.app"
+
+// pushGateways reads -push-gateways. A post office on http is a local test,
+// which must not call the gateway: no app and no gateway can reach it.
+func pushGateways(flag, api string) []string {
+	switch strings.TrimSpace(flag) {
+	case "none":
+		return nil
+	case "":
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(api)), "https://") {
+			return nil
+		}
+		return []string{defaultPushGateway}
+	}
+	return splitList(flag)
+}
+
 // config turns the options into the office configuration, loading the
 // verifier keys they name.
 func (o *options) config() (office.Config, error) {
@@ -246,7 +267,7 @@ func (o *options) config() (office.Config, error) {
 	if err != nil {
 		return office.Config{}, fmt.Errorf("-memory: %w", err)
 	}
-	gateways := splitList(o.push)
+	gateways := pushGateways(o.push, o.api)
 	cfg := office.Config{
 		Domains:                splitList(o.domains),
 		APIBase:                strings.TrimRight(o.api, "/"),

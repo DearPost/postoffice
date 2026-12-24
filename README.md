@@ -15,7 +15,7 @@ This repository also has the push gateway, a separate program that wakes devices
 - Puts every version of every address record into a public key transparency log, and can witness the logs of other post offices.
 - Lets people register from the app on a real device, signed in with Apple or Google, or with a one-time grant from the operator.
 - Hosts domains for their owners with a TXT and an SRV record.
-- Wakes devices that are not connected with an empty push through a push gateway.
+- Wakes devices that are not connected with an empty push through a push gateway, and lets a person know when a letter waited a day or a security warning 25 minutes without an app that fetched it.
 - Accepts ordinary email for compatibility, over LMTP from a front mail server or over its own SMTP receiver, and seals it at once.
 
 ## Requirements
@@ -25,7 +25,7 @@ This repository also has the push gateway, a separate program that wakes devices
 - A domain, and HTTPS in front of the office: a reverse proxy such as Apache 2.4.47 or later, or `-acme` for Let's Encrypt on port 443.
 - For domains hosted for their owners: BIND as the counting resolver ([Setting up BIND](docs/hosted-domains.md#setting-up-bind)).
 - For old email: Postfix 3.0 or later in front of the office, or the office as the MX ([Old email](docs/old-email.md)).
-- For push signals: a push gateway, such as the one in this repository.
+- For push signals: a push gateway. The default is the one of the DearPost apps, which only it can wake.
 
 ## Quick start
 

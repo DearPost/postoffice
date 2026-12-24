@@ -3,6 +3,8 @@
 How the post office wakes devices that are not connected, and how to run the push gateway, a separate program in this repository. The gateway's limits per post office and its abuse model are on [Push gateway limits](push-gateway-limits.md).
 
 - [How the office signals devices](#how-the-office-signals-devices)
+- [Notices](#notices)
+- [What the gateway learns](#what-the-gateway-learns)
 - [The push gateway](#the-push-gateway)
 - [Starting the gateway](#starting-the-gateway)
 - [Flags](#flags)
@@ -11,7 +13,7 @@ How the post office wakes devices that are not connected, and how to run the pus
 
 ## How the office signals devices
 
-A device that is not connected is woken with an empty push through a push gateway when something is stored for it. The office never sees push tokens, only opaque handles. `-push-gateways` names the gateways it signals through ([Configuration](configuration.md#push-signals)).
+A device that is not connected is woken with an empty push through a push gateway when something is stored for it. The app then fetches it silently and shows it at the delivery hour. The office never sees push tokens, only opaque handles. `-push-gateways` names the gateways it signals through ([Configuration](configuration.md#push-signals)); the default is the gateway of the DearPost apps.
 
 When an envelope or a return is stored for a device that has a push handle, the same database transaction puts the device into a push outbox (at most one entry per device). A background sender turns due entries into signals to the gateway, at most 100 handles a request and 6 requests at once, and applies the answer per handle:
 
@@ -19,17 +21,35 @@ When an envelope or a return is stored for a device that has a push handle, the 
 - `gone` drops the handle;
 - `later` waits as told.
 
-Once an entry has had three unsuccessful attempts in a row (`later` answers or failures), every further `later` waits at least as long as a failure would, so an outage of a push service does not keep the office signalling every few seconds. Failures are retried with exponential backoff up to 30 minutes; an entry that could not be sent in 24 hours is dropped, and the device gets its items at its next fetch.
+Once an entry has had three unsuccessful attempts in a row (`later` answers or failures), every further `later` waits at least as long as a failure would, so an outage of a push service does not keep the office signalling every few seconds. Failures are retried with exponential backoff up to 30 minutes; an entry that could not be sent in 24 hours is dropped, and the device gets its items at its next fetch. An entry with a [notice](#notices) is kept for 7 days, as long as the letter it speaks of.
 
 A device with an open stream gets a minute's grace before it is woken, and a device that fetched meanwhile is not woken at all. Items passed straight to a connected device never cause a signal.
 
 Devices get the gateway descriptors from memory. The office fetches them again every half hour in the background, and after a failed fetch waits from 5 seconds, doubling up to 5 minutes, before the next one.
 
+## Notices
+
+iOS delivers no background push to an app that its owner swiped away. Two signals therefore carry a notice, a push the person sees (PROTOCOL.md, sections 11.7 and 11.8):
+
+- **`letters`**, silent: a letter or an old email waited 24 hours and no device of the address fetched it. One per absence, to each active device it waits for.
+- **`security`**, with sound: a device has not fetched a security warning 25 minutes after it was stored. These warnings are a rebind asked for, a device added, and someone else's claim to the person's domain. One per warning and device.
+
+The due time, and the mark that a notice was given, are kept on the waiting item and leave with it: the office keeps nothing about when a person was last here. An index finds what is due, at most 100 items at a time. Right before each attempt the office checks that the notice is still true. A blocked sender's letter causes none, and no sender can see that a notice was given.
+
+A post office without a gateway gives no notices.
+
+## What the gateway learns
+
+- At each signal: the domain of the post office, the push token, platform and app of a device, the time, and whether the signal carries a notice, and which.
+- Never: an address, a name, a sender, how many letters wait, or anything of a letter.
+
+It stores no table of devices ([below](#the-push-gateway)). Apple and Google see that the app is woken and when, and for a notice which of the two texts it shows.
+
 ## The push gateway
 
 Only the publisher of an app can push to it, so each app has a push gateway that any post office can use (PROTOCOL.md, section 11). The gateway keeps no table of devices: the handle it issues is the push token encrypted to itself and bound to the post office domain.
 
-On disk it keeps its two secrets and the public domain keys of the post offices it has served (`offices.db`), so a restart needs no lookups. Everything else is in memory and bounded: rate limits, replay nonces and, under keyed hashes, the last push per post office and device and the tokens Apple or Google reported as gone.
+On disk it keeps its two secrets and the public domain keys of the post offices it has served (`offices.db`), so a restart needs no lookups. Everything else is in memory and bounded: rate limits, replay nonces and, under keyed hashes, the last push and the last notices per post office and device and the tokens Apple or Google reported as gone.
 
 ## Starting the gateway
 
@@ -91,7 +111,7 @@ Behind a reverse proxy, pass `/v0/` through, set the client address header, and 
 
 The header must hold the address that the proxy clients connect to saw: with `X-Real-IP` that proxy sets it; with `X-Forwarded-For` every proxy appends the address it was reached from. List every proxy in `-trusted-proxies`: the gateway takes the rightmost address in the header that is not one of them.
 
-The push window and the dead-token table live in the memory of one process. When several instances serve one URL, route requests by the `DearPost-Office` header so that each post office always reaches the same instance.
+The push window, the bounds on notices and the dead-token table live in the memory of one process. When several instances serve one URL, route requests by the `DearPost-Office` header so that each post office always reaches the same instance.
 
 ## Handles the gateway cannot serve
 

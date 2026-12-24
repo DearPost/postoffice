@@ -35,7 +35,7 @@ import (
 // phone that went to sleep with its socket half open) and the device is
 // woken anyway.
 //
-// A signal is empty, except for the two notices of section 11.5, for an app
+// A signal is empty, except for the two notices of section 11.8, for an app
 // that is closed and gets no empty ones on iOS: letters that waited a day
 // and that no device fetched, and a warning a device has not fetched
 // (store/notices.go). raiseNotices queues them on the same outbox; whether

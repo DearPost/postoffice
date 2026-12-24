@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -55,6 +56,35 @@ func TestFlagsDefaultToAttested(t *testing.T) {
 		return ""
 	}); err == nil {
 		t.Fatal("bad environment value accepted")
+	}
+}
+
+func TestFlagsPushGateways(t *testing.T) {
+	for _, c := range []struct {
+		api, flag, env string
+		want           []string
+	}{
+		{"https://post.a.test", "", "", []string{"https://push.dearpost.app"}},
+		{"https://post.a.test", "none", "", nil},
+		{"https://post.a.test", "", "none", nil},
+		{"https://post.a.test", "https://push.a.test, https://push.dearpost.app", "", []string{"https://push.a.test", "https://push.dearpost.app"}},
+		{"https://post.a.test", "", "https://push.a.test", []string{"https://push.a.test"}},
+		// A local test, as the scripts of the apps start one.
+		{"http://127.0.0.1:8099", "", "", nil},
+		{"http://127.0.0.1:8099", "http://127.0.0.1:8100", "", []string{"http://127.0.0.1:8100"}},
+	} {
+		args := []string{"-domains", "a.test", "-api", c.api, "-registration", "open"}
+		if c.flag != "" {
+			args = append(args, "-push-gateways", c.flag)
+		}
+		o, err := parseFlags(args, func(n string) string { return map[string]string{"DEARPOST_PUSH_GATEWAYS": c.env}[n] })
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := o.config()
+		if err != nil || !slices.Equal(cfg.PushGateways, c.want) {
+			t.Errorf("-api %s, flag %q, env %q: %q (%v), want %q", c.api, c.flag, c.env, cfg.PushGateways, err, c.want)
+		}
 	}
 }
 

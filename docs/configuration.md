@@ -121,7 +121,11 @@ See [Hosted domains](hosted-domains.md).
 
 | Flag | Meaning |
 |---|---|
-| `-push-gateways` | Origins of the push gateways this office signals through, comma-separated, for example `https://push.dearpost.app`. Devices register only with these. Empty: no push signals. See [Push signals](push-gateway.md#how-the-office-signals-devices). |
+| `-push-gateways` | Origins of the push gateways this office signals through, comma-separated. Devices register only with these. Default: `https://push.dearpost.app`, the gateway of the DearPost apps, unless `-api` is on `http`, as in a local test. `none`: no push signals. |
+
+Only the gateway of the DearPost apps can wake them. With `none`, an app learns of a letter only when it runs: on an iPhone mostly when its owner opens it. The [post office directory](https://github.com/DearPost/protocol/blob/main/directory/README.md#what-a-post-office-needs) lists only post offices that name a gateway.
+
+What the gateway learns of your post office and its people is on [Push signals](push-gateway.md#what-the-gateway-learns): that a device of your domain is to be woken and when, never an address, a sender or a letter.
 
 ## Old email
 

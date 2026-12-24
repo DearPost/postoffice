@@ -1,6 +1,6 @@
 package store
 
-// Visible notices of an app that is closed (PROTOCOL.md, section 11.5;
+// Visible notices of an app that is closed (PROTOCOL.md, section 11.8;
 // notices.go). Block 1000-1099.
 //
 // items.notice is kept on the item itself, so that it goes with it, and

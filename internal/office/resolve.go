@@ -641,6 +641,36 @@ func (f *fedClient) discover(ctx context.Context, domain string) (cachedDescript
 	return f.resolver.discover(ctx, domain)
 }
 
+// errOwnTrouble means that a call failed here, at the database or the disk
+// of this post office. The other one has no part in it, so a device must
+// not count it against the recipient (PROTOCOL.md, section 9.2).
+var errOwnTrouble = errors.New("this post office cannot make the call now")
+
+// ownReader is the body of a call, read from this post office's disk. It
+// remembers a read that failed, which the HTTP client reports as a failure
+// of the call.
+type ownReader struct {
+	r   io.Reader
+	mu  sync.Mutex
+	err error
+}
+
+func (o *ownReader) Read(p []byte) (int, error) {
+	n, err := o.r.Read(p)
+	if err != nil && err != io.EOF {
+		o.mu.Lock()
+		o.err = err
+		o.mu.Unlock()
+	}
+	return n, err
+}
+
+func (o *ownReader) failed() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.err
+}
+
 // call sends a signed request to the post office of domain and reads its
 // answer.
 func (f *fedClient) call(ctx context.Context, domain string, out outbound) (answer, error) {
@@ -664,14 +694,16 @@ func (f *fedClient) call(ctx context.Context, domain string, out outbound) (answ
 		case errors.Is(err, errKeyWaits) && !out.lookup:
 			return answer{}, ErrOfficeDown
 		case err != nil && !errors.Is(err, errKeyWaits):
-			return answer{}, err
+			return answer{}, fmt.Errorf("%w: %w", errOwnTrouble, err)
 		}
 	}
 	u := strings.TrimRight(d.API, "/") + out.path
 	var body io.Reader
 	size := int64(len(out.small))
+	var own ownReader
 	if out.body != nil {
-		body, size = out.body, out.size
+		own.r = out.body
+		body, size = &own, out.size
 	} else if out.small != nil {
 		body = bytes.NewReader(out.small)
 	}
@@ -694,6 +726,9 @@ func (f *fedClient) call(ctx context.Context, domain string, out outbound) (answ
 	}
 	resp, err := f.client.Do(req)
 	if err != nil {
+		if e := own.failed(); e != nil {
+			return answer{}, fmt.Errorf("%w: %w", errOwnTrouble, e)
+		}
 		return answer{}, ErrOfficeDown
 	}
 	defer resp.Body.Close()

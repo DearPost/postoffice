@@ -235,6 +235,13 @@ func (o *Office) remoteRaw(w http.ResponseWriter, r *http.Request, ctx context.C
 // remoteSeen is remoteRaw that also shows seen the status and the body of
 // the other post office's answer, or status 0 if there was none, before it
 // is passed on.
+//
+// A device returns a letter that no post office took after 7 days on which
+// the reason lay with the recipient (section 8.4), so what it is told must
+// say whose the trouble is (section 9.2): office-down with 502 is any
+// failure of the other post office, office-down with 503 one of ours. What
+// the other post office refuses with a reason of its own, such as
+// no-prekeys, cache-full or rate-limited, is passed on as it came.
 func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.Context, domain string, out outbound, v any, seen func(status int, data []byte)) ([]byte, bool) {
 	ans, err := o.fed.call(ctx, domain, out)
 	// The other post office answers when it likes, and the sender may run
@@ -250,6 +257,11 @@ func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.
 	case errors.Is(err, errOutBusy):
 		o.metrics.refusedOutbound.Add(1)
 		retryAfter(w, outWait)
+		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeOfficeDown, "")
+		return nil, false
+	case errors.Is(err, errOwnTrouble):
+		o.log.Error("call to another post office", "domain", domain, "err", err)
+		retryAfter(w, officeDownRetry)
 		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeOfficeDown, "")
 		return nil, false
 	case errors.Is(err, errAnswerLarge):
@@ -272,19 +284,18 @@ func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.
 		if ans.retryAfter > 0 {
 			retryAfter(w, ans.retryAfter-time.Second)
 		}
-		status := ans.status
-		if status >= 500 && status != http.StatusServiceUnavailable {
-			status = http.StatusBadGateway
-		}
 		var e dearpost.ErrorResponse
-		if dearpost.Unmarshal(ans.data, &e) != nil || e.Error == "" {
-			writeErr(w, status, dearpost.ErrCodeOfficeDown, "")
+		switch {
+		case dearpost.Unmarshal(ans.data, &e) != nil || e.Error == "", // a web server in front of it, or none of ours
+			e.Error == dearpost.ErrCodeOfficeDown,
+			ans.status >= 500 && ans.status != http.StatusServiceUnavailable: // "internal"
+			writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "")
 			return nil, false
 		}
 		// An error with a proof of an empty index, or with a move pointer
 		// and the record it is checked against (address-moved), is
 		// relayed as it came.
-		writeRaw(w, status, ans.data)
+		writeRaw(w, ans.status, ans.data)
 		return nil, false
 	}
 	// The bytes outlive the answer's buffer.

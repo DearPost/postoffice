@@ -34,9 +34,9 @@ const (
 	handleSaltSize   = 16
 	handleNonceSize  = 12
 	handleHeaderSize = 1 + 4 + 4 + handleSaltSize + handleNonceSize
-	// handlePlainSize holds the largest content: a 6-entry map with a
-	// 256-byte token, a 128-byte app id and two 64-bit times is 456 bytes,
-	// plus the 2-byte length (TestLargestHandleFits).
+	// handlePlainSize holds the largest content: a 7-entry map with a
+	// 256-byte token, a 128-byte app id, two 64-bit times and notice is
+	// 464 bytes, plus the 2-byte length (TestLargestHandleFits).
 	handlePlainSize = 476
 	// HandleSize is the length of every handle this gateway issues.
 	HandleSize = handleHeaderSize + handlePlainSize + 16
@@ -53,14 +53,21 @@ type handleContent struct {
 	Sandbox  bool   `cbor:"sandbox"`
 	Issued   uint64 `cbor:"issued"`
 	Expires  uint64 `cbor:"expires"`
+	Notice   bool   `cbor:"notice,omitempty"` // the app carries the texts of the notices
 }
 
-// Target is where a signal goes.
+// Target is where a signal goes, and what the person sees of it.
 type Target struct {
 	Platform string
 	App      string
 	Sandbox  bool
 	Token    []byte
+	// Texts: the app carries the texts of the notices (the notice of its
+	// push token).
+	Texts bool
+	// Notice is the notice this push shows, dearpost.NoticeLetters or
+	// dearpost.NoticeSecurity, or "" for an empty push. The sender sets it.
+	Notice string
 }
 
 // Handle errors. Each of them means the post office should forget the
@@ -103,6 +110,7 @@ func (k *Keys) sealHandle(office string, t dearpost.PushToken, now time.Time) ([
 		Sandbox:  t.Sandbox,
 		Issued:   uint64(issued.Unix()),
 		Expires:  uint64(expires.Unix()),
+		Notice:   t.Notice,
 	})
 	if err != nil {
 		return nil, time.Time{}, err
@@ -172,7 +180,7 @@ func (k *Keys) openHandle(office string, h []byte, now time.Time) (Target, time.
 	if t.Check() != nil {
 		return Target{}, time.Time{}, errHandleMalformed
 	}
-	return Target{Platform: c.Platform, App: c.App, Sandbox: c.Sandbox, Token: c.Token}, time.Unix(int64(c.Issued), 0), nil
+	return Target{Platform: c.Platform, App: c.App, Sandbox: c.Sandbox, Token: c.Token, Texts: c.Notice}, time.Unix(int64(c.Issued), 0), nil
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {

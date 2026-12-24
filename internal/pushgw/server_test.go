@@ -23,6 +23,7 @@ import (
 type recorder struct {
 	mu      sync.Mutex
 	sent    [][]byte
+	notices []string // of sent
 	outcome func(Target) Outcome
 	block   chan struct{} // if set, Send waits for it
 	apps    []string
@@ -47,6 +48,7 @@ func (r *recorder) Send(ctx context.Context, t Target) Outcome {
 		}
 	}
 	r.sent = append(r.sent, append([]byte(nil), t.Token...))
+	r.notices = append(r.notices, t.Notice)
 	return Outcome{Result: Delivered}
 }
 
@@ -353,7 +355,11 @@ func (x *gwTest) signal(o testOffice, handles ...[]byte) []dearpost.SignalResult
 
 // trySignal is signal for other goroutines: it reports instead of failing.
 func (x *gwTest) trySignal(o testOffice, handles ...[]byte) ([]dearpost.SignalResult, error) {
-	body := dearpost.MustMarshal(dearpost.SignalRequest{Handles: handles})
+	return x.trySignalNotice(o, "", handles...)
+}
+
+func (x *gwTest) trySignalNotice(o testOffice, notice string, handles ...[]byte) ([]dearpost.SignalResult, error) {
+	body := dearpost.MustMarshal(dearpost.SignalRequest{Handles: handles, Notice: notice})
 	req, _ := http.NewRequest(http.MethodPost, x.srv.URL+"/v0/signal", bytes.NewReader(body))
 	if err := dearpost.SignRequest(req, body, dearpost.HeaderOffice, o.domain, o.key, x.clk.Now()); err != nil {
 		return nil, err

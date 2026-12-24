@@ -25,9 +25,11 @@ import (
 //     letters arrive (the window is per post office so that one office
 //     cannot learn from the answers when another office woke the device);
 //   - tokens the push service reported as unregistered, so handles for them
-//     are refused without asking the push service again.
+//     are refused without asking the push service again;
+//   - when each post office last showed each notice on a device
+//     (allowNotice).
 //
-// Both tables are bounded; when one is full, older entries make room. Sends
+// All are bounded; when one is full, older entries make room. Sends
 // to each push service run with bounded concurrency, shared fairly among
 // registrable domains (fairSlots): one may hold only a share of the slots,
 // and have waiting what its signal requests carry (sender.slot), waiting
@@ -53,6 +55,9 @@ type Stats struct {
 	// budget of their registrable domain (UnprovenRefused), and found
 	// invalid by the push service (UnprovenInvalid).
 	UnprovenRefused, UnprovenInvalid atomic.Int64
+	// Notices a person could see, sent, and those above the bound of
+	// allowNotice, sent as ordinary signals.
+	Notices, NoticesHeld atomic.Int64
 }
 
 type sender struct {
@@ -67,6 +72,7 @@ type sender struct {
 	slotWait time.Duration
 	window   time.Duration
 	windows  *genTable
+	notices  *genTable
 	dead     *genTable
 	mac      []byte // random per process
 	stats    *Stats
@@ -129,7 +135,18 @@ const (
 	invalidRatio     = 0.2
 	minRatioAttempts = 20
 	maxRatioDomains  = 100_000
+
+	// noticeWindow is the time in which a post office shows a device at
+	// most as many notices of a kind as noticesPer allows.
+	noticeWindow = 24 * time.Hour
 )
+
+// noticesPer is how many notices of each kind a person sees from one post
+// office on one device within noticeWindow. A post office that keeps to the
+// protocol stays below: one letters notice per absence, and security
+// notices only for what warns of the person's address. Any post office may
+// use the gateway, also one that runs changed code.
+var noticesPer = map[string]int{dearpost.NoticeLetters: 1, dearpost.NoticeSecurity: 3}
 
 func newSender(now func() time.Time, providers map[string]Provider, concurrency, share int, slotWait, window time.Duration, maxWindows, maxDead int, stats *Stats, log *slog.Logger) *sender {
 	s := &sender{
@@ -140,6 +157,7 @@ func newSender(now func() time.Time, providers map[string]Provider, concurrency,
 		slotWait:  slotWait,
 		window:    window,
 		windows:   newGenTable(maxWindows, window),
+		notices:   newGenTable(maxWindows, noticeWindow),
 		dead:      newGenTable(maxDead, HandleTTL),
 		mac:       dearpost.RandomBytes(32),
 		stats:     stats,
@@ -205,9 +223,38 @@ var (
 	resultGone = dearpost.SignalResult{Status: dearpost.SignalGone}
 )
 
+// allowNotice decides whether the push to t shows notice, the one a post
+// office asked for. If so it sets t.Notice and returns a function that
+// takes the notice back, for a push that did not go out. Otherwise the push
+// is an ordinary one: a kind this gateway does not know, an Apple app
+// without the texts, letters on Android, where the app needs no text, or
+// more notices than noticesPer.
+func (s *sender) allowNotice(office string, tk [16]byte, t *Target, notice string, now time.Time) (undo func()) {
+	undo = func() {}
+	n := noticesPer[notice]
+	switch {
+	case n == 0:
+		return undo
+	case t.Platform == dearpost.PushPlatformAPNs && !t.Texts:
+		return undo
+	case t.Platform == dearpost.PushPlatformFCM && notice != dearpost.NoticeSecurity:
+		return undo
+	}
+	for i := range n {
+		k := s.key([]byte("notice"), []byte(notice), []byte(office), tk[:], []byte{byte(i)})
+		if prev, wait := s.notices.reserve(k, now, noticeWindow); wait == 0 {
+			t.Notice = notice
+			return func() { s.notices.release(k, now, prev) }
+		}
+	}
+	s.stats.NoticesHeld.Add(1)
+	return undo
+}
+
 // signal handles one opened handle for a post office of d, established
-// whether it has been known for long (officeKeys.established).
-func (s *sender) signal(ctx context.Context, office string, d dom, established bool, t Target, issued time.Time) dearpost.SignalResult {
+// whether it has been known for long (officeKeys.established). notice is
+// the one the post office asked for, if any.
+func (s *sender) signal(ctx context.Context, office string, d dom, established bool, t Target, issued time.Time, notice string) dearpost.SignalResult {
 	p := s.providers[t.Platform]
 	if p == nil || !p.Accepts(t.App, t.Sandbox) {
 		// Only Apple and Google say a token is dead. A missing provider or
@@ -268,15 +315,22 @@ func (s *sender) signal(ctx context.Context, office string, d dom, established b
 		s.stats.Busy.Add(1)
 		return later(laterBusy)
 	}
+	undoNotice := s.allowNotice(office, tk, &t, notice, now)
 	sctx, cancel := context.WithTimeout(ctx, sendTimeout)
 	o := p.Send(sctx, t)
 	cancel()
 	release()
 	settle(o)
+	if o.Result != Delivered {
+		undoNotice()
+	}
 
 	switch o.Result {
 	case Delivered:
 		s.stats.Sent.Add(1)
+		if t.Notice != "" {
+			s.stats.Notices.Add(1)
+		}
 		s.proven.put(tk, 1, s.now())
 		if !isProven {
 			s.ratios.add(d.unit(), false, s.now())

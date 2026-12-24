@@ -21,6 +21,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -35,11 +36,14 @@ type APNsPush struct {
 	Token   string // hex
 	Sandbox bool
 	Topic   string
-	JWTIat  int64 // the "iat" of the provider token used
+	Notice  string // "letters" or "security" for an alert, "" for a background push
+	Expires int64  // apns-expiration
+	JWTIat  int64  // the "iat" of the provider token used
 }
 
 // APNs speaks HTTP/2 over TLS like api.push.apple.com and checks token
-// authentication, headers and the background payload.
+// authentication, headers and the payload, which is the background one or
+// one of the two notices, to the letter.
 type APNs struct {
 	URL    string
 	KeyPEM []byte // the provider key, PKCS#8 like a .p8 file
@@ -121,6 +125,21 @@ func apnsErr(w http.ResponseWriter, status int, reason string) {
 	io.WriteString(w, APNsError(reason))
 }
 
+// apnsPayloads are the only payloads Apple may ever see, with the notice
+// each is: nothing about the letters, the address or the person.
+var apnsPayloads = map[string]string{
+	`{"aps":{"content-available":1}}`: "",
+	`{"aps":{"alert":{"title-loc-key":"push.waiting.title","loc-key":"push.waiting.body"},"interruption-level":"passive","content-available":1}}`:                    "letters",
+	`{"aps":{"alert":{"title-loc-key":"push.security.title","loc-key":"push.security.body"},"interruption-level":"active","sound":"default","content-available":1}}`: "security",
+}
+
+// apnsHeaders are apns-push-type, apns-priority and apns-collapse-id.
+var apnsHeaders = map[string][3]string{
+	"":         {"background", "5", ""},
+	"letters":  {"alert", "5", "waiting"},
+	"security": {"alert", "10", "security"},
+}
+
 func (f *APNs) serve(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor != 2 {
 		apnsErr(w, http.StatusBadRequest, "HTTP2Required")
@@ -144,7 +163,13 @@ func (f *APNs) serve(w http.ResponseWriter, r *http.Request) {
 		apnsErr(w, http.StatusForbidden, "InvalidProviderToken")
 		return
 	}
-	if r.Header.Get("apns-push-type") != "background" || r.Header.Get("apns-priority") != "5" {
+	body, _ := io.ReadAll(r.Body)
+	notice, ok := apnsPayloads[string(body)]
+	if !ok {
+		apnsErr(w, http.StatusBadRequest, "PayloadEmpty")
+		return
+	}
+	if want := apnsHeaders[notice]; want != [3]string{r.Header.Get("apns-push-type"), r.Header.Get("apns-priority"), r.Header.Get("apns-collapse-id")} {
 		apnsErr(w, http.StatusBadRequest, "BadPriority")
 		return
 	}
@@ -153,14 +178,9 @@ func (f *APNs) serve(w http.ResponseWriter, r *http.Request) {
 		apnsErr(w, http.StatusBadRequest, "MissingTopic")
 		return
 	}
-	if exp := r.Header.Get("apns-expiration"); exp == "" || exp == "0" {
+	exp, err := strconv.ParseInt(r.Header.Get("apns-expiration"), 10, 64)
+	if err != nil || exp == 0 {
 		apnsErr(w, http.StatusBadRequest, "BadExpirationDate")
-		return
-	}
-	body, _ := io.ReadAll(r.Body)
-	var payload map[string]map[string]int
-	if json.Unmarshal(body, &payload) != nil || len(payload) != 1 || len(payload["aps"]) != 1 || payload["aps"]["content-available"] != 1 {
-		apnsErr(w, http.StatusBadRequest, "PayloadEmpty")
 		return
 	}
 	f.mu.Lock()
@@ -174,7 +194,7 @@ func (f *APNs) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f.mu.Lock()
-	f.pushes = append(f.pushes, APNsPush{Token: token, Sandbox: sandbox, Topic: topic, JWTIat: iat})
+	f.pushes = append(f.pushes, APNsPush{Token: token, Sandbox: sandbox, Topic: topic, Notice: notice, Expires: exp, JWTIat: iat})
 	f.mu.Unlock()
 	w.Header().Set("apns-id", "8f1b2c3d-0000-4000-8000-000000000000")
 	w.WriteHeader(http.StatusOK)
@@ -217,6 +237,7 @@ func (f *APNs) checkJWT(auth string) (int64, bool) {
 type FCMPush struct {
 	Token string
 	App   string
+	High  bool // high priority: a security notice
 }
 
 // FCM is Google's OAuth2 token endpoint and the FCM HTTP v1 API. It checks
@@ -381,7 +402,7 @@ func (f *FCM) serveSend(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	if err := json.Unmarshal(body, &m); err != nil || m.Message.Token == "" || m.Message.Notification != nil ||
 		len(m.Message.Data) != 1 || m.Message.Data["dearpost"] != "check" ||
-		m.Message.Android.Priority != "NORMAL" || m.Message.Android.TTL != "604800s" ||
+		m.Message.Android.Priority != "NORMAL" && m.Message.Android.Priority != "HIGH" || m.Message.Android.TTL != "604800s" ||
 		m.Message.Android.CollapseKey != "dearpost" || m.Message.Android.RestrictedPackageName == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		io.WriteString(w, FCMError(http.StatusBadRequest, "INVALID_ARGUMENT", "Invalid JSON payload received."))
@@ -398,7 +419,7 @@ func (f *FCM) serveSend(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f.mu.Lock()
-	f.pushes = append(f.pushes, FCMPush{Token: m.Message.Token, App: m.Message.Android.RestrictedPackageName})
+	f.pushes = append(f.pushes, FCMPush{Token: m.Message.Token, App: m.Message.Android.RestrictedPackageName, High: m.Message.Android.Priority == "HIGH"})
 	f.mu.Unlock()
 	fmt.Fprintf(w, `{"name":"projects/%s/messages/0:1"}`, f.Project)
 }

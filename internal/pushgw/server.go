@@ -624,6 +624,7 @@ func (g *Gateway) Run(ctx context.Context) {
 			g.log.Info("push gateway",
 				"sent", g.Stats.Sent.Swap(0), "gone", g.Stats.Gone.Swap(0), "later", g.Stats.Later.Swap(0),
 				"failed", g.Stats.Failed.Swap(0), "busy", g.Stats.Busy.Swap(0), "unserved", g.Stats.Unserved.Swap(0),
+				"notices", g.Stats.Notices.Swap(0), "notices_held", g.Stats.NoticesHeld.Swap(0),
 				"sig_checks", g.Stats.SigChecks.Swap(0),
 				"unproven_refused", g.Stats.UnprovenRefused.Swap(0), "unproven_invalid", g.Stats.UnprovenInvalid.Swap(0),
 				"other_master", g.Stats.OtherMaster.Swap(0),
@@ -1416,7 +1417,7 @@ func (g *Gateway) handleSignal(w http.ResponseWriter, r *http.Request) {
 	for range min(handlesInFlight, len(req.Handles)) {
 		wg.Go(func() {
 			for i := range next {
-				results[i] = g.signalOne(ctx, o, req.Handles[i])
+				results[i] = g.signalOne(ctx, o, req.Handles[i], req.Notice)
 			}
 		})
 	}
@@ -1428,7 +1429,7 @@ func (g *Gateway) handleSignal(w http.ResponseWriter, r *http.Request) {
 	writeCBOR(w, http.StatusOK, dearpost.SignalResponse{Results: results})
 }
 
-func (g *Gateway) signalOne(ctx context.Context, o *office, h []byte) dearpost.SignalResult {
+func (g *Gateway) signalOne(ctx context.Context, o *office, h []byte, notice string) dearpost.SignalResult {
 	if ctx.Err() != nil {
 		g.Stats.Busy.Add(1)
 		return later(laterBusy)
@@ -1449,5 +1450,5 @@ func (g *Gateway) signalOne(ctx context.Context, o *office, h []byte) dearpost.S
 		return resultGone
 	}
 	g.countHandle(o, false)
-	return g.send.signal(ctx, o.domain, o.dom, o.established, t, issued)
+	return g.send.signal(ctx, o.domain, o.dom, o.established, t, issued, notice)
 }

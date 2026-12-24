@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// Provider delivers an empty "check your mail" signal to one device through
-// Apple's or Google's push service.
+// Provider delivers a signal to one device through Apple's or Google's push
+// service: an empty "check your mail", or the notice t.Notice.
 type Provider interface {
 	// Send delivers one signal. It never logs the token.
 	Send(ctx context.Context, t Target) Outcome

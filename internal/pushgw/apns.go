@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 // APNs endpoints.
@@ -30,21 +32,48 @@ const (
 // Apple devices get background notifications (PROTOCOL.md, section 11.7):
 // "content-available" with no alert, sound or badge, push type background,
 // priority 5. The app wakes for about 30 seconds, fetches its envelopes and
-// schedules one local notification for the user's delivery hour.
+// schedules one local notification for the user's delivery hour. iOS
+// throttles such pushes (Apple asks for no more than two or three an hour,
+// which the gateway's window enforces) and may delay them, which suits
+// letters: nothing is shown before the delivery hour anyway.
 //
-// Alert notifications are not used. An alert is shown when it arrives, which
-// would break the delivery hour and tell the user that someone wrote. The
-// only way to hide it is a Notification Service Extension that suppresses
-// the alert, which Apple allows only with the notification filtering
-// entitlement, and which shows the alert anyway when the extension runs out
-// of time or memory. Sending alerts that the app hides without that
-// entitlement goes against Apple's rules and can stop working with any iOS
-// release. Background notifications are what Apple provides for "new
-// content to fetch", and their limits suit letters: iOS throttles them
-// (Apple asks for no more than two or three an hour, which the gateway's
-// window enforces) and may delay them, and nothing is shown before the
-// delivery hour anyway.
-var apnsPayload = []byte(`{"aps":{"content-available":1}}`)
+// An alert is shown when it arrives, which would break the delivery hour
+// and tell the user that someone wrote. The only way to hide it is a
+// Notification Service Extension that suppresses it, which Apple allows only
+// with the notification filtering entitlement, and which shows the alert
+// anyway when the extension runs out of time or memory. So a push is never
+// an alert, with two exceptions. Both are for what iOS does not do: it
+// delivers no background push to an app the person swiped away, so such a
+// person would learn of nothing until they open the app by themselves.
+//
+//   - NoticeLetters: a letter waited a day and no device of the address
+//     fetched it. By then every delivery hour of any schedule has passed, so
+//     the alert is not ahead of one. It has no sound and lights no screen.
+//   - NoticeSecurity: a warning about the person's address that this device
+//     has not fetched. It is the one thing that comes at once and with a
+//     sound.
+//
+// Their texts are in the app (loc-key), in the person's language. The push
+// carries nothing: not who wrote, how many letters wait, or for which
+// address. Only an app that says it has the texts gets them (Target.Texts),
+// only its post office asks for them, and the gateway bounds how many a
+// person sees (sender.allowNotice), since any post office may use it.
+type apnsPush struct {
+	pushType string
+	priority string
+	collapse string // apns-collapse-id: a newer one replaces it on the device; "" for none
+	payload  []byte
+	expires  time.Duration
+}
+
+var apnsPushes = map[string]apnsPush{
+	"": {pushType: "background", priority: "5", // 5 is required for background notifications
+		payload: []byte(`{"aps":{"content-available":1}}`), expires: apnsSignalExpires},
+	dearpost.NoticeLetters: {pushType: "alert", priority: "5", collapse: "waiting",
+		payload: []byte(`{"aps":{"alert":{"title-loc-key":"push.waiting.title","loc-key":"push.waiting.body"},"interruption-level":"passive","content-available":1}}`), expires: noticeExpires},
+	dearpost.NoticeSecurity: {pushType: "alert", priority: "10", collapse: "security",
+		payload: []byte(`{"aps":{"alert":{"title-loc-key":"push.security.title","loc-key":"push.security.body"},"interruption-level":"active","sound":"default","content-available":1}}`), expires: noticeExpires},
+}
 
 // APNsConfig configures delivery to Apple devices with token-based
 // authentication (a .p8 key from the Apple developer account).
@@ -69,9 +98,12 @@ const (
 	// A device that is offline gets the last signal when it comes back,
 	// for as long as letters wait for it at the post office.
 	apnsSignalExpires = 7 * 24 * time.Hour
+	// A notice says that something waits, and a letter goes back on day 7,
+	// a day after the earliest notice: one that arrived later would lie.
+	noticeExpires = 6 * 24 * time.Hour
 )
 
-// APNs sends background notifications over HTTP/2.
+// APNs sends notifications over HTTP/2.
 type APNs struct {
 	cfg APNsConfig
 	key *ecdsa.PrivateKey
@@ -160,7 +192,7 @@ func (a *APNs) providerToken(force bool) (string, error) {
 
 func b64url(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
-// Send delivers a background notification.
+// Send delivers a push: t.Notice, or a background notification.
 func (a *APNs) Send(ctx context.Context, t Target) Outcome {
 	out := a.send(ctx, t, false)
 	if out.Reason == "ExpiredProviderToken" {
@@ -178,16 +210,20 @@ func (a *APNs) send(ctx context.Context, t Target, forceToken bool) Outcome {
 	if t.Sandbox {
 		base = a.cfg.SandboxURL
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/3/device/"+hex.EncodeToString(t.Token), bytes.NewReader(apnsPayload))
+	push := apnsPushes[t.Notice]
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/3/device/"+hex.EncodeToString(t.Token), bytes.NewReader(push.payload))
 	if err != nil {
 		return Outcome{Result: Failed, Reason: "request"}
 	}
 	now := a.cfg.Now()
 	req.Header.Set("authorization", "bearer "+jwt)
-	req.Header.Set("apns-push-type", "background")
-	req.Header.Set("apns-priority", "5") // required for background notifications
+	req.Header.Set("apns-push-type", push.pushType)
+	req.Header.Set("apns-priority", push.priority)
+	if push.collapse != "" {
+		req.Header.Set("apns-collapse-id", push.collapse)
+	}
 	req.Header.Set("apns-topic", t.App)
-	req.Header.Set("apns-expiration", strconv.FormatInt(now.Add(apnsSignalExpires).Unix(), 10))
+	req.Header.Set("apns-expiration", strconv.FormatInt(now.Add(push.expires).Unix(), 10))
 	req.Header.Set("content-type", "application/json")
 	resp, err := a.cfg.HTTPClient.Do(req)
 	if err != nil {

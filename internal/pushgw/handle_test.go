@@ -157,6 +157,7 @@ func TestLargestHandleFits(t *testing.T) {
 		Platform: dearpost.PushPlatformFCM,
 		Token:    bytes.Repeat([]byte("A"), dearpost.MaxPushTokenSize),
 		App:      strings.Repeat("a", dearpost.MaxPushAppSize),
+		Notice:   true,
 	}
 	if err := tok.Check(); err != nil {
 		t.Fatal(err)
@@ -166,7 +167,7 @@ func TestLargestHandleFits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tg, _, err := k.openHandle("main.example", h, now); err != nil || !bytes.Equal(tg.Token, tok.Token) || tg.App != tok.App {
+	if tg, _, err := k.openHandle("main.example", h, now); err != nil || !bytes.Equal(tg.Token, tok.Token) || tg.App != tok.App || !tg.Texts {
 		t.Fatalf("largest handle: %v", err)
 	}
 }

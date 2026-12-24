@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 // FCM endpoints and OAuth2 scope.
@@ -41,8 +43,14 @@ const (
 // and in the next maintenance window to a dozing one, which is soon enough:
 // letters are shown only at the delivery hour. High priority is meant for
 // messages that show a notification at once; Android lowers the priority of
-// apps whose high-priority messages show nothing. The collapse key keeps
-// only the newest signal for a device that is offline.
+// apps whose high-priority messages show nothing. The one exception is a
+// warning about the person's address (dearpost.NoticeSecurity): the app
+// shows it at once, so its message has high priority and wakes a dozing
+// device. The message is the same, so nothing in it tells the two apart.
+// Android delivers data messages to an app swiped away, so letters that
+// waited a day need no text here: the app fetches and shows them itself.
+// The collapse key keeps only the newest signal for a device that is
+// offline.
 
 // FCMConfig configures delivery to Android devices through the FCM HTTP v1
 // API with a service account.
@@ -245,11 +253,15 @@ type fcmAndroid struct {
 // fcmBody builds the message for a device. Its data is a constant: nothing
 // in it says who wrote, or that anyone did.
 func fcmBody(t Target) []byte {
+	priority := "NORMAL"
+	if t.Notice == dearpost.NoticeSecurity {
+		priority = "HIGH"
+	}
 	b, _ := json.Marshal(fcmMessage{Message: fcmInner{
 		Token: string(t.Token),
 		Data:  map[string]string{"dearpost": "check"},
 		Android: fcmAndroid{
-			Priority:              "NORMAL",
+			Priority:              priority,
 			TTL:                   strconv.FormatInt(int64(fcmTTL/time.Second), 10) + "s",
 			CollapseKey:           "dearpost",
 			RestrictedPackageName: t.App,

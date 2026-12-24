@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/DearPost/postoffice/internal/pushgw/pushtest"
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 func apnsConfig(f *pushtest.APNs, clk *clock) APNsConfig {
@@ -54,6 +55,31 @@ func TestAPNsDelivers(t *testing.T) {
 	}
 	if !a.Accepts("app.dearpost.ios", false) || a.Accepts("com.other.app", false) {
 		t.Fatal("topic check")
+	}
+}
+
+// The two notices, as Apple sees them: pushtest accepts only the exact
+// payloads and headers. A notice does not outlive the letters it speaks of.
+func TestAPNsNotices(t *testing.T) {
+	f := pushtest.NewAPNs(t)
+	clk := newClock()
+	a, err := NewAPNs(apnsConfig(f, clk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, notice := range []string{"", dearpost.NoticeLetters, dearpost.NoticeSecurity} {
+		if o := a.Send(context.Background(), Target{Platform: "apns", App: "app.dearpost.ios", Token: []byte{9}, Notice: notice}); o.Result != Delivered {
+			t.Fatalf("%q: %+v", notice, o)
+		}
+		p := f.Pushes()
+		got := p[len(p)-1]
+		keep := 6 * 24 * time.Hour
+		if notice == "" {
+			keep = 7 * 24 * time.Hour
+		}
+		if got.Notice != notice || got.Expires != clk.Now().Add(keep).Unix() {
+			t.Fatalf("%q: %+v", notice, got)
+		}
 	}
 }
 
@@ -221,6 +247,24 @@ func TestFCMDelivers(t *testing.T) {
 	}
 	if p.Accepts("app.dearpost.android", true) || p.Accepts("com.other", false) || !p.Accepts("app.dearpost.android", false) {
 		t.Fatal("app check")
+	}
+}
+
+// An Android app shows its own notification, so it always gets an empty
+// push; only a security notice is urgent enough to end the phone's sleep.
+func TestFCMNotices(t *testing.T) {
+	f := pushtest.NewFCM(t)
+	p, err := NewFCM(fcmConfig(f, newClock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, notice := range []string{"", dearpost.NoticeLetters, dearpost.NoticeSecurity} {
+		if o := p.Send(context.Background(), Target{Platform: "fcm", App: "app.dearpost.android", Token: []byte("t"), Notice: notice}); o.Result != Delivered {
+			t.Fatalf("%q: %+v", notice, o)
+		}
+		if got := f.Pushes(); got[len(got)-1].High != (notice == dearpost.NoticeSecurity) {
+			t.Fatalf("%q: %+v", notice, got[len(got)-1])
+		}
 	}
 }
 

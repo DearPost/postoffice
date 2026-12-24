@@ -377,7 +377,7 @@ func sendRace(t *testing.T, sybils, conc int, sybilsEstablished, victimEstablish
 	send := func(office string, established bool) dearpost.SignalResult {
 		tok := fmt.Appendf(nil, "fcm:%d", n.Add(1))
 		return s.signal(context.Background(), office, domOf(office), established,
-			Target{Platform: dearpost.PushPlatformFCM, App: fcmApp, Token: tok}, time.Now())
+			Target{Platform: dearpost.PushPlatformFCM, App: fcmApp, Token: tok}, time.Now(), "")
 	}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup

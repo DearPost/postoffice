@@ -135,7 +135,7 @@ func (w *Watcher) lookAt(ctx context.Context, s Server) []Result {
 		wg.Go(func() { detail, err := w.lookAtPush(ctx, s); take(checkPush, detail, err) })
 	}
 	if w.letters != nil {
-		if b := w.letters.of(s.Name); b != nil {
+		if b := w.letters.of(s.Name); b != nil && b.due(w.now(), w.st.Tracks.unsettled(checkLookup, s.Name) || w.st.Tracks.unsettled(checkLog, s.Name)) {
 			wg.Go(func() {
 				ctx, cancel := context.WithTimeout(ctx, requestTime)
 				defer cancel()

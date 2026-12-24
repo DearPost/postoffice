@@ -331,7 +331,11 @@ func depend(results []Result, self string) {
 // MaxPause: for a restart that is meant.
 func Pause(stateDir string, now time.Time, d time.Duration) (time.Time, error) {
 	until := now.Add(min(d, MaxPause))
-	return until, os.WriteFile(filepath.Join(stateDir, pauseFile), []byte(strconv.FormatInt(until.Unix(), 10)+"\n"), 0o644)
+	path := filepath.Join(stateDir, pauseFile)
+	if err := os.WriteFile(path, []byte(strconv.FormatInt(until.Unix(), 10)+"\n"), 0o644); err != nil {
+		return until, err
+	}
+	return until, os.Chmod(path, 0o644) // the watcher reads it, whoever wrote it
 }
 
 // Resume ends a pause.

@@ -69,6 +69,11 @@ func (w *Watcher) Look(ctx context.Context, out io.Writer) bool {
 	for _, j := range w.jobs {
 		w.pending = append(w.pending, j.run(ctx, w.now())...)
 	}
+	if w.letters != nil {
+		for _, b := range w.letters.boxes {
+			b.asked = time.Time{} // whatever was asked a moment ago
+		}
+	}
 	results := append(w.look(ctx), w.pending...)
 	if w.cfg.Peer != nil {
 		r := Result{Check: checkWatcher, Server: w.cfg.Peer.Name}

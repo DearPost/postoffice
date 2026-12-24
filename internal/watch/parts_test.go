@@ -1,7 +1,9 @@
 package watch
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -318,4 +320,76 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// smtpServer is an MX that offers STARTTLS or does not.
+func smtpServer(t *testing.T, cert *tls.Certificate) (port string) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			fmt.Fprint(c, "220 mx ESMTP\r\n")
+			for r := bufio.NewReader(c); ; {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					break
+				}
+				switch word := strings.ToUpper(strings.TrimSpace(line)); {
+				case strings.HasPrefix(word, "EHLO") && cert != nil:
+					fmt.Fprint(c, "250-mx\r\n250 STARTTLS\r\n")
+				case word == "STARTTLS":
+					fmt.Fprint(c, "220 go\r\n")
+					s := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{*cert}})
+					c, r = s, bufio.NewReader(s)
+				case word == "QUIT":
+					fmt.Fprint(c, "221 bye\r\n")
+				case strings.HasPrefix(word, "EHLO"):
+					fmt.Fprint(c, "250 mx\r\n")
+				default: // no letter is ever begun
+					t.Errorf("the MX was told %q", line)
+				}
+			}
+			c.Close()
+		}
+	}()
+	_, port, _ = net.SplitHostPort(ln.Addr().String())
+	return port
+}
+
+func TestOldEmailIsTaken(t *testing.T) {
+	x := newInside(t, func(c *Config) { c.Servers[1].Mail = []string{"a.example", "b.example"} })
+	x.at = time.Now()
+	asked := 0
+	x.mx = func(_ context.Context, name string) ([]*net.MX, error) {
+		asked++
+		return []*net.MX{{Host: "localhost."}}, nil
+	}
+	want := func(o Outcome, detail string) {
+		t.Helper()
+		rs := x.checkMail(context.Background(), x.at)
+		if len(rs) != 1 || rs[0].Server != "two" || rs[0].Outcome != o || !strings.Contains(rs[0].Detail, detail) || strings.Count(rs[0].Detail, "localhost") > 1 {
+			t.Errorf("%+v, want %v %q", rs, o, detail)
+		}
+	}
+	cert, _ := testCertificate(t, "localhost")
+	x.smtpPort = smtpServer(t, &cert)
+	want(OK, "")
+	if asked != 2 {
+		t.Errorf("%d domains asked for", asked)
+	}
+	x.at = x.at.Add(80 * 24 * time.Hour)
+	want(Fail, "localhost")
+	x.smtpPort = smtpServer(t, nil)
+	want(Fail, "STARTTLS")
+	x.smtpPort = "1"
+	want(Fail, "localhost")
+	x.mx = func(context.Context, string) ([]*net.MX, error) { return nil, nil }
+	want(Fail, "a.example")
 }

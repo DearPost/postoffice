@@ -50,6 +50,7 @@ type box struct {
 	c      *client.Client
 	sent   *dearpost.Envelope // sealed, and not taken yet
 	body   string             // of the letter on its way to the other one
+	asked  time.Time          // when the address was last looked up
 }
 
 type letterbox struct {
@@ -206,6 +207,20 @@ func Register(ctx context.Context, cfg *Config, w *Watcher, grants []conformance
 		fmt.Fprintf(out, "%s: registered\n", s.Name)
 	}
 	return nil
+}
+
+// lookupEvery is how often an address is asked for while all is well: with
+// its keys and its proof the answer is the largest of all, 30 KB. The
+// description of the post office shows every round that it works.
+const lookupEvery = 5 * time.Minute
+
+// due reports whether to ask now: every round once something is wrong.
+func (b *box) due(now time.Time, unsettled bool) bool {
+	if since := now.Sub(b.asked); !unsettled && since >= 0 && since < lookupEvery-30*time.Second {
+		return false
+	}
+	b.asked = now
+	return true
 }
 
 // lookup asks the post office for the standing address with its proof,

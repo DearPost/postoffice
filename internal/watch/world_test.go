@@ -463,7 +463,7 @@ func (x *watched) register() {
 }
 
 func officeLog() *slog.Logger {
-	if os.Getenv("WATCH_OFFICE_LOG") != "" {
+	if os.Getenv("DEARPOST_WATCH_OFFICE_LOG") != "" {
 		return slog.New(slog.NewTextHandler(os.Stderr, nil))
 	}
 	return slog.New(slog.DiscardHandler)

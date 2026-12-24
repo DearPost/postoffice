@@ -190,7 +190,7 @@ Measured with two post offices and two watchers on one machine (`DEARPOST_WATCH_
 - each office answers 5 requests a minute;
 - both watchers together move 6 MB an hour, with TLS;
 - watchers and offices together use under 3 seconds of CPU time an hour for it, on an Apple M-series core;
-- a watcher takes about 25 MB of memory.
+- against real servers with five sites, a watcher takes 23 MB of memory and 3 to 4 seconds of CPU time an hour.
 
 A watcher makes new connections in every round, because only a new connection shows the certificate that the server has now. Within a round it reuses them.
 

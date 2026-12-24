@@ -8,6 +8,7 @@ What the tests cover, and how to run the tests that are skipped by default or ne
 - [Old email](#old-email)
 - [Postfix in Docker](#postfix-in-docker)
 - [Real resolvers](#real-resolvers)
+- [The watcher](#the-watcher)
 
 ## The full suite
 
@@ -60,3 +61,7 @@ It also runs two setups with a cache that a TTL alone did not show:
 After the zone changes, the answers of these two are not shown fresh, while those of BIND and Unbound without a cache are, with the new records.
 
 With `DEARPOST_DOCKER_INTERNET=1` it also runs the probe twice in a row, with a walk from the real root servers: both pass for BIND without a cache (and for Unbound without one), and both fail for BIND and Unbound with a cache and for BIND with a negative cache. BIND forwarding to a cache may pass it, which is why answers must also be shown fresh ([Fresh answers](hosted-domains.md#fresh-answers)). Lookups of real names through BIND without a cache are shown fresh.
+
+## The watcher
+
+`internal/watch` tests the rules of `dearpost-watch` ([Watching post offices](watch.md)) with two watchers on a fake clock, and then the whole of it with two real post offices behind TLS: an office stops, its log stands still, a disk fills up, the mail fails and comes back, the server that writes goes away. The emails are compared word by word. An office that is due closes an epoch of its log within seconds of real time, so these tests take about 3 minutes. `DEARPOST_WATCH_LOAD=1` measures what an hour of watching costs, and `DEARPOST_WATCH_OFFICE_LOG=1` shows the logs of the offices.

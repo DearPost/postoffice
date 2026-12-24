@@ -4,7 +4,7 @@ A post office for [DearPost](https://dearpost.app): calm, end-to-end encrypted m
 
 A post office never sees the text of a letter. It keeps public keys and addresses, holds sealed envelopes until the recipient's devices pick them up (at most 7 days), and then deletes them. It keeps no sent mail, no read status, no delivery schedule and no IP logs.
 
-This repository also has the push gateway, a separate program that wakes devices for any post office ([Push signals and the push gateway](docs/push-gateway.md)).
+This repository also has the push gateway, a separate program that wakes devices for any post office ([Push signals and the push gateway](docs/push-gateway.md)), and `dearpost-watch`, which tells the owner of a post office when something is wrong ([Watching post offices](docs/watch.md)).
 
 ## What it does
 
@@ -59,6 +59,7 @@ Next:
 | [Changing, deleting and recovering addresses](docs/addresses.md) | Address changes, deletion, rebinding, the recovery code, devices that wait. |
 | [Data, backups, upgrades and restores](docs/data.md) | The data directory, what to back up, migrations, going back, restoring. |
 | [Operations](docs/operations.md) | Health checks, metrics, logs and shutdown. |
+| [Watching post offices](docs/watch.md) | `dearpost-watch`, a program that writes to the owner when something stays wrong. |
 | [Letters and the envelope cache](docs/envelopes.md) | Shares of the cache, the answer step, returns, and sizing the cache. |
 | [Limits and abuse resistance](docs/limits.md) | Memory, requests in flight, and the limits that hold back abuse. |
 | [Old email](docs/old-email.md) | Ordinary email over LMTP from Postfix or over the built-in SMTP receiver. |

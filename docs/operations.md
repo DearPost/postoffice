@@ -8,6 +8,8 @@ Health checks, metrics, logs and shutdown of a running post office.
 
 ## Metrics
 
+`-metrics-listen` takes `host:port` or `unix:/path`. A socket in a directory of its own is the narrowest: the office makes it for its own user and group, so the directory's group decides who else reads the metrics, and in a container no port is opened. An address that cannot be opened is logged as an error, and the office runs without metrics.
+
 `/metrics` (only on `-metrics-listen`) has aggregate counters in Prometheus format:
 
 - envelopes received, forwarded, refused (by the limit that was hit) and answered as repeats of letters accepted before;
@@ -26,6 +28,10 @@ Two other pages explain the metrics of their topics:
 
 - [Sizing the cache](envelopes.md#metrics): whether the cache size fits, and refusals by limit;
 - [Key transparency](key-transparency.md#metrics): the state of the log and of the logs this office witnesses.
+
+## Being told of trouble
+
+`dearpost-watch`, a program of this repository, looks at one or two post offices from outside and from inside and writes an email to their owner when something stays wrong ([Watching post offices](watch.md)).
 
 ## Logs
 

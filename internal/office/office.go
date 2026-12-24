@@ -326,6 +326,7 @@ type Office struct {
 	om        *oldMail
 
 	acceptKeys *acceptanceKeys
+	issuedMu   sync.Mutex // one name at a time into issuedFile
 
 	otherOffices *officeNames // for the limits people here are held to there
 

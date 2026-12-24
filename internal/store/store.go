@@ -405,6 +405,29 @@ func (s *Store) CreateAddress(ctx context.Context, address string, nameHash, rec
 	})
 }
 
+// AddIssuedNames marks names as given out, each by the hashes of its
+// address and of its skeleton, and returns how many were not yet.
+func (s *Store) AddIssuedNames(ctx context.Context, names [][2][]byte) (int64, error) {
+	var added int64
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		added = 0
+		for _, n := range names {
+			res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO issued_names(hash) VALUES (?)`, n[0])
+			if err != nil {
+				return err
+			}
+			if a, _ := res.RowsAffected(); a > 0 {
+				added++
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO reg_skeletons(hash) VALUES (?)`, n[1]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return added, err
+}
+
 // NameIssued reports whether a name hash was ever issued.
 func (s *Store) NameIssued(ctx context.Context, nameHash []byte) (bool, error) {
 	var x int

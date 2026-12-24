@@ -407,6 +407,9 @@ func (o *Office) change(r *http.Request, a *addressOwner, c *dearpost.AddressCha
 		}
 		return o.changeError(err)
 	}
+	if !mine {
+		o.noteIssued(reg.NameHash, reg.Skeleton)
+	}
 	if reg.NameGrant != nil {
 		o.log.Info("address change: an operator's grant of a name was used")
 	}

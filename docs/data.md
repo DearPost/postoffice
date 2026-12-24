@@ -11,7 +11,7 @@ What the data directory holds, what to back up and what never to back up, how up
 
 ## The data directory
 
-The data directory (`-data`) holds `domain.key`, `registration.key`, `vrf.key`, `office.secret`, `kt-head`, `postoffice.db`, `hash.key` and `cache.area` (or `-cache-path`).
+The data directory (`-data`) holds `domain.key`, `registration.key`, `vrf.key`, `office.secret`, `kt-head`, `issued-names`, `postoffice.db`, `hash.key` and `cache.area` (or `-cache-path`).
 
 | Files | Backup |
 |---|---|
@@ -19,6 +19,7 @@ The data directory (`-data`) holds `domain.key`, `registration.key`, `vrf.key`, 
 | `postoffice.db` | Regularly, for example every day, with `postoffice backup` ([Backups](#backups)). |
 | `cache.area`, `hash.key` | Never. |
 | `kt-head` | Never restore it from a backup. |
+| `issued-names` | Together with the database, and as often as you like: it only grows, by 64 bytes a name, and any copy of it is good. |
 
 Without `registration.key` the office no longer recognises the accounts addresses were registered with, and a new `vrf.key` needs a new generation of the key transparency log ([Key transparency](key-transparency.md#keys-and-files)).
 
@@ -62,10 +63,12 @@ To go back to the older release, put the copy taken before the upgrade back as [
 To restore:
 
 1. Stop the office.
-2. Put the backup or the copy in place of `postoffice.db`, and delete `postoffice.db-wal` and `postoffice.db-shm`. On a new server, put the keys beside it.
+2. Put the backup or the copy in place of `postoffice.db`, and delete `postoffice.db-wal` and `postoffice.db-shm`. Leave `issued-names` as it is. On a new server, put the keys and the newest copy of `issued-names` beside the database.
 3. Start the office once with `-restored` and a new generation of the key transparency log (`-kt-new-generation`, see [Starting a new generation](key-transparency.md#starting-a-new-generation)), since the log has published heads the backup does not have.
 
-`-restored` deletes all one-time prekeys, so that none goes out a second time; devices upload new ones as they connect. Do the same after any other way back, such as a snapshot of the whole server.
+`-restored` deletes all one-time prekeys, so that none goes out a second time; devices upload new ones as they connect. It also marks every name in `issued-names` as taken. A name given out after the backup was made is lost to its person, whose address the backup does not know, but nobody else gets it, and with it their letters. The list holds two hashes a name, as the database does. Other changes since the backup, such as a device revoked, come back from the apps of the people: they keep the newest record of the address and ask to upload it again.
+
+Do the same after any other way back, such as a snapshot of the whole server.
 
 ## Durability and lost files
 

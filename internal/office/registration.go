@@ -654,6 +654,7 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 		}
 		return dearpost.AddressRecord{}, o.registrationError(err)
 	}
+	o.noteIssued(reg.NameHash, reg.Skeleton)
 	if reg.NameGrant != nil {
 		o.log.Info("registration: an operator's grant of a name was used")
 	}

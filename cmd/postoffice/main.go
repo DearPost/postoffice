@@ -132,6 +132,12 @@ func run(opts *options, log *slog.Logger) error {
 			return fmt.Errorf("forget one-time prekeys: %w", err)
 		}
 		log.Info("restored database: one-time prekeys deleted", "count", n)
+		// A name given out after the copy was made belongs to somebody.
+		if n, err = o.RestoreIssuedNames(context.Background()); err != nil {
+			o.Close()
+			return fmt.Errorf("names given out since the backup: %w", err)
+		}
+		log.Info("restored database: names given out since the backup marked as taken", "count", n)
 	}
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(office.SoftMemoryLimit(cfg.MemoryBytes))

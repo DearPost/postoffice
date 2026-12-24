@@ -144,7 +144,7 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.IntVar(&o.netConns, "network-conns", envInt("DEARPOST_NETWORK_CONNS", 1024), "most open connections from one IPv4 address or IPv6 /64; trusted proxies are not limited")
 	// No environment variable: left set, it would delete the stock at
 	// every start.
-	fs.BoolVar(&o.restored, "restored", false, "the database was restored from a backup, snapshot or copy: delete all one-time prekeys before serving; give it once, at the first start after the restore")
+	fs.BoolVar(&o.restored, "restored", false, "the database was restored from a backup, snapshot or copy: delete all one-time prekeys and mark the names given out since as taken before serving; give it once, at the first start after the restore")
 	fs.DurationVar(&o.drainTimeout, "drain-timeout", envDuration("DEARPOST_DRAIN_TIMEOUT", 25*time.Second), "how long to wait for requests and streams on shutdown")
 	fs.StringVar(&o.registration, "registration", env("DEARPOST_REGISTRATION", office.RegistrationAttested),
 		"attested (the office's app on a real device, signed in with Apple or Google), closed, or open (tests and private offices only)")

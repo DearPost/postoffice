@@ -36,6 +36,23 @@ func TestFlagsOfChangesAndDeletions(t *testing.T) {
 	}
 }
 
+// A device's registrations count for about a month (docs/limits.md).
+func TestFlagOfDeviceWindow(t *testing.T) {
+	base := []string{"-domains", "a.test", "-api", "https://post.a.test", "-registration", "open"}
+	for _, c := range []struct {
+		args []string
+		want time.Duration
+	}{{nil, 30 * 24 * time.Hour}, {[]string{"-device-window", "2160h"}, 90 * 24 * time.Hour}} {
+		o, err := parseFlags(append(base, c.args...), noEnv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg, err := o.config(); err != nil || cfg.DeviceWindow != c.want {
+			t.Fatalf("%v: %v, %v", c.args, cfg.DeviceWindow, err)
+		}
+	}
+}
+
 // Changes on a person's own domains have a limit of their own (PROTOCOL.md,
 // section 6.8), unlimited only where the other changes are too.
 func TestFlagOfOwnDomainChanges(t *testing.T) {

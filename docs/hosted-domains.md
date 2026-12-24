@@ -3,6 +3,7 @@
 A post office can host domains for their owners (PROTOCOL.md section 5.3). This page covers how the office checks a hosted domain's records, when it suspends a domain or passes it to another owner, and the two DNS resolvers those checks need, with a BIND setup for the counting one.
 
 - [Hosting a domain](#hosting-a-domain)
+- [Another owner without closing addresses](#another-owner-without-closing-addresses)
 - [Suspension and takeover](#suspension-and-takeover)
 - [The two resolvers](#the-two-resolvers)
   - [The counting resolver](#the-counting-resolver)
@@ -19,7 +20,17 @@ A post office can host domains for their owners (PROTOCOL.md section 5.3). This 
 
 ## Hosting a domain
 
-A domain hosted for someone with an address here is added from the app (`/v0/domains`, PROTOCOL.md section 5.3), which shows the TXT and SRV records to publish. A TXT ownership record and an SRV record are enough, no web server on the domain. `-max-hosted-domains` and `-max-hosted-addresses` limit the domains one address may host and the addresses of a hosted domain.
+A domain hosted for someone with an address here is added from the app (`/v0/domains`, PROTOCOL.md section 5.3), which shows the TXT and SRV records to publish. A TXT ownership record and an SRV record are enough, no web server on the domain. `-max-hosted-domains` and `-max-hosted-addresses` limit the domains one address may host and the addresses of a hosted domain. The addresses of the owner's own account there have a limit of their own ([Limits](limits.md#what-a-person-has-and-when-more-comes-back)).
+
+## Another owner without closing addresses
+
+A domain passes to another person who has an address on it, in one of two ways, and then nobody's address on it is closed. The new owner gives out its names from then on.
+
+**Handed over.** The owner names an address in use on the domain (`POST /v0/domains/{domain}/hand-over`). The claim keeps its token, so the DNS records stay as they are, and open grants stay valid. The owner's other devices and all devices of the new owner hear of it at once. It works while the domain is served or suspended, and does not count against `-max-hosted-domains` of the new owner. It is refused while the address of either is being rebound or the new owner's is being deleted.
+
+**Without an owner.** When the owner deletes their address, the domain is served on, and nobody gives out new names. Somebody with an address on it claims it like any domain and publishes their own TXT record; the old one may stay beside it, and should, so that the domain is served without a gap. The domain passes to them after the same 72 hours of checks as a takeover ([Suspension and takeover](#suspension-and-takeover)), with fresh answers of the zone's own name servers, but the zone need not be signed. Everybody else waits until the domain is suspended, as before. A domain without an owner on which nobody has an address any more is dropped, and is then free to claim.
+
+An unsigned zone is enough here because there is nothing to win. Whoever could answer for the zone at each of 13 random times over three days, and has an address that the last owner gave them, would gain the right to give out names nobody has. They could do that already, by pointing the domain at an office of their own. No address is closed, no letter is readable, and nobody loses the domain. Handing out names nobody has yet is all an owner can do: the addresses in use belong to their identity keys.
 
 ## Suspension and takeover
 
@@ -31,11 +42,12 @@ The previous owner's addresses are then closed:
 
 - senders get `410 address-closed` (never "ordinary email");
 - letters waiting for them come back as `closed`;
-- their devices may leave a signed move pointer for 30 days, which senders get until 90 days after the closure.
+- their devices may leave a signed move pointer for 30 days, which senders get until 90 days after the closure;
+- their devices may change to another address of the office at any time, which leaves such a pointer too and uses up no change and no place, or delete the address.
 
 If the domain comes back to its previous owner, their addresses are served again.
 
-Only answers validated by DNSSEC through the office's own resolver, and shown to be what the zone's own name servers serve at that moment, count toward a suspension or a takeover ([The counting resolver](#the-counting-resolver)). So a domain whose zone is not signed is never suspended or passed to another owner.
+Only answers validated by DNSSEC through the office's own resolver, and shown to be what the zone's own name servers serve at that moment, count toward a suspension or a takeover ([The counting resolver](#the-counting-resolver)). So a domain whose zone is not signed is never suspended or passed to another owner, but for one without an owner ([above](#another-owner-without-closing-addresses)).
 
 The owner's devices are alerted at once when the domain is suspended, when another owner's records begin to check out for it and when it passes. The owner's domain status lists the records of other claims published for the domain.
 

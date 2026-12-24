@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"io"
 	"net/url"
 	"os"
@@ -52,6 +53,21 @@ func parseGrantOutput(t *testing.T, out, base string) grantOutput {
 		t.Fatalf("output %q", out)
 	}
 	return g
+}
+
+// beyondGrants reports whether the one grant in a database passes the
+// limits.
+func beyondGrants(t *testing.T, db string) (beyond bool) {
+	t.Helper()
+	d, err := sql.Open("sqlite", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := d.QueryRow(`SELECT beyond FROM reg_name_grants`).Scan(&beyond); err != nil {
+		t.Fatal(err)
+	}
+	return beyond
 }
 
 func TestGrantName(t *testing.T) {
@@ -120,6 +136,24 @@ func TestGrantName(t *testing.T) {
 		t.Fatal(err)
 	}
 	parseGrantOutput(t, out.String(), own)
+	// Beyond the limits only when asked for; the flag may follow the name.
+	for _, beyond := range []bool{false, true} {
+		args := []string{"-data", dir, "marta.kolar@example.org"}
+		if beyond {
+			args = append(args, "-beyond-limits")
+		}
+		out.Reset()
+		if err := grantName(args, env, &out, now); err != nil {
+			t.Fatal(err)
+		}
+		parseGrantOutput(t, out.String(), registerLink)
+		if strings.Contains(out.String(), "limits of the account and the device") != beyond {
+			t.Fatalf("beyond limits %v: %q", beyond, out.String())
+		}
+		if got := beyondGrants(t, db); got != beyond {
+			t.Fatalf("beyond limits %v: stored %v", beyond, got)
+		}
+	}
 	for _, c := range []struct {
 		args []string
 		env  func(string) string

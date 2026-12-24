@@ -10,9 +10,13 @@ What happens to an address after it is registered: a change to another address, 
 
 ## Changing an address
 
-A person can take another address on any domain of the office, or at another office, and keep the mailbox: devices, prekeys, waiting letters, blocks, settings and everything counted for or against them (PROTOCOL.md, sections 6.8 and 6.9). How many changes one account gets is set by `-address-changes`, and those to a new name on a domain the person hosts here, counted apart, by `-own-domain-changes` ([Configuration](configuration.md#registration-and-names)).
+A person can take another address on any domain of the office, or at another office, and keep the mailbox: devices, prekeys, waiting letters, blocks, settings and everything counted for or against them (PROTOCOL.md, sections 6.8 and 6.9). How many changes one account gets at once is set by `-address-changes`, and those to a new name on a domain the person hosts here, counted apart, by `-own-domain-changes` ([Configuration](configuration.md#registration-and-names)); more come back by steps ([Limits](limits.md#what-a-person-has-and-when-more-comes-back)).
 
 The office keeps all of that under the first address the person had here, so a change moves only what says where letters go. `internal/store/change.go` lists each table and `internal/office/person.go` each counter in memory.
+
+The devices of an address that was closed because its domain passed to another owner may change it too. They look up its last record, which nobody else is told, and the change counts for nothing ([Hosted domains](hosted-domains.md#suspension-and-takeover)).
+
+A person who moved to another office may take back an address they left here, with a registration ([Registration](registration.md#coming-back-to-an-address-left-here)).
 
 The address left stays the person's for good and answers `410 address-moved` with a signed pointer, or, if they hide it, exactly as a closed address does. The log names no address.
 
@@ -20,7 +24,9 @@ The address left stays the person's for good and answers `410 address-moved` wit
 
 A deletion waits `-deletion-days`. Every other device of the owner hears of it at once and can cancel it, so a few minutes with an unlocked phone destroy nothing.
 
-After that it leaves only the hashes that keep the names from being issued again and the numbers of addresses and changes per account. The log names no address.
+After that it leaves only the hashes that keep the names from being issued again and, for a year at most, the times under the keyed hash of the account that say when its place and its changes come back ([Data](data.md#what-the-limits-keep)). The log names no address.
+
+The answer to the request says when the place of the address comes back to the account (`place_at`): with the deletion for the first 3 of a year, later for more or for a reported address ([Limits](limits.md#what-a-person-has-and-when-more-comes-back)).
 
 ## Rebinding an address
 

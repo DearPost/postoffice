@@ -4,6 +4,7 @@ What the data directory holds, what to back up and what never to back up, how up
 
 - [The data directory](#the-data-directory)
 - [Backups](#backups)
+- [What the limits keep](#what-the-limits-keep)
 - [Upgrades](#upgrades)
 - [Going back to an older release](#going-back-to-an-older-release)
 - [Restoring](#restoring)
@@ -22,6 +23,20 @@ The data directory (`-data`) holds `domain.key`, `registration.key`, `vrf.key`, 
 | `issued-names` | Together with the database, and as often as you like: it only grows, by 64 bytes a name, and any copy of it is good. |
 
 Without `registration.key` the office no longer recognises the accounts addresses were registered with, and a new `vrf.key` needs a new generation of the key transparency log ([Key transparency](key-transparency.md#keys-and-files)).
+
+## What the limits keep
+
+The limits of an account ([Limits](limits.md#what-a-person-has-and-when-more-comes-back)) come back, so the database keeps when something was used, under the keyed hash of the Apple or Google account, and forgets it once it counts for nothing:
+
+| Table | What | How long |
+|---|---|---|
+| `reg_address_accounts` | The account each person registered with, and which limit the address counts against. | While the person has an address here or left one here. |
+| `reg_places_freed` | For each address deleted or left for another office: when, and when its place comes back. Not which address. | 365 days. |
+| `address_deletions` | For a deletion that waits: when it was asked for, when it happens and when the place comes back. | Until it happens or is cancelled. |
+| `address_changes` | For each change to a new name: when, whether to a name on a domain the person hosted, and when the next ones come. Not the names. For a person without an account, under their first address here. | 365 days. |
+| `reg_name_grants` | For an open grant of a name: whether it passes the limits. | Until it is used or expires. |
+
+Backups hold these tables, so a restored office goes on counting.
 
 ## Backups
 
@@ -48,9 +63,11 @@ The office creates `postoffice.db` at its first start and migrates it at every s
 | `0600` | Old email |
 | `0700` | Prekey order |
 | `0800` | Domain keys of other post offices |
-| `0900` | Changing and deleting addresses |
+| `0900` | Changing and deleting addresses, and their limits |
 
 The office refuses to start on a database with a migration it does not know, which a newer version wrote, or with one that differs from its own: it never reads tables it does not understand.
+
+`0902_limits_come_back` replaces the numbers of addresses and changes ever used, which only grew, by the tables [above](#what-the-limits-keep). Nobody loses anything by it: places of addresses deleted before it count as returned, changes made before it as long past, and a deletion that waits gives its place back when it happens.
 
 Upgrades change the database in place, and the cache migrations cannot be undone. Before an upgrade, stop the office and keep a plain copy of `postoffice.db`, which is complete only while the office is stopped.
 

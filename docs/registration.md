@@ -9,6 +9,7 @@ Who can get an address on the post office, and how: the registration modes, the 
 - [Attested registration](#attested-registration)
   - [Accounts and devices](#accounts-and-devices)
   - [Refused names](#refused-names)
+  - [Coming back to an address left here](#coming-back-to-an-address-left-here)
   - [Late and repeated requests](#late-and-repeated-requests)
 - [App Attest key policies](#app-attest-key-policies)
 
@@ -20,7 +21,7 @@ Who can get an address on your post office is the first thing to decide. `attest
 
 | Mode | Who registers | What you need |
 |---|---|---|
-| `attested` (default) | Anyone with the app on a real device, signed in with Apple or Google, at most 3 addresses per account. The mode for a public post office. | The ids of the app ([App checks](configuration.md#app-checks)), see below. |
+| `attested` (default) | Anyone with the app on a real device, signed in with Apple or Google, at most 3 addresses in use per account ([Limits](limits.md#what-a-person-has-and-when-more-comes-back)). The mode for a public post office. | The ids of the app ([App checks](configuration.md#app-checks)), see below. |
 | `closed` | Only a person you let in with a grant of their address ([Granting an address](#granting-an-address)), without a sign-in or an app check: you vouch for them. People who have an address keep it and all it does. | Nothing. |
 | `open` | Anyone who reaches the office, without an app check or an account. | Only for tests, and for a short time to register addresses yourself. |
 
@@ -53,7 +54,13 @@ Only a registration of exactly that address that carries the code passes the res
 
 A closed office takes a registration only with such a code, once, before it expires, and needs no account and no app check for it: you vouch for the person. Without a code, or with a used, expired or wrong one, the office answers `403 forbidden` as to everyone, whatever the address, and before it checks any signature.
 
-Everything else still applies: the public name rules, the reserved file and issued names (except for the name granted), and the account, device and refusal limits. The one exception to the public name rules is a service name the operator grants themselves, as above. Names of mail operations and service addresses, test and example names, the project's names and slurs are never granted. Addresses on domains hosted for their owners are given out by their owners, not by grants.
+With `-beyond-limits` the registration also passes the limits of the account and the device, and uses neither: for a person whose case the limits did not foresee, who wrote to you. The sign-in and the app check stay, and the address never holds a place.
+
+```bash
+postoffice grant-name -beyond-limits anna@example.org -for 24h
+```
+
+Everything else still applies: the public name rules, the reserved file and issued names (except for the name granted), and, without `-beyond-limits`, the account, device and refusal limits. The one exception to the public name rules is a service name the operator grants themselves, as above. Names of mail operations and service addresses, test and example names, the project's names and slurs are never granted. Addresses on domains hosted for their owners are given out by their owners, not by grants.
 
 ### How the command works
 
@@ -70,9 +77,11 @@ Only the app the office is set up for can register, on a real device (App Attest
 
 ### Accounts and devices
 
-The office keeps only a keyed hash of the account and counts the addresses ever issued to it (3 by default). The account limit is exact.
+The office keeps only a keyed hash of the account and counts the addresses it has in use (3 by default) and the places of deleted ones that have not come back yet. [Limits](limits.md#what-a-person-has-and-when-more-comes-back) says when they do. The account limit is exact. Addresses on a domain the account hosts here have a limit of their own, 10, and do not count for the device.
 
-An optional per-device limit uses DeviceCheck and Play device recall bits and learns nothing about the person. A device is counted only once its address is created.
+A refusal carries the time from which the same request passes, `until`. `account-limit` without it means that addresses in use hold every place: the person deletes one, or registers at another post office.
+
+An optional per-device limit uses DeviceCheck and Play device recall bits and learns nothing about the person. A device is counted only once its address is created. Its registrations count for a month (`-device-window`): Apple and Google tell only the month of the last one, which is read as its first day, so a device waits until about the end of that month, 31 days at most.
 
 - Device recall is open only to eligible apps and is not evaluated for every device. Android devices without it are limited by the account limit, device integrity and recent device activity, and counted only in aggregate (`Office.RegistrationStats`, logged hourly).
 - The DeviceCheck token is bound into the App Attest client data, so a token from another device cannot be swapped in.
@@ -84,6 +93,12 @@ The device limit is a bound, not an exact count. At most 2 registrations per net
 Until a request is signed in and attested, the only name it can be refused is one a public rule reserves (`409 name-reserved`). A request for an issued name, a look-alike of one, a name listed in the reserved file and a free name get the same answers. After that, the first three get one answer, `409 name-taken`, with the same status, body and headers after the same work.
 
 An account refused 20 names within a day gets `429 rate-limited` for every name until the day is over, so it cannot sweep a list of names.
+
+### Coming back to an address left here
+
+A person who moved to another post office may take back an address they left here with a registration of exactly that address, under the identity key it was left with (PROTOCOL.md, section 6.8). It needs the sign-in and the app check like any other, takes a place of the account and counts for the device, but asks nothing about the name: only that key could sign it. The versions of the address and its history in the key transparency log go on. The settings start anew.
+
+While the office still keeps the devices of an address left, for 7 days, it registers no other address for them: `409 conflict`. The person takes the one they left back, and changes it here if they want another.
 
 ### Late and repeated requests
 

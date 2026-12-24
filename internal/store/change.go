@@ -419,21 +419,11 @@ func (s *Store) ChangeAddress(ctx context.Context, c AddressChange, now time.Tim
 		if err := s.ktRecordAdded(ctx, tx, c.To, c.Version, c.Record, now); err != nil {
 			return err
 		}
-		for _, q := range []struct {
-			sql  string
-			args []any
-		}{
-			{`UPDATE devices SET address = ? WHERE address = ?`, []any{c.To, c.Address}},
-			{`UPDATE items SET address = ? WHERE kind IN ` + itemKinds + ` AND address = ?`, []any{c.To, c.Address}},
-			{`UPDATE item_pending SET address = ? WHERE kind IN ` + itemKinds + ` AND address = ?`, []any{c.To, c.Address}},
-			{`DELETE FROM address_settings WHERE address IN (?, ?)`, []any{c.Address, c.To}},
-			{`UPDATE OR REPLACE reg_rebinds SET address = ? WHERE address = ?`, []any{c.To, c.Address}},
-			// A push handle goes on working for the domain it was issued to.
-			{`UPDATE push_handles SET domain = ? WHERE domain = '' AND device_id IN (SELECT device_id FROM devices WHERE address = ?)`, []any{domainOf(c.Address), c.To}},
-		} {
-			if _, err := tx.ExecContext(ctx, q.sql, q.args...); err != nil {
-				return err
-			}
+		if err := w.moveMailbox(c.Address, c.To); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM address_settings WHERE address IN (?, ?)`, c.Address, c.To); err != nil {
+			return err
 		}
 		if c.Settings != nil {
 			if err := putSettingsTx(ctx, tx, c.To, *c.Settings); err != nil {
@@ -442,6 +432,27 @@ func (s *Store) ChangeAddress(ctx context.Context, c AddressChange, now time.Tim
 		}
 		return w.putNotice(c.Notice, c.To, c.Devices)
 	})
+}
+
+// moveMailbox gives an address the devices of the one its person leaves or
+// left, with what waits for them.
+func (w *wtx) moveMailbox(from, to string) error {
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`UPDATE devices SET address = ? WHERE address = ?`, []any{to, from}},
+		{`UPDATE items SET address = ? WHERE kind IN ` + itemKinds + ` AND address = ?`, []any{to, from}},
+		{`UPDATE item_pending SET address = ? WHERE kind IN ` + itemKinds + ` AND address = ?`, []any{to, from}},
+		{`UPDATE OR REPLACE reg_rebinds SET address = ? WHERE address = ?`, []any{to, from}},
+		// A push handle goes on working for the domain it was issued to.
+		{`UPDATE push_handles SET domain = ? WHERE domain = '' AND device_id IN (SELECT device_id FROM devices WHERE address = ?)`, []any{domainOf(from), to}},
+	} {
+		if _, err := w.tx.ExecContext(w.ctx, q.sql, q.args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // hostsDomain reports whether the served claim of a hosted domain is the

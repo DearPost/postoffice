@@ -477,8 +477,8 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 	// and a closed office verifies nothing at all. The prekeys were stored
 	// with the address and are not added again, so a replay cannot bring
 	// back one-time prekeys already handed out.
-	stored, _, err := o.store.Record(ctx, rec.Address)
-	exists := err == nil
+	row, err := o.store.Address(ctx, rec.Address)
+	stored, exists := row.Record, err == nil
 	switch {
 	case err != nil && !errors.Is(err, store.ErrNotFound):
 		return dearpost.AddressRecord{}, internalError(o, err)
@@ -503,29 +503,32 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 	// key can sign such a request, so no one else learns that the address
 	// exists. For a missing address the request's record stands in for the
 	// stored one, so the work is the same either way.
-	if cur, mine := o.alreadyYours(stored, exists, rec, encoded); mine {
+	cur, mine := o.alreadyYours(stored, exists, rec, encoded)
+	if mine {
 		return cur, nil
 	}
 	_, domain := dearpost.SplitAddress(rec.Address)
 	own := o.isOwnDomain(domain)
-	switch {
-	case !own && !o.isHosted(domain):
+	if !own && !o.isHosted(domain) {
 		return dearpost.AddressRecord{}, refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, "domain is not served here")
+	}
+	// Somebody who moved to another post office may come back to an address
+	// they left here. Whoever holds another key gets the answers of a new
+	// address, which say no more than that the name is taken.
+	if exists && row.Left() && cur.IdentityKey.Equal(rec.IdentityKey) {
+		if back, err := o.mayComeBack(ctx, row.Person, rec.IdentityKey, now); err != nil {
+			return dearpost.AddressRecord{}, internalError(o, err)
+		} else if back {
+			return o.comeBack(ctx, req, row.Person, cur, own, now)
+		}
+	}
+	switch {
 	case rec.Version != 1 || len(rec.Devices) != 1 || len(rec.Revoked) != 0 || rec.Rebind != nil:
 		return dearpost.AddressRecord{}, refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, "a new address starts with version 1 and one device")
 	}
 	dev := rec.Devices[0]
-	if dev.ActiveFrom > uint64(now.Add(dearpost.MaxClockSkew).Unix()) {
-		return dearpost.AddressRecord{}, refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, "first device must be active now")
-	}
-	// A request held up in transit must not create an address after the
-	// app gave up on it and dropped its keys: the name would be taken
-	// forever and the account would lose a place. The app makes active_from
-	// when it builds the request, so a request whose active_from is older
-	// than a challenge lives, plus the clock skew, is refused.
-	if int64(dev.ActiveFrom) < now.Add(-dearpost.MaxRegisterAge).Unix() {
-		// With the office's time, for the app's next active_from.
-		return dearpost.AddressRecord{}, &apiError{status: http.StatusForbidden, code: dearpost.ErrCodeRequestExpired, msg: "the request is too old; build it again", time: now}
+	if e := firstDevice(dev, now); e != nil {
+		return dearpost.AddressRecord{}, e
 	}
 	keys, err := o.checkFirstPrekeys(req.Prekeys, dev)
 	if err != nil {
@@ -646,20 +649,9 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 	}
 
 	// Apple and Google may have taken their time, and the store may keep
-	// the request waiting. A request must never create an address after a
-	// copy of it was told request-expired, so it goes on only with
-	// lateAgeMargin left before it is too old, and the address must be
-	// stored within o.registerWrite, well inside that margin; otherwise
-	// nothing is stored and the app tries again. Within the margin a copy
-	// that went on before may still be storing the address, so the request
-	// is told request-expired, which is final, only once it is too old: no
-	// copy is storing it then. Until then it is told to come back.
-	if later := o.cfg.Now(); int64(dev.ActiveFrom) < later.Add(-dearpost.MaxRegisterAge+lateAgeMargin).Unix() {
-		expires := time.Unix(int64(dev.ActiveFrom), 0).Add(dearpost.MaxRegisterAge)
-		if !later.Before(expires) {
-			return dearpost.AddressRecord{}, &apiError{status: http.StatusForbidden, code: dearpost.ErrCodeRequestExpired, msg: "the request is too old; build it again", time: later}
-		}
-		return dearpost.AddressRecord{}, &apiError{status: http.StatusServiceUnavailable, code: dearpost.ErrCodeUnavailable, msg: "send the request again later", retry: expires.Sub(later) + time.Second}
+	// the request waiting.
+	if e := o.stillInTime(dev); e != nil {
+		return dearpost.AddressRecord{}, e
 	}
 	if o.beforeStore != nil {
 		o.beforeStore(rec.Address)
@@ -697,6 +689,50 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 		o.countDevice(ctx, p, count)
 	}
 	return rec, nil
+}
+
+// firstDevice checks the time of the device a request brings: it is active
+// now, and the request is not late.
+//
+// A request held up in transit must not create an address after the app
+// gave up on it and dropped its keys: the name would be taken forever and
+// the account would lose a place. The app makes active_from when it builds
+// the request, so a request whose active_from is older than a challenge
+// lives, plus the clock skew, is refused.
+func firstDevice(dev dearpost.DeviceCertificate, now time.Time) *apiError {
+	if dev.ActiveFrom > uint64(now.Add(dearpost.MaxClockSkew).Unix()) {
+		return refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, "first device must be active now")
+	}
+	if int64(dev.ActiveFrom) < now.Add(-dearpost.MaxRegisterAge).Unix() {
+		return requestExpired(now)
+	}
+	return nil
+}
+
+// requestExpired carries the office's time, for the app's next active_from.
+func requestExpired(now time.Time) *apiError {
+	return &apiError{status: http.StatusForbidden, code: dearpost.ErrCodeRequestExpired, msg: "the request is too old; build it again", time: now}
+}
+
+// stillInTime checks the time of a request again before it is stored. A
+// request must never create an address after a copy of it was told
+// request-expired, so it goes on only with lateAgeMargin left before it is
+// too old, and the address must be stored within o.registerWrite, well
+// inside that margin; otherwise nothing is stored and the app tries again.
+// Within the margin a copy that went on before may still be storing the
+// address, so the request is told request-expired, which is final, only
+// once it is too old: no copy is storing it then. Until then it is told to
+// come back.
+func (o *Office) stillInTime(dev dearpost.DeviceCertificate) *apiError {
+	now := o.cfg.Now()
+	if int64(dev.ActiveFrom) >= now.Add(-dearpost.MaxRegisterAge+lateAgeMargin).Unix() {
+		return nil
+	}
+	expires := time.Unix(int64(dev.ActiveFrom), 0).Add(dearpost.MaxRegisterAge)
+	if !now.Before(expires) {
+		return requestExpired(now)
+	}
+	return &apiError{status: http.StatusServiceUnavailable, code: dearpost.ErrCodeUnavailable, msg: "send the request again later", retry: expires.Sub(now) + time.Second}
 }
 
 // alreadyYours reports whether the stored record of an address (exists)
@@ -920,6 +956,10 @@ func (o *Office) registrationError(err error) *apiError {
 		return storeLimit(dearpost.ErrCodeAccountLimit, err)
 	case errors.Is(err, store.ErrGrant):
 		return refuse(http.StatusForbidden, dearpost.ErrCodeForbidden, "no valid grant for this address")
+	case errors.Is(err, store.ErrDeviceInUse):
+		// Of somebody else, or of an address its person left here less than
+		// a week ago: they may come back to that one (comeback.go).
+		return refuse(http.StatusConflict, dearpost.ErrCodeConflict, "device id in use")
 	case errors.Is(err, store.ErrDomainFull):
 		return refuse(http.StatusForbidden, dearpost.ErrCodeForbidden, "the domain has no room for more addresses")
 	}

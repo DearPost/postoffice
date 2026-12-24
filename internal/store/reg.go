@@ -284,7 +284,7 @@ func (s *Store) Register(ctx context.Context, r Registration, now time.Time) err
 		if err := s.ktRecordAdded(ctx, tx, r.Address, 1, r.Record, now); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO devices(device_id, address) VALUES (?, ?)`, r.DeviceID, r.Address); err != nil {
+		if err := registerDevice(ctx, tx, r.DeviceID, r.Address); err != nil {
 			return err
 		}
 		return addPrekeysTx(ctx, tx, r.Prekeys, r.MaxOneTime)

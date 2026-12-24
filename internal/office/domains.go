@@ -256,10 +256,29 @@ func (o *Office) domainStatus(d store.HostedDomain) dearpost.DomainStatus {
 	return st
 }
 
-// ownerStatus is domainStatus with, for a suspended domain, since when
-// another owner's records check out for it.
+// ownerStatus is domainStatus with what depends on other people: for a
+// served or suspended domain whether anybody else has an address on it, for
+// a suspended one since when another owner's records check out for it, and
+// for a claim that waits whether the domain has no owner any more.
+//
+// The last is told only to somebody with an address on the domain, whom
+// store.OtherClaim calls its heir, and then from the first answer on,
+// whatever the claim's records say: waiting until they are right would tell
+// the claimant when a check found them.
 func (o *Office) ownerStatus(ctx context.Context, d store.HostedDomain) dearpost.DomainStatus {
 	st := o.domainStatus(d)
+	if d.State == store.DomainPending {
+		other, err := o.store.OtherClaim(ctx, d.Domain, d.Owner)
+		if err != nil {
+			o.log.Warn("the other claim of a domain", "err", err)
+		}
+		st.Ownerless = other.State == store.DomainOwnerless
+		return st
+	}
+	var err error
+	if st.Others, err = o.store.OthersOnDomain(ctx, d.Domain, d.Owner); err != nil {
+		o.log.Warn("the addresses on a domain", "err", err)
+	}
 	if d.State == store.DomainSuspended {
 		t, err := o.store.TakeoverSince(ctx, d.Domain, d.Owner)
 		if err != nil {

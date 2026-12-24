@@ -318,6 +318,126 @@ func TestHeirOfASuspendedDomain(t *testing.T) {
 	}
 }
 
+// TestOthersOnADomain: the status tells the owner of a domain whether
+// somebody else has an address in use on it, and nobody else.
+func TestOthersOnADomain(t *testing.T) {
+	w, p, owner, st := hostedWorld(t)
+	ctx := context.Background()
+	a := w.offices["a.test"]
+	others := func(want bool, when string) {
+		t.Helper()
+		s, err := owner.DomainStatus(ctx, testHostedName)
+		if err != nil || s.Others != want || s.Ownerless {
+			t.Fatalf("%s: %+v %v", when, s, err)
+		}
+	}
+	others(false, "nobody is on the domain")
+	carol, dan := onDomain(t, w, p, owner, "carol"), onDomain(t, w, p, owner, "dan")
+	others(true, "two people are")
+	bob, err := w.register("bob@a.test", p.ios(w.clk, "bob-apple"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, err := bob.AddDomain(ctx, testHostedName); err != nil || s.Others {
+		t.Fatalf("a claim that waits: %+v %v", s, err)
+	}
+
+	mustMove(t, carol, "carol@a.test", client.ChangeOptions{}) // left her address there
+	others(true, "one of them left")
+	if _, err := dan.DeleteAddress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	others(true, "the other's deletion waits")
+	w.clk.Advance(dearpost.DeletionDelay + time.Minute)
+	a.Sweep(ctx)
+	others(false, "nobody is any more")
+
+	// The owner's own address there is not somebody else's.
+	g, err := owner.GrantAddress(ctx, "holder@"+testHostedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustMove(t, owner, "holder@"+testHostedName, client.ChangeOptions{Grant: g.Grant})
+	others(false, "only the owner is")
+	onDomain(t, w, p, owner, "erin")
+	p.dns.clear(st)
+	checkHours(w, a, 5*24)
+	if a.isHosted(testHostedName) {
+		t.Fatal("still served")
+	}
+	others(true, "a suspended domain")
+}
+
+// TestOwnerlessStatus: a claim tells somebody with an address on the domain
+// that its owner is gone, from the first answer on, and nobody else.
+func TestOwnerlessStatus(t *testing.T) {
+	w, p, owner, st := hostedWorld(t)
+	ctx := context.Background()
+	a := w.offices["a.test"]
+	carol := onDomain(t, w, p, owner, "carol")
+	onDomain(t, w, p, owner, "dan")
+	bob, err := w.register("bob@a.test", p.ios(w.clk, "bob-apple"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := map[*client.Client]dearpost.DomainStatus{}
+	for _, c := range []*client.Client{carol, bob} {
+		if claims[c], err = c.AddDomain(ctx, testHostedName); err != nil || claims[c].Ownerless {
+			t.Fatalf("while the domain has an owner: %+v %v", claims[c], err)
+		}
+	}
+	ownerless := func(c *client.Client, want bool, when string) {
+		t.Helper()
+		s, err := c.DomainStatus(ctx, testHostedName)
+		if err != nil || s.State != dearpost.DomainPending || s.Ownerless != want || s.Others {
+			t.Fatalf("%s: %+v %v", when, s, err)
+		}
+	}
+	if _, err := owner.DeleteAddress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ownerless(carol, false, "the owner's deletion waits")
+	w.clk.Advance(dearpost.DeletionDelay - time.Hour)
+	// The claims are made anew: one without records ends after a week.
+	for _, c := range []*client.Client{carol, bob} {
+		if err := c.RemoveDomain(ctx, testHostedName); err != nil {
+			t.Fatal(err)
+		}
+		if claims[c], err = c.AddDomain(ctx, testHostedName); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.clk.Advance(time.Hour + time.Minute)
+	a.Sweep(ctx)
+	ownerless(carol, true, "without records of hers")
+	ownerless(bob, false, "a stranger")
+
+	// Nothing changes with the checks that find the records, and the
+	// stranger is not told with records of theirs either.
+	p.dns.set(claims[carol])
+	p.dns.set(claims[bob])
+	for range 7 {
+		checkHours(w, a, 10)
+		ownerless(carol, true, "while the checks pass")
+		ownerless(bob, false, "a stranger whose records are in place")
+	}
+	checkHours(w, a, 20)
+	if s, err := carol.DomainStatus(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive || s.Ownerless || !s.Others {
+		t.Fatalf("once it passed: %+v %v", s, err)
+	}
+
+	// A suspended domain that has an owner is not one without.
+	p.dns.clear(st)
+	p.dns.clear(claims[carol])
+	checkHours(w, a, 5*24)
+	if a.isHosted(testHostedName) {
+		t.Fatal("still served")
+	}
+	if s, err := bob.AddDomain(ctx, testHostedName); err != nil || s.Problem != problemTakeoverWait || s.Ownerless {
+		t.Fatalf("a claim of a domain whose owner is there: %+v %v", s, err)
+	}
+}
+
 // TestDomainNobodyIsOn: once nobody has an address on a domain without an
 // owner, anybody can claim it like a new one.
 func TestDomainNobodyIsOn(t *testing.T) {

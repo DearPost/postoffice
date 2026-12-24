@@ -98,6 +98,15 @@ func (s *Store) HandOverDomain(ctx context.Context, domain, owner, to string, al
 	})
 }
 
+// OthersOnDomain reports whether anybody but the owner of a claim has an
+// address in use on the domain that the owner gave out.
+func (s *Store) OthersOnDomain(ctx context.Context, domain, owner string) (bool, error) {
+	var others bool
+	err := s.rdb.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM reg_hosted_addresses h JOIN addresses a ON a.address = h.address
+		WHERE h.domain = ?1 AND h.owner = ?2 AND h.closed = 0 AND a.left_at = 0 AND COALESCE(NULLIF(a.person, ''), a.address) != ?2)`, domain, owner).Scan(&others)
+	return others, err
+}
+
 // putDomainAlerts stores alerts about a hosted domain for their devices.
 func (w *wtx) putDomainAlerts(alerts []Alert) error {
 	for _, a := range alerts {

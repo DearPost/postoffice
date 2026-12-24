@@ -55,9 +55,10 @@ type Stats struct {
 	// budget of their registrable domain (UnprovenRefused), and found
 	// invalid by the push service (UnprovenInvalid).
 	UnprovenRefused, UnprovenInvalid atomic.Int64
-	// Notices a person could see, sent, and those above the bound of
-	// allowNotice, sent as ordinary signals.
-	Notices, NoticesHeld atomic.Int64
+	// Notices a person could see, sent, and those sent as ordinary signals:
+	// above the bound of allowNotice, or asked for by a post office that
+	// the directory does not list.
+	Notices, NoticesHeld, NoticesUnlisted atomic.Int64
 }
 
 type sender struct {
@@ -144,8 +145,8 @@ const (
 // noticesPer is how many notices of each kind a person sees from one post
 // office on one device within noticeWindow. A post office that keeps to the
 // protocol stays below: one letters notice per absence, and security
-// notices only for what warns of the person's address. Any post office may
-// use the gateway, also one that runs changed code.
+// notices only for what warns of the person's address. A listed one could
+// run changed code all the same.
 var noticesPer = map[string]int{dearpost.NoticeLetters: 1, dearpost.NoticeSecurity: 3}
 
 func newSender(now func() time.Time, providers map[string]Provider, concurrency, share int, slotWait, window time.Duration, maxWindows, maxDead int, stats *Stats, log *slog.Logger) *sender {
@@ -224,11 +225,11 @@ var (
 )
 
 // allowNotice decides whether the push to t shows notice, the one a post
-// office asked for. If so it sets t.Notice and returns a function that
-// takes the notice back, for a push that did not go out. Otherwise the push
-// is an ordinary one: a kind this gateway does not know, an Apple app
-// without the texts, letters on Android, where the app needs no text, or
-// more notices than noticesPer.
+// office of the directory asked for (Gateway.noticeOf). If so it sets
+// t.Notice and returns a function that takes the notice back, for a push
+// that did not go out. Otherwise the push is an ordinary one: a kind this
+// gateway does not know, an Apple app without the texts, letters on Android,
+// where the app needs no text, or more notices than noticesPer.
 func (s *sender) allowNotice(office string, tk [16]byte, t *Target, notice string, now time.Time) (undo func()) {
 	undo = func() {}
 	n := noticesPer[notice]

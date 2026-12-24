@@ -56,8 +56,9 @@ const (
 // Their texts are in the app (loc-key), in the person's language. The push
 // carries nothing: not who wrote, how many letters wait, or for which
 // address. Only an app that says it has the texts gets them (Target.Texts),
-// only its post office asks for them, and the gateway bounds how many a
-// person sees (sender.allowNotice), since any post office may use it.
+// only its post office asks for them, one that the directory lists
+// (Gateway.noticeOf), and the gateway bounds how many a person sees
+// (sender.allowNotice).
 type apnsPush struct {
 	pushType string
 	priority string

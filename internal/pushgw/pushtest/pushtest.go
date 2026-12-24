@@ -1,6 +1,6 @@
-// Package pushtest has fake Apple and Google push services for tests. They
-// check every request the way Apple and Google document it and record what
-// arrived.
+// Package pushtest has fake Apple and Google push services for tests, and a
+// post office directory. The push services check every request the way Apple
+// and Google document it and record what arrived.
 package pushtest
 
 import (

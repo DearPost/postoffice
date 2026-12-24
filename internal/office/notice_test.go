@@ -94,6 +94,45 @@ func TestLetterWaitedADay(t *testing.T) {
 	}
 }
 
+// People with an address on a domain of their own get the notices of the
+// post office that hosts it: it signs for the domain with its own key, the
+// one the directory lists, although the directory does not name the domain.
+func TestNoticeOnAHostedDomain(t *testing.T) {
+	pw := newPushWorld(t, "a.test", "b.test")
+	ctx := context.Background()
+	owner := pw.stocked("holder@a.test")
+	st, err := owner.AddDomain(ctx, testHostedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw.dns.set(st)
+	if st, err = owner.VerifyDomain(ctx, testHostedName); err != nil || st.State != dearpost.DomainActive {
+		t.Fatalf("%+v: %v", st, err)
+	}
+	g, err := owner.GrantAddress(ctx, "carol@"+testHostedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	carol, err := pw.register("carol@"+testHostedName, nil, g.Grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := carol.UploadPrekeys(ctx, 40, false); err != nil {
+		t.Fatal(err)
+	}
+	tok := pw.withNotices(carol)
+	send(t, pw.stocked("bob@b.test"), "carol@"+testHostedName, "Dear Carol.")
+	pw.after(0)
+	pw.after(24*time.Hour + time.Second)
+	pw.wantShown("after a day", tok, "", letters)
+	// The gateway was asked in the name of the hosted domain.
+	pw.descMu.Lock()
+	defer pw.descMu.Unlock()
+	if !slices.ContainsFunc(pw.calls, func(h http.Header) bool { return h.Get(dearpost.HeaderOffice) == testHostedName }) {
+		t.Fatal("no request signed for the hosted domain")
+	}
+}
+
 // A stranger cannot make a phone show more than the one notice, whoever
 // else writes; nor can somebody the person blocked, once they did.
 func TestStrangersAndNotices(t *testing.T) {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,8 @@ import (
 	"time"
 
 	"github.com/DearPost/postoffice/internal/pushgw"
+	"github.com/DearPost/postoffice/internal/pushgw/pushtest"
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 func TestPublicAddr(t *testing.T) {
@@ -122,6 +125,50 @@ func TestCheckBursts(t *testing.T) {
 	}
 	if err := checkBursts(720_000, 23); err == nil || !strings.HasPrefix(err.Error(), "-new-offices-per-domain ") {
 		t.Fatalf("23 new offices an hour: %v", err)
+	}
+}
+
+// Without both flags no post office can show a notice, and the gateway says
+// so once; half of them, or a file without keys, stops it.
+func TestOpenDirectory(t *testing.T) {
+	var log bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&log, nil))
+	ctx, data := context.Background(), t.TempDir()
+	if d, err := openDirectory(ctx, "", "", data, logger); err != nil || d != nil {
+		t.Fatalf("no flags: %v %v", d, err)
+	}
+	if n := strings.Count(log.String(), "no post office directory is set"); n != 1 {
+		t.Fatalf("said %d times:\n%s", n, log.String())
+	}
+	dir := pushtest.NewDirectory(t)
+	keys := ""
+	for i, k := range dir.Keys {
+		keys += fmt.Sprintf("test-%d %s\n", i, dearpost.B64(dearpost.MustMarshal(k)))
+	}
+	file := filepath.Join(t.TempDir(), "keys.txt")
+	if err := os.WriteFile(file, []byte(keys), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][2]string{{dir.URL, ""}, {"", file}, {dir.URL, file + ".missing"}, {dir.URL, os.DevNull}} {
+		if _, err := openDirectory(ctx, c[0], c[1], data, logger); err == nil {
+			t.Fatalf("started with %q", c)
+		}
+	}
+	// The newest one is kept with the gateway's other files.
+	office, err := dearpost.NewSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir.Publish(time.Now(), pushtest.Listed{Domain: "main.example", Key: office.Public()})
+	if _, err := openDirectory(ctx, dir.URL, file, data, logger); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := os.ReadFile(filepath.Join(data, "directory.cbor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, err := dearpost.AcceptDirectory(kept, dir.Keys, time.Now(), nil); err != nil || d.Offices[0].Domains[0] != "main.example" {
+		t.Fatalf("kept %+v: %v", d, err)
 	}
 }
 

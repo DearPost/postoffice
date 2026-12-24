@@ -1,9 +1,9 @@
 // Command pushgateway runs a DearPost push gateway (PROTOCOL.md, section
 // 11): post offices hand it opaque handles, it wakes the devices behind
 // them through Apple Push Notification service and Firebase Cloud
-// Messaging with empty pushes, and shows a person two fixed notices. Only
-// the holder of an app's APNs key and FCM service account can run its
-// gateway.
+// Messaging with empty pushes, and for the post offices of the directory
+// shows a person two fixed notices. Only the holder of an app's APNs key and
+// FCM service account can run its gateway.
 package main
 
 import (
@@ -29,6 +29,7 @@ import (
 
 	"github.com/DearPost/postoffice/internal/office"
 	"github.com/DearPost/postoffice/internal/pushgw"
+	"github.com/DearPost/protocol/go/client"
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
@@ -105,6 +106,8 @@ func main() {
 		maxOffices   = flag.Int("max-offices", envInt("DEARPOST_PUSH_MAX_OFFICES", 20_000), "post office keys kept; one used in the last 30 days is never evicted for a new one")
 		maxPerDomain = flag.Int("max-offices-per-domain", envInt("DEARPOST_PUSH_MAX_OFFICES_PER_DOMAIN", 64), "post office keys kept for the subdomains of one registrable domain")
 		direct       = flag.Bool("direct", env("DEARPOST_PUSH_DIRECT", "") == "1", "the gateway is reached without a reverse proxy, so connection addresses are the clients' own")
+		dirURL       = flag.String("directory-url", env("DEARPOST_PUSH_DIRECTORY_URL", ""), "where the post office directory is fetched, e.g. "+dearpost.DirectoryURL+", with -directory-keys: only a post office it lists can show a person a notice. Without it none can")
+		dirKeys      = flag.String("directory-keys", env("DEARPOST_PUSH_DIRECTORY_KEYS", ""), "file with the public keys that sign the directory, directory/keys.txt of the protocol repository")
 		blocked      = flag.String("blocked-offices", env("DEARPOST_PUSH_BLOCKED_OFFICES", ""), "comma-separated domains whose post offices are refused, with their subdomains")
 		lookupsNew   = flag.Int("lookups-new", envInt("DEARPOST_PUSH_LOOKUPS_NEW", 24), "first-time post office lookups at once")
 		lookupsKnown = flag.Int("lookups-known", envInt("DEARPOST_PUSH_LOOKUPS_KNOWN", 64), "lookups of known post offices at once (refreshes, descriptors that ended), apart from first-time ones")
@@ -210,6 +213,13 @@ func main() {
 		defer officeDB.Close()
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	directory, err := openDirectory(ctx, *dirURL, *dirKeys, *dataDir, log)
+	if err != nil {
+		fail("post office directory", "err", err)
+	}
+
 	// The gateway keeps only the keys of post offices (pushgw); the
 	// resolver's own cache just absorbs a burst.
 	resolver := &office.Resolver{
@@ -241,6 +251,7 @@ func main() {
 		ClientIPHeader:             *clientHeader,
 		TrustedProxies:             trusted,
 		BlockedOffices:             splitList(*blocked),
+		Directory:                  directory,
 		NewOfficeLookups:           *lookupsNew,
 		KnownOfficeLookups:         *lookupsKnown,
 		RefetchLookups:             *lookupsAgain,
@@ -259,8 +270,6 @@ func main() {
 		fail("start", "err", err)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	ran := make(chan struct{})
 	go func() {
 		gw.Run(ctx)
@@ -351,6 +360,25 @@ func main() {
 	if err := gw.SaveOffices(); err != nil {
 		log.Error("saving known post offices", "err", err)
 	}
+}
+
+// openDirectory returns the post office directory, kept as directory.cbor in
+// dataDir, or nil if none is set. One flag without the other is a mistake,
+// and so is a key file that cannot be read: the gateway does not start,
+// rather than drop the notices of every post office unnoticed.
+func openDirectory(ctx context.Context, url, keysFile, dataDir string, log *slog.Logger) (*pushgw.Directory, error) {
+	switch {
+	case url == "" && keysFile == "":
+		log.Warn("no post office directory is set (-directory-url and -directory-keys): no post office can show a notice, not even a security warning to an app that is closed; they wake apps as usual")
+		return nil, nil
+	case url == "" || keysFile == "":
+		return nil, errors.New("-directory-url and -directory-keys go together")
+	}
+	keys, err := client.ReadDirectoryKeys(keysFile)
+	if err != nil {
+		return nil, err
+	}
+	return pushgw.OpenDirectory(ctx, pushgw.DirectoryConfig{URL: url, Keys: keys, File: filepath.Join(dataDir, "directory.cbor"), Logger: log})
 }
 
 // openOfficeStore opens offices.db. It is a cache of public keys, so a file

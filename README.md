@@ -15,7 +15,7 @@ This repository also has the push gateway, a separate program that wakes devices
 - Puts every version of every address record into a public key transparency log, and can witness the logs of other post offices.
 - Lets people register from the app on a real device, signed in with Apple or Google, or with a one-time grant from the operator.
 - Hosts domains for their owners with a TXT and an SRV record.
-- Wakes devices that are not connected with an empty push through a push gateway, and lets a person know when a letter waited a day or a security warning 25 minutes without an app that fetched it.
+- Wakes devices that are not connected with an empty push through a push gateway, and lets a person know when a letter waited a day or a security warning 25 minutes without an app that fetched it (the gateway of the DearPost apps shows this for the post offices of the directory).
 - Accepts ordinary email for compatibility, over LMTP from a front mail server or over its own SMTP receiver, and seals it at once.
 
 ## Requirements

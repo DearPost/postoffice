@@ -163,6 +163,10 @@ type Config struct {
 	// BlockedOffices are refused outright, with their subdomains: a
 	// registrable domain blocks all its post offices.
 	BlockedOffices []string
+
+	// Directory lists the post offices that can show a person a notice.
+	// nil: none can, and what they ask for goes out as an ordinary signal.
+	Directory *Directory
 }
 
 // Gateway is a push gateway.
@@ -604,8 +608,14 @@ func defaultNonceQuota(cfg Config) int {
 }
 
 // Run cleans the in-memory tables, saves the keys of known post offices
-// every minute and logs counters until ctx is done.
+// every minute, looks at the post office directory and logs counters until
+// ctx is done.
 func (g *Gateway) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	if g.cfg.Directory != nil {
+		wg.Go(func() { g.cfg.Directory.run(ctx) })
+	}
 	cleanup := time.NewTicker(time.Minute)
 	defer cleanup.Stop()
 	report := time.NewTicker(10 * time.Minute)
@@ -625,6 +635,7 @@ func (g *Gateway) Run(ctx context.Context) {
 				"sent", g.Stats.Sent.Swap(0), "gone", g.Stats.Gone.Swap(0), "later", g.Stats.Later.Swap(0),
 				"failed", g.Stats.Failed.Swap(0), "busy", g.Stats.Busy.Swap(0), "unserved", g.Stats.Unserved.Swap(0),
 				"notices", g.Stats.Notices.Swap(0), "notices_held", g.Stats.NoticesHeld.Swap(0),
+				"notices_unlisted", g.Stats.NoticesUnlisted.Swap(0),
 				"sig_checks", g.Stats.SigChecks.Swap(0),
 				"unproven_refused", g.Stats.UnprovenRefused.Swap(0), "unproven_invalid", g.Stats.UnprovenInvalid.Swap(0),
 				"other_master", g.Stats.OtherMaster.Swap(0),
@@ -817,9 +828,10 @@ func (o *office) trustKey() string {
 
 // office is an authenticated request of a post office.
 type office struct {
-	domain      string // as signed
-	dom         dom    // the key of its limits
-	established bool   // the registrable domain (or name) has been known for long
+	domain      string                   // as signed
+	key         dearpost.HybridPublicKey // the one its signature verified with
+	dom         dom                      // the key of its limits
+	established bool                     // the registrable domain (or name) has been known for long
 	body        []byte
 	nonce       []byte
 }
@@ -1232,7 +1244,7 @@ func (g *Gateway) authenticated(w http.ResponseWriter, p *dearpost.ParsedRequest
 		w.Header().Set(dearpost.HeaderTicket, g.keys.issueTicket(domain, now))
 	}
 	d := domOf(domain)
-	return &office{domain: domain, dom: d, established: g.offices.established(d, now), nonce: p.Nonce}
+	return &office{domain: domain, key: key, dom: d, established: g.offices.established(d, now), nonce: p.Nonce}
 }
 
 // errBadSignature: the post office exists, but the request does not
@@ -1408,6 +1420,7 @@ func (g *Gateway) handleSignal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	notice := g.noticeOf(o, req)
 	ctx, cancel := context.WithTimeout(r.Context(), signalDeadline)
 	defer cancel()
 	defer g.sending.add(o.dom, min(handlesInFlight, len(req.Handles)))()
@@ -1417,7 +1430,7 @@ func (g *Gateway) handleSignal(w http.ResponseWriter, r *http.Request) {
 	for range min(handlesInFlight, len(req.Handles)) {
 		wg.Go(func() {
 			for i := range next {
-				results[i] = g.signalOne(ctx, o, req.Handles[i], req.Notice)
+				results[i] = g.signalOne(ctx, o, req.Handles[i], notice)
 			}
 		})
 	}
@@ -1427,6 +1440,19 @@ func (g *Gateway) handleSignal(w http.ResponseWriter, r *http.Request) {
 	close(next)
 	wg.Wait()
 	writeCBOR(w, http.StatusOK, dearpost.SignalResponse{Results: results})
+}
+
+// noticeOf returns the notice that a request of o can show, "" for none. Any
+// post office may wake its people's apps, but what a person sees comes in
+// the name of the app, so only a post office of the directory can ask for
+// it. For any other the signal is an ordinary one, and the answer does not
+// say so. What a listed one may show is bounded by sender.allowNotice.
+func (g *Gateway) noticeOf(o *office, req dearpost.SignalRequest) string {
+	if req.Notice == "" || g.cfg.Directory.lists(o.key) {
+		return req.Notice
+	}
+	g.Stats.NoticesUnlisted.Add(int64(len(req.Handles)))
+	return ""
 }
 
 func (g *Gateway) signalOne(ctx context.Context, o *office, h []byte, notice string) dearpost.SignalResult {

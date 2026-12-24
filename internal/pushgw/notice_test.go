@@ -35,6 +35,7 @@ func withTexts(t dearpost.PushToken) dearpost.PushToken {
 func TestNoticeOnlyForAppsWithTexts(t *testing.T) {
 	x := newGWTest(t, nil)
 	o := x.office("main.example")
+	x.list(o)
 	old := x.mustRegister(o, apnsToken)
 	tok := withTexts(apnsToken)
 	tok.Token = []byte("another device 32 bytes long....")
@@ -72,6 +73,7 @@ func TestNoticeOnlyForAppsWithTexts(t *testing.T) {
 func TestNoticesAreBounded(t *testing.T) {
 	x := newGWTest(t, nil)
 	o, b := x.office("main.example"), x.office("example.org")
+	x.list(o, b)
 	h := x.mustRegister(o, withTexts(apnsToken))
 	start := x.clk.Now()
 	seen := map[string]int{}
@@ -112,6 +114,7 @@ func TestNoticesAreBounded(t *testing.T) {
 func TestNoticeThatDidNotGoOut(t *testing.T) {
 	x := newGWTest(t, nil)
 	o := x.office("main.example")
+	x.list(o)
 	h := x.mustRegister(o, withTexts(apnsToken))
 	if r := x.notice(o, "", h); r[0].Status != dearpost.SignalSent {
 		t.Fatal(r)
@@ -147,6 +150,7 @@ func TestOldOfficeNewGateway(t *testing.T) {
 	}
 	x := newGWTest(t, nil)
 	o := x.office("main.example")
+	x.list(o)
 	h := x.mustRegister(o, withTexts(apnsToken))
 	var out dearpost.SignalResponse
 	if status, e := x.call(o, "/v0/signal", map[string]any{"handles": [][]byte{h}}, &out); status != http.StatusOK || out.Results[0].Status != dearpost.SignalSent {

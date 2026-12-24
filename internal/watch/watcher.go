@@ -107,7 +107,7 @@ func New(cfg *Config, log *slog.Logger) (*Watcher, error) {
 		}
 	}
 	if cfg.Directory.URL != "" {
-		if w.keys, err = readDirectoryKeys(cfg.Directory.Keys); err != nil {
+		if w.keys, err = client.ReadDirectoryKeys(cfg.Directory.Keys); err != nil {
 			return nil, err
 		}
 		w.dir.load(filepath.Join(cfg.StateDir, directoryFile), w.keys)

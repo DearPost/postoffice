@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -38,6 +39,7 @@ type pushWorld struct {
 	pinned dearpost.HybridPublicKey
 	apns   *pushtest.APNs
 	fcm    *pushtest.FCM
+	dns    *fakeDNS // of domains hosted for their owners
 
 	descMu      sync.Mutex
 	descHold    chan struct{} // if set, descriptor requests wait for it to close
@@ -46,11 +48,13 @@ type pushWorld struct {
 	calls       []http.Header // headers of the signed requests, in order
 }
 
+// newPushWorld starts the post offices of domains, all listed in the
+// directory the gateway goes by. The first one can host testHostedName.
 func newPushWorld(t *testing.T, domains ...string) *pushWorld {
 	t.Helper()
 	w := &world{t: t, clk: &clock{t: time.Now()}, offices: map[string]*testOffice{}}
 	w.clk.moved = w.closeDueEpochs
-	pw := &pushWorld{world: w, apns: pushtest.NewAPNs(t), fcm: pushtest.NewFCM(t)}
+	pw := &pushWorld{world: w, apns: pushtest.NewAPNs(t), fcm: pushtest.NewFCM(t), dns: newFakeDNS()}
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	pw.gwSrv = httptest.NewUnstartedServer(nil)
@@ -62,6 +66,9 @@ func newPushWorld(t *testing.T, domains ...string) *pushWorld {
 		srvs[d] = srv
 		peers[d] = "http://" + srv.Listener.Addr().String()
 	}
+	// Others find the hosted domain there, as through its SRV record.
+	peers[testHostedName] = peers[domains[0]]
+	var listed []pushtest.Listed
 	for _, d := range domains {
 		o, err := New(Config{
 			Domains:      []string{d},
@@ -71,6 +78,8 @@ func newPushWorld(t *testing.T, domains ...string) *pushWorld {
 			Registration: RegistrationOpen,
 			PushGateways: []string{pw.gwURL},
 			Peers:        peers,
+			DNS:          pw.dns,
+			LookupDNS:    pw.dns,
 			Now:          w.clk.Now,
 			Logger:       discard,
 			noFullFsync:  true,
@@ -78,6 +87,7 @@ func newPushWorld(t *testing.T, domains ...string) *pushWorld {
 		if err != nil {
 			t.Fatal(err)
 		}
+		listed = append(listed, pushtest.Listed{Domain: d, Key: o.DomainKey()})
 		o.registerLimit = newNetLimiter(1e6, 1000, 1e6, 1000, 1e6)
 		o.challengeLimit = newNarrowLimiter(1e6, 1000, 1e6)
 		srvs[d].Config.Handler = o.Handler()
@@ -110,11 +120,18 @@ func newPushWorld(t *testing.T, domains ...string) *pushWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dir := pushtest.NewDirectory(t)
+	dir.Publish(w.clk.Now(), listed...)
+	directory, err := pushgw.OpenDirectory(context.Background(), pushgw.DirectoryConfig{URL: dir.URL, Keys: dir.Keys, File: filepath.Join(t.TempDir(), "directory.cbor"), Now: w.clk.Now, Logger: discard})
+	if err != nil {
+		t.Fatal(err)
+	}
 	gw, err := pushgw.New(pushgw.Config{
 		URL:       pw.gwURL,
 		Keys:      keys,
 		Resolver:  &Resolver{Client: &http.Client{Timeout: 10 * time.Second}, Overrides: peers, CacheFor: time.Hour, Now: w.clk.Now},
 		Providers: map[string]pushgw.Provider{dearpost.PushPlatformAPNs: apns, dearpost.PushPlatformFCM: fcm},
+		Directory: directory,
 		Now:       w.clk.Now,
 		Logger:    discard,
 	})

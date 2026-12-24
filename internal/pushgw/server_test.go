@@ -438,17 +438,27 @@ func TestGatewayWindowIsPerOffice(t *testing.T) {
 	}
 }
 
+// A post office reaches only the devices that registered with it: a handle
+// opens for no other one, whatever it asks for and although the directory
+// lists both.
 func TestGatewayHandleBoundToOffice(t *testing.T) {
 	x := newGWTest(t, nil)
 	a := x.office("main.example")
 	b := x.office("example.org")
-	ha := x.mustRegister(a, apnsToken)
-	// Office b got hold of a's handle: it is dead for b.
-	if r := x.signal(b, ha); r[0].Status != dearpost.SignalGone {
-		t.Fatalf("foreign handle: %+v", r)
+	x.list(a, b)
+	ha, fa := x.mustRegister(a, withTexts(apnsToken)), x.mustRegister(a, fcmToken)
+	// Office b got hold of a's handles: they are dead for b.
+	for _, notice := range []string{"", dearpost.NoticeLetters, dearpost.NoticeSecurity} {
+		if r := x.notice(b, notice, ha, fa); r[0].Status != dearpost.SignalGone || r[1].Status != dearpost.SignalGone {
+			t.Fatalf("foreign handles, notice %q: %+v", notice, r)
+		}
 	}
-	if x.apns.count() != 0 {
+	if x.apns.count() != 0 || x.fcm.count() != 0 {
 		t.Fatal("pushed for a foreign handle")
+	}
+	// Its own post office still reaches both.
+	if r := x.notice(a, dearpost.NoticeSecurity, ha, fa); r[0].Status != dearpost.SignalSent || r[1].Status != dearpost.SignalSent {
+		t.Fatalf("own handles: %+v", r)
 	}
 	// Garbage and expired handles are dead too.
 	junk := bytes.Repeat([]byte{1}, HandleSize)

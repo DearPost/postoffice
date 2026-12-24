@@ -125,6 +125,8 @@ See [Hosted domains](hosted-domains.md).
 
 Only the gateway of the DearPost apps can wake them. With `none`, an app learns of a letter only when it runs: on an iPhone mostly when its owner opens it. The [post office directory](https://github.com/DearPost/protocol/blob/main/directory/README.md#what-a-post-office-needs) lists only post offices that name a gateway.
 
+Every post office can wake the apps of its people through that gateway. The two [notices](push-gateway.md#notices) a person sees on a closed app, that letters have waited for a day and that there is a security warning, are shown only for a post office the directory lists, also on the domains it hosts for their owners.
+
 What the gateway learns of your post office and its people is on [Push signals](push-gateway.md#what-the-gateway-learns): that a device of your domain is to be woken and when, never an address, a sender or a letter.
 
 ## Old email

@@ -6,6 +6,7 @@ How the post office wakes devices that are not connected, and how to run the pus
 - [Notices](#notices)
 - [What the gateway learns](#what-the-gateway-learns)
 - [The push gateway](#the-push-gateway)
+- [Who can show a notice](#who-can-show-a-notice)
 - [Starting the gateway](#starting-the-gateway)
 - [Flags](#flags)
 - [Behind a reverse proxy](#behind-a-reverse-proxy)
@@ -36,7 +37,7 @@ iOS delivers no background push to an app that its owner swiped away. Two signal
 
 The due time, and the mark that a notice was given, are kept on the waiting item and leave with it: the office keeps nothing about when a person was last here. An index finds what is due, at most 100 items at a time. Right before each attempt the office checks that the notice is still true. A blocked sender's letter causes none, and no sender can see that a notice was given.
 
-A post office without a gateway gives no notices.
+The gateway shows a notice only for a post office that the [post office directory](https://github.com/DearPost/protocol/blob/main/directory/README.md) lists, also on the domains it hosts for their owners. An office outside the directory asks all the same: its signal then wakes the app once more, without anything a person sees. A post office without a gateway gives no notices.
 
 ## What the gateway learns
 
@@ -49,7 +50,17 @@ It stores no table of devices ([below](#the-push-gateway)). Apple and Google see
 
 Only the publisher of an app can push to it, so each app has a push gateway that any post office can use (PROTOCOL.md, section 11). The gateway keeps no table of devices: the handle it issues is the push token encrypted to itself and bound to the post office domain.
 
-On disk it keeps its two secrets and the public domain keys of the post offices it has served (`offices.db`), so a restart needs no lookups. Everything else is in memory and bounded: rate limits, replay nonces and, under keyed hashes, the last push and the last notices per post office and device and the tokens Apple or Google reported as gone.
+On disk it keeps its two secrets and the public domain keys of the post offices it has served (`offices.db`), so a restart needs no lookups. Everything else is in memory and bounded: rate limits, replay nonces and, under keyed hashes, the last push and the last notices per post office and device and the tokens Apple or Google reported as gone. With `-directory-url` it also keeps the newest post office directory (`directory.cbor`).
+
+## Who can show a notice
+
+Any post office can have the gateway wake the apps of its own people with an empty push. A [notice](#notices) is something a person sees in the name of the app, so the gateway shows it only for a post office that the directory lists (PROTOCOL.md, section 11.5). For any other, the signal goes out as an ordinary push, on Android with normal priority. The answer does not tell the post office which it was; the log counts such notices as `notices_unlisted`.
+
+- The gateway compares the domain key that verified the request with the `domain_key_fingerprint` of each entry. So a domain hosted for its owner has the notices of the post office that hosts it, and whoever takes over a listed domain name without its key has none.
+- It asks for the directory at the start and then about once an hour, with a conditional GET. A post office taken off the list loses its notices then.
+- It accepts a directory as the apps do: signed by two of the keys in `-directory-keys`, not expired, and newer than the one it has.
+- The newest one it accepted counts until a newer one replaces it, also after it expired, while the server does not answer and after a restart. A failed fetch is logged at most once an hour.
+- Without the two flags no post office can show a notice, not even your own, and the gateway says so at the start. So it is while it has not fetched its first directory; it then tries again every minute.
 
 ## Starting the gateway
 
@@ -60,7 +71,8 @@ go build ./cmd/pushgateway
 ./pushgateway -init -keys ./push-keys   # prints the public key to pin in the apps
 ./pushgateway -url https://push.example.org -keys ./push-keys -client-ip-header X-Real-IP -trusted-proxies 127.0.0.1 \
   -apns-key AuthKey_ABC123DEFG.p8 -apns-key-id ABC123DEFG -apns-team-id TEAM123456 -apns-topics app.example.ios \
-  -fcm-credentials service-account.json -fcm-apps app.example.android
+  -fcm-credentials service-account.json -fcm-apps app.example.android \
+  -directory-url https://dearpost.org/directory/v0.1.cbor -directory-keys ../protocol/directory/keys.txt
 ```
 
 A normal start never creates keys and fails if either file is missing: a new master secret would make every handle that post offices hold dead, and a new signing key would not match the key the apps pin. Restore lost files from the backup. The start log shows the fingerprint of the signing key; the full key is also in the descriptor at `/v0/descriptor`.
@@ -78,11 +90,12 @@ Every flag except `-init` can also be set with an environment variable, for exam
 | `-acme` | Serve HTTPS on :443 with Let's Encrypt for the `-url` host instead. |
 | `-init` | Create `gateway.key` and `handles.key` in `-keys`, print the public key, and exit. Never overwrites a secret: refuses if both files exist, and finishes an `-init` that a crash stopped between writing the two. |
 | `-keys` | Directory with `gateway.key` (signing key; apps pin its public key) and `handles.key` (master secret of all handles and sealing keys). Back up both; every instance behind one URL needs the same two files. |
-| `-data` | Directory for `offices.db`, the keys of known post offices (default: the `-keys` directory). Give each gateway process its own: a second process on the same directory refuses to start. The file is a cache of public keys: if SQLite finds it damaged, it is moved aside as `offices.db.broken-<time>` and a new one started. Any other error, such as a missing permission, is logged with what to check, and the gateway runs with the keys in memory only, looking post offices up again as their requests come; the file is left as it is. |
+| `-data` | Directory for `offices.db`, the keys of known post offices, and `directory.cbor`, the [post office directory](#who-can-show-a-notice) (default: the `-keys` directory). Give each gateway process its own: a second process on the same directory refuses to start. `offices.db` is a cache of public keys: if SQLite finds it damaged, it is moved aside as `offices.db.broken-<time>` and a new one started. Any other error, such as a missing permission, is logged with what to check, and the gateway runs with the keys in memory only, looking post offices up again as their requests come; the file is left as it is. |
 | `-apns-key`, `-apns-key-id`, `-apns-team-id` | The APNs token signing key (.p8), its key id and the team id. |
 | `-apns-topics` | Bundle ids of the iOS and macOS apps, comma-separated. |
 | `-apns-sandbox` | Also accept development builds. |
 | `-fcm-credentials`, `-fcm-apps` | The Firebase service account key file and the Android package names. |
+| `-directory-url`, `-directory-keys` | Where the post office directory is fetched, and the file with the public keys that sign it: `directory/keys.txt` of the protocol repository. Set both or neither; without them [no post office can show a notice](#who-can-show-a-notice). The directory is public, but only its signatures make it count, so a mirror serves as well. |
 | `-window` | At most one push to a device per post office within this time (default 20 minutes). |
 | `-send-concurrency` | Sends at once to each push service (default 256). |
 | `-office-signals-per-hour`, `-office-registrations-per-hour`, `-office-requests`, `-office-register-requests`, `-office-nonce-quota`, `-office-requests-per-hour` | Limits per registrable domain of a post office (see [Limits per post office](push-gateway-limits.md#limits-per-post-office)). `-office-requests-per-hour` is at least 120, so that each name under a private suffix gets a quarter of its burst, a thirtieth of it. |

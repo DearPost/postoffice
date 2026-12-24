@@ -100,9 +100,11 @@ docker run -v dearpost:/var/lib/dearpost -p 127.0.0.1:8080:8080 dearpost/postoff
 docker build -f postoffice/Dockerfile.pushgateway -t dearpost/pushgateway .
 docker volume create dearpost-push
 docker run --rm -v dearpost-push:/var/lib/dearpost-push dearpost/pushgateway -init
-docker run -v dearpost-push:/var/lib/dearpost-push -v ./secrets:/secrets:ro -p 127.0.0.1:8080:8080 dearpost/pushgateway \
+docker run -v dearpost-push:/var/lib/dearpost-push -v ./secrets:/secrets:ro -v ./protocol/directory/keys.txt:/directory-keys.txt:ro \
+  -p 127.0.0.1:8080:8080 dearpost/pushgateway \
   -url https://push.example.org -client-ip-header X-Real-IP -trusted-proxies 172.17.0.1 \
-  -apns-key /secrets/AuthKey.p8 -apns-key-id ABC123DEFG -apns-team-id TEAM123456 -apns-topics app.example.ios
+  -apns-key /secrets/AuthKey.p8 -apns-key-id ABC123DEFG -apns-team-id TEAM123456 -apns-topics app.example.ios \
+  -directory-url https://dearpost.org/directory/v0.1.cbor -directory-keys /directory-keys.txt
 ```
 
 Both ports are published on the loopback address only, for a reverse proxy on the same host; clients must not reach the office or the gateway around the proxy. A container sees the proxy's requests coming from the gateway address of its Docker network, 172.17.0.1 on the default bridge, which `-trusted-proxy` names; with `--network host` it is 127.0.0.1.

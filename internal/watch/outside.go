@@ -463,32 +463,3 @@ func (w *Watcher) fetchDirectory(ctx context.Context, now time.Time) string {
 	}
 	return ""
 }
-
-// readDirectoryKeys reads the keys that sign the directory: a name and the
-// key in base64 on each line.
-func readDirectoryKeys(path string) ([]dearpost.HybridPublicKey, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var keys []dearpost.HybridPublicKey
-	for line := range strings.Lines(string(data)) {
-		f := strings.Fields(line)
-		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
-			continue
-		}
-		raw, err := dearpost.FromB64(f[len(f)-1])
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
-		var k dearpost.HybridPublicKey
-		if err := dearpost.Unmarshal(raw, &k); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
-		}
-		keys = append(keys, k)
-	}
-	if len(keys) == 0 {
-		return nil, fmt.Errorf("%s: no keys", path)
-	}
-	return keys, nil
-}

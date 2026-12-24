@@ -94,6 +94,7 @@ var steppedRoutes = map[string]bool{
 	"POST /v0/domains":                              true,
 	"POST /v0/domains/{domain}/verify":              true,
 	"POST /v0/domains/{domain}/grants":              true,
+	"POST /v0/domains/{domain}/hand-over":           true,
 	"POST /v0/domains/{domain}/remove":              true,
 	"POST /v0/move":                                 true,
 	"POST " + dearpost.PathAddressChange:            true,

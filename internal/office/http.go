@@ -33,6 +33,7 @@ func (o *Office) Handler() http.Handler {
 	mux.HandleFunc("GET /v0/domains/{domain}", o.handleDomainStatus)
 	mux.HandleFunc("POST /v0/domains/{domain}/verify", o.handleVerifyDomain)
 	mux.HandleFunc("POST /v0/domains/{domain}/grants", o.handleGrant)
+	mux.HandleFunc("POST /v0/domains/{domain}/hand-over", o.handleHandOver)
 	mux.HandleFunc("POST /v0/domains/{domain}/remove", o.handleRemoveDomain)
 	mux.HandleFunc("POST "+dearpost.PathAddressChange, o.handleChange)
 	mux.HandleFunc("POST "+dearpost.PathAddressDelete, o.handleDelete)
@@ -456,7 +457,7 @@ type deviceAuth struct {
 	// office's clock with MaxClockSkew for the device's (section 6.5).
 	waiting bool
 	// closed is when the address was closed (PROTOCOL.md, section 5.3);
-	// deviceAllowed refuses such a device all but a move pointer.
+	// deviceAllowed refuses such a device all but what allowedClosed lists.
 	closed time.Time
 	// away is set for a device of a person who moved to another post
 	// office (section 6.8): it takes what still waits for it, and little
@@ -556,8 +557,8 @@ func (o *Office) verifyDevice(ctx context.Context, p *dearpost.ParsedRequestAuth
 }
 
 // deviceAllowed answers a device that may not make this request: one of a
-// closed address (410 address-closed; only POST /v0/move is left to it),
-// and one that is not active yet, on hold during a rebind or waiting for
+// closed address (410 address-closed for all but allowedClosed), and one
+// that is not active yet, on hold during a rebind or waiting for
 // its active_from, which may only prepare itself (allowedInactive).
 func (o *Office) deviceAllowed(w http.ResponseWriter, r *http.Request, a *deviceAuth) bool {
 	if !o.refuseClosed(w, r, a) || !o.refuseAway(w, r, a) {
@@ -614,13 +615,24 @@ func (o *Office) requireDevice(w http.ResponseWriter, r *http.Request, body []by
 }
 
 // refuseClosed answers 410 address-closed to a device of a closed address,
-// for anything but leaving a move pointer.
+// for anything but what allowedClosed lists.
 func (o *Office) refuseClosed(w http.ResponseWriter, r *http.Request, a *deviceAuth) bool {
-	if !a.closed.IsZero() && !(r.Method == http.MethodPost && r.URL.Path == "/v0/move") {
-		writeErr(w, http.StatusGone, dearpost.ErrCodeAddressClosed, "the address is closed; only a move pointer may be left")
-		return false
+	if a.closed.IsZero() || allowedClosed(r, a) {
+		return true
 	}
-	return true
+	writeErr(w, http.StatusGone, dearpost.ErrCodeAddressClosed, "the address is closed; change to another one, or delete it")
+	return false
+}
+
+// allowedClosed lists what the devices of a closed address may still do
+// (section 5.3): say where its person went, change to another address, for
+// which they look up its last record, and delete it.
+func allowedClosed(r *http.Request, a *deviceAuth) bool {
+	switch r.Method + " " + r.URL.Path {
+	case "POST " + dearpost.PathMove, "POST " + dearpost.PathAddressChange, "POST " + dearpost.PathAddressDelete, "POST " + dearpost.PathDeletionCancel:
+		return true
+	}
+	return r.Method == http.MethodGet && r.URL.Path == "/v0/address/"+a.address
 }
 
 // refuseAway answers 410 address-moved, as to anyone who knows the

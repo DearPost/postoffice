@@ -43,6 +43,19 @@ import (
 // previous owner's addresses are then closed until the domain comes back
 // to them, if ever.
 //
+// A domain changes hands without that in two ways. Its owner may hand it
+// over to somebody with an address on it (handleHandOver). And a domain
+// whose owner deleted the address, which is served on without one, passes
+// to somebody with an address on it by the same run of checks as a
+// suspended one (store.DomainOwnerless). There the zone need not be signed:
+// every answer must be fresh, but it may be unvalidated. Whoever could
+// forge the answers of 13 checks at random times over 72 hours, as the
+// office's own walk from the root sees them, and also has an address there
+// that the last owner gave them, gains the right to give out new names on
+// the domain, which they could as well do at a post office of their own by
+// pointing the domain there. No address is closed, no letter is seen, and
+// nobody loses a domain.
+//
 // An answer that suspends a domain, brings a suspended one back, or moves
 // a claim toward taking it over must be what the zone's own servers serve
 // at that check, never an answer a cache kept from a lookup someone else
@@ -145,6 +158,7 @@ const (
 	problemUnsigned     = "the domain was served for another owner; it passes to you only if its zone is signed with DNSSEC and this post office can validate it"
 	problemCNAME        = "the TXT record name must not be a CNAME"
 	problemRestoreWait  = "your records are in place; the domain is served again once the post office's own check finds them"
+	problemUnfresh      = "the domain was served for another owner; it passes to you only if this post office can see for itself what the domain's name servers answer, which it is not set up to do"
 )
 
 // hostedSet is the in-memory set of active hosted domains.
@@ -304,10 +318,10 @@ func (o *Office) handleAddDomain(w http.ResponseWriter, r *http.Request) {
 		o.internal(w, err)
 		return
 	}
-	switch other.State {
-	case store.DomainActive:
+	switch {
+	case other.State == store.DomainActive:
 		claim.Problem = problemInUse
-	case store.DomainSuspended:
+	case mayPass(other.State):
 		claim.Problem = problemTakeoverWait
 		claim.NextCheck = now.Add(o.jitter(takeoverSlot - takeoverSlotMargin)).Unix()
 		claim.SlotAnchor = now.Add(-o.jitter(takeoverSlot)).Unix()
@@ -505,6 +519,77 @@ func (o *Office) handleRemoveDomain(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleHandOver gives a domain to somebody with an address on it. The
+// token and with it the DNS records stay valid, no address is closed, and
+// every device of both hears about it at once.
+func (o *Office) handleHandOver(w http.ResponseWriter, r *http.Request) {
+	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
+	if !ok {
+		return
+	}
+	hd, ok := o.ownedDomain(w, r, a)
+	if !ok {
+		return
+	}
+	var req dearpost.HandOverRequest
+	if !decode(w, body, &req) {
+		return
+	}
+	to, err := dearpost.NormalizeAddress(req.To)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "invalid address")
+		return
+	}
+	if _, domain := dearpost.SplitAddress(to); domain != hd.Domain {
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "the address is on another domain")
+		return
+	}
+	ctx, now := r.Context(), o.cfg.Now()
+	heir, err := o.personOf(ctx, to)
+	if err != nil {
+		o.internal(w, err)
+		return
+	}
+	var alerts []store.Alert
+	for _, person := range []string{a.person, heir} {
+		as, err := o.domainAlert(ctx, person, dearpost.DomainAlert{Domain: hd.Domain, Event: dearpost.DomainEventHandedOver, To: to}, now)
+		if err != nil {
+			o.internal(w, err)
+			return
+		}
+		alerts = append(alerts, as...)
+	}
+	anchor(r)
+	err = o.store.HandOverDomain(ctx, hd.Domain, a.person, to, alerts)
+	switch {
+	case errors.Is(err, store.ErrNotFound): // removed or handed over meanwhile
+		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoSuchDomain, "")
+		return
+	case errors.Is(err, store.ErrDomainPending):
+		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "the domain is not served yet")
+		return
+	case errors.Is(err, store.ErrNotOnDomain):
+		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "a domain can only be handed over to somebody else who has an address on it")
+		return
+	case errors.Is(err, store.ErrConflict):
+		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "a rebind of one of the addresses is on hold, or the new owner's address is about to be deleted")
+		return
+	case errors.Is(err, store.ErrCacheFull):
+		retryAfter(w, time.Minute) // no room even for the alerts
+		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeCacheFull, "")
+		return
+	case err != nil:
+		o.internal(w, err)
+		return
+	}
+	for _, al := range alerts {
+		o.hub.wakeAddress(al.Item.Address)
+	}
+	o.pokePush() // the store queued their wake-ups with the alerts
+	o.log.Info("a hosted domain was handed over")
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // ----- checks -----
 
 type checkResult struct {
@@ -522,6 +607,20 @@ type checkResult struct {
 // counts reports whether the result may count toward a suspension or a
 // takeover: it rests only on validated answers shown fresh.
 func (r checkResult) counts() bool { return r.fresh && r.authentic && !r.transient && !r.officeSide }
+
+// countsFor is counts for a check of a claim waiting for a domain held by
+// other: one whose owner is gone passes to somebody with an address on it
+// also on answers of an unsigned zone.
+func (r checkResult) countsFor(other string) bool {
+	r.authentic = r.authentic || other == store.DomainOwnerless
+	return r.counts()
+}
+
+// mayPass reports whether a domain held by a claim in this state may pass
+// to the claim that is checked, by takeoverRule.
+func mayPass(other string) bool {
+	return other == store.DomainSuspended || other == store.DomainOwnerless
+}
 
 // checkDNS looks up the TXT and SRV records of a claim. A check that may
 // count (counting) goes to the counting resolver if there is one, and only
@@ -701,12 +800,12 @@ func randomWithin(d time.Duration) time.Duration {
 // a domain is ever active or suspended. jitter returns a random duration
 // below its argument.
 //
-// While the other claim is suspended, the checks of this claim fall at
-// random times, one in each takeover slot, so the claimant cannot know
+// While the other claim is suspended, or is one without an owner that this
+// one may inherit (mayPass), the checks of this claim fall at random times, one in each takeover slot, so the claimant cannot know
 // when to have the records in place. The slots start at the claim's
 // SlotAnchor, a random time that nobody is shown, so neither the claimant
 // nor the owner learns them from when a check ran or a run began. The
-// domain passes to the claim once a check that counts (checkResult.counts)
+// domain passes to the claim once a check that counts (checkResult.countsFor)
 // has passed in every slot from the first of a run on, the first and the
 // last at least takeoverSpan apart; anything else, or a slot without a
 // check, starts again.
@@ -736,7 +835,7 @@ func holdProblem(before, after store.HostedDomain, res checkResult, other string
 	switch {
 	case res.officeSide, res.transient && after.Problem == before.Problem && after.State == before.State:
 		after.ProblemUntil = before.ProblemUntil
-	case res.ok && other == store.DomainSuspended && after.State == store.DomainPending && after.Problem == problemTakeoverWait &&
+	case res.ok && mayPass(other) && after.State == store.DomainPending && after.Problem == problemTakeoverWait &&
 		shownProblem(before, now) != problemTakeoverWait && shownProblem(before, now) != "":
 		after.Problem, after.ProblemUntil = before.Problem, before.ProblemUntil
 		if after.ProblemUntil == 0 {
@@ -754,7 +853,7 @@ func nextClaim(hd store.HostedDomain, res checkResult, other string, now time.Ti
 	// around is a random time from 3/4 to 5/4 of d from now.
 	around := func(d time.Duration) int64 { return at(d*3/4 + jitter(d/2)) }
 	pendingNext := func() int64 { return at(pendingRetry(now.Sub(time.Unix(hd.Created, 0)))) }
-	if other == store.DomainSuspended && hd.SlotAnchor == 0 {
+	if mayPass(other) && hd.SlotAnchor == 0 {
 		hd.SlotAnchor = now.Add(-jitter(takeoverSlot)).Unix()
 	}
 	anchor := time.Unix(hd.SlotAnchor, 0)
@@ -776,7 +875,7 @@ func nextClaim(hd store.HostedDomain, res checkResult, other string, now time.Ti
 			retry = neutralRetry(hd.Neutral, normalRecheck(hd, other, now))
 		}
 		hd.NextCheck = around(retry)
-		if other == store.DomainSuspended && hd.StreakChecks > 0 {
+		if mayPass(other) && hd.StreakChecks > 0 {
 			slotEnd := slotStart(firstSlot + hd.StreakChecks + 1)
 			end := slotEnd.Add(-domainRetryLate)
 			if left := end.Sub(now) - time.Minute; left > 0 && (!res.neutral || hd.Neutral <= domainSlotRetries) {
@@ -792,7 +891,7 @@ func nextClaim(hd store.HostedDomain, res checkResult, other string, now time.Ti
 	} else {
 		hd.Neutral = 0
 	}
-	if other != store.DomainSuspended || !res.ok || !res.counts() {
+	if !mayPass(other) || !res.ok || !res.countsFor(other) {
 		hd.StreakChecks, hd.StreakFirst = 0, 0
 	}
 	if res.txtSeen {
@@ -808,15 +907,18 @@ func nextClaim(hd store.HostedDomain, res checkResult, other string, now time.Ti
 		if other != store.DomainActive {
 			hd.Alive = now.Unix()
 		}
-		switch other {
-		case store.DomainActive:
+		switch {
+		case other == store.DomainActive:
 			hd.Problem, hd.NextCheck = problemInUse, pendingNext()
 			return hd
-		case store.DomainSuspended:
-			if !res.counts() {
+		case mayPass(other):
+			if !res.countsFor(other) {
 				// The zone is not signed, or the office has no counting
 				// resolver: the domain cannot pass on such answers.
 				hd.Problem, hd.NextCheck = problemUnsigned, at(jitter(takeoverSlot))
+				if other == store.DomainOwnerless {
+					hd.Problem = problemUnfresh
+				}
 				return hd
 			}
 			slot := slotIndex(anchor, now)
@@ -842,10 +944,10 @@ func nextClaim(hd store.HostedDomain, res checkResult, other string, now time.Ti
 		hd.LastVerified = now.Unix()
 		return hd
 	}
-	// While the claimant waits for a suspended domain, a lookup that failed
+	// While the claimant waits for the domain, a lookup that failed
 	// for now leaves the problem as it was: a changing problem would tell
 	// the claimant that a check ran.
-	quiet := other == store.DomainSuspended && hd.State == store.DomainPending && res.transient && hd.Problem != ""
+	quiet := mayPass(other) && hd.State == store.DomainPending && res.transient && hd.Problem != ""
 	if !quiet {
 		hd.Problem = res.problem
 	}
@@ -853,7 +955,7 @@ func nextClaim(hd store.HostedDomain, res checkResult, other string, now time.Ti
 	case store.DomainPending:
 		hd.NextCheck = pendingNext()
 		switch {
-		case other == store.DomainSuspended:
+		case mayPass(other):
 			hd.NextCheck = at(jitter(takeoverSlot))
 		case res.transient:
 			// The zone's servers did not answer: its checks back off up to
@@ -883,15 +985,15 @@ func nextClaim(hd store.HostedDomain, res checkResult, other string, now time.Ti
 
 // normalRecheck is how long a claim waits for its next check after one
 // that decided something: a day for a served domain, 6 hours for a
-// suspended one, a slot for a claim waiting for a suspended domain, and
-// pendingRetry for any other claim.
+// suspended one, a slot for a claim that waits for the domain to pass to
+// it, and pendingRetry for any other claim.
 func normalRecheck(hd store.HostedDomain, other string, now time.Time) time.Duration {
 	switch {
 	case hd.State == store.DomainActive:
 		return domainRecheckActive
 	case hd.State == store.DomainSuspended:
 		return domainRecheckSuspend
-	case other == store.DomainSuspended:
+	case mayPass(other):
 		return takeoverSlot
 	}
 	return pendingRetry(now.Sub(time.Unix(hd.Created, 0)))
@@ -964,7 +1066,10 @@ func (o *Office) checkAndSave(ctx context.Context, hd store.HostedDomain, schedu
 	}
 	if !scheduled && other.State != "" {
 		if hd.Problem == "" { // not checked yet
-			hd.Problem = map[string]string{store.DomainActive: problemInUse, store.DomainSuspended: problemTakeoverWait}[other.State]
+			hd.Problem = problemInUse
+			if mayPass(other.State) {
+				hd.Problem = problemTakeoverWait
+			}
 		}
 		return hd, nil
 	}
@@ -974,9 +1079,9 @@ func (o *Office) checkAndSave(ctx context.Context, hd store.HostedDomain, schedu
 		next = applyVerify(hd, o.checkDNS(ctx, hd, false, false), now, o.jitter)
 		save.FastRestore = next.State != hd.State
 	} else {
-		// The checks of a held domain and of the claims waiting for a
-		// suspended one may count; the others go to the lookup resolver.
-		counting := scheduled && (hd.State != store.DomainPending || other.State == store.DomainSuspended)
+		// The checks of a held domain and of the claims it may pass to may
+		// count; the others go to the lookup resolver.
+		counting := scheduled && (hd.State != store.DomainPending || mayPass(other.State))
 		next = applyCheck(hd, o.checkDNS(ctx, hd, counting, proven), other.State, now, o.jitter)
 		if !scheduled {
 			next.NextCheck = min(next.NextCheck, hd.NextCheck)
@@ -1056,16 +1161,21 @@ func (o *Office) domainAlerts(ctx context.Context, before store.HostedDomain, af
 	default:
 		return nil, nil
 	}
-	// The claim names its owner by the person (person.go); a domain whose
-	// owner deleted the address has nobody to tell.
-	rec, err := o.mailboxRecord(ctx, owner)
+	return o.domainAlert(ctx, owner, dearpost.DomainAlert{Domain: before.Domain, Event: event}, now)
+}
+
+// domainAlert returns alert for every active device of a person, or none if
+// there is nobody to tell. The claim names its owner by the person
+// (person.go); a domain whose owner deleted the address has none.
+func (o *Office) domainAlert(ctx context.Context, person string, alert dearpost.DomainAlert, now time.Time) ([]store.Alert, error) {
+	rec, err := o.mailboxRecord(ctx, person)
 	if noMailbox(err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if _, d := dearpost.SplitAddress(rec.Address); event == dearpost.DomainEventPassed && d == before.Domain {
+	if _, d := dearpost.SplitAddress(rec.Address); alert.Event == dearpost.DomainEventPassed && d == alert.Domain {
 		return nil, nil // the owner's own address is closed with the domain
 	}
 	var devices [][]byte
@@ -1075,13 +1185,12 @@ func (o *Office) domainAlerts(ctx context.Context, before store.HostedDomain, af
 	if len(devices) == 0 {
 		return nil, nil
 	}
-	id := make([]byte, 16)
-	if _, err := rand.Read(id); err != nil {
+	alert.ID, alert.At = make([]byte, 16), uint64(now.Unix())
+	if _, err := rand.Read(alert.ID); err != nil {
 		return nil, err
 	}
-	alert := dearpost.DomainAlert{ID: id, Domain: before.Domain, Event: event, At: uint64(now.Unix())}
 	return []store.Alert{{
-		Item:    store.Item{ID: id, Address: rec.Address, Expires: now.Add(dearpost.EnvelopeTTL).Unix(), Data: dearpost.MustMarshal(alert)},
+		Item:    store.Item{ID: alert.ID, Address: rec.Address, Expires: now.Add(dearpost.EnvelopeTTL).Unix(), Data: dearpost.MustMarshal(alert)},
 		Devices: devices,
 	}}, nil
 }

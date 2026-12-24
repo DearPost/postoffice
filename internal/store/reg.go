@@ -821,8 +821,8 @@ type DueDomain struct {
 	Account string
 	Kind    int // DueRestore to DueLookup
 	// Counting: a check that may count, of a held domain or of a claim
-	// waiting for a suspended one (Kind before DueLookup). The others go
-	// to the lookup resolver.
+	// waiting for a suspended or an ownerless one (Kind before DueLookup).
+	// The others go to the lookup resolver.
 	Counting bool
 }
 
@@ -836,8 +836,8 @@ const (
 	DueRestore = iota
 	// DueRun: a check of a claim in a run toward a takeover.
 	DueRun
-	// DueWaiting: a check of a claim waiting for a suspended domain that
-	// would start a run.
+	// DueWaiting: a check of a claim waiting for a suspended or an
+	// ownerless domain that would start a run.
 	DueWaiting
 	// DueHeld: a check of a domain served or suspended for its owner.
 	DueHeld
@@ -856,7 +856,7 @@ func (s *Store) DueDomains(ctx context.Context, now time.Time, limit, perAccount
 				SELECT *, (SELECT account FROM reg_address_accounts WHERE address = owner) AS account,
 					CASE
 						WHEN state = ? AND EXISTS (SELECT 1 FROM reg_domains x WHERE x.domain = d.domain AND x.owner != d.owner AND x.streak_checks > 0) THEN ?
-						WHEN state = ? AND NOT EXISTS (SELECT 1 FROM reg_domains x WHERE x.domain = d.domain AND x.owner != d.owner AND x.state = ?) THEN ?
+						WHEN state = ? AND NOT EXISTS (SELECT 1 FROM reg_domains x WHERE x.domain = d.domain AND x.owner != d.owner AND (x.state = ? OR `+heirSQL("d.owner")+`)) THEN ?
 						WHEN state != ? THEN ?
 						WHEN streak_checks > 0 THEN ?
 						ELSE ?
@@ -896,7 +896,7 @@ func (f scanFunc) Scan(dest ...any) error { return f(dest...) }
 // OtherClaim is another owner's active or suspended claim of a domain;
 // the zero value means there is none. There is at most one.
 type OtherClaim struct {
-	State string
+	State string // DomainActive, DomainSuspended, or DomainOwnerless for somebody who may inherit the domain
 	Owner string
 }
 
@@ -904,7 +904,8 @@ func otherClaimTx(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, domain, owner string) (OtherClaim, error) {
 	var c OtherClaim
-	err := q.QueryRowContext(ctx, `SELECT state, owner FROM reg_domains WHERE domain = ? AND owner != ? AND state != ?`, domain, owner, DomainPending).Scan(&c.State, &c.Owner)
+	err := q.QueryRowContext(ctx, `SELECT CASE WHEN `+heirSQL("?2")+` THEN ?4 ELSE x.state END, x.owner FROM reg_domains x WHERE x.domain = ?1 AND x.owner != ?2 AND x.state != ?3`,
+		domain, owner, DomainPending, DomainOwnerless).Scan(&c.State, &c.Owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return OtherClaim{}, nil
 	}
@@ -925,7 +926,7 @@ func (s *Store) TakeoverSince(ctx context.Context, domain, owner string) (int64,
 }
 
 // TakeoverRule is when a claim may take a domain from another owner whose
-// claim is suspended (PROTOCOL.md, section 5.3).
+// claim is suspended, or an ownerless one (PROTOCOL.md, section 5.3).
 type TakeoverRule struct {
 	Checks int           // validated successful checks in a row, at least
 	Span   time.Duration // from the first of them to now, at least
@@ -971,12 +972,13 @@ type DomainSave struct {
 // stores nothing and returns ErrStale, so a check made from an old
 // snapshot is dropped; ErrNotFound means the claim was removed. A claim
 // becomes active only if no other owner's claim is active
-// (ErrDomainInUse) and, if another owner's claim is suspended, only once
-// opt.Rule allows it (ErrTakeoverWait). When it becomes active, the other
-// claims are dropped, the addresses and grants other owners gave out on
-// the domain are closed or void, this owner's closed addresses are served
-// again, and the items waiting for the closed addresses expire now, so
-// their senders get returns.
+// (ErrDomainInUse) and, if another owner's claim is suspended or this owner
+// inherits the domain, only once opt.Rule allows it (ErrTakeoverWait). When
+// it becomes active, the other claims are dropped, the addresses and grants
+// other owners gave out on the domain are closed or void, this owner's
+// closed addresses are served again, and the items waiting for the closed
+// addresses expire now, so their senders get returns. The addresses on a
+// domain that is inherited stay open, and are the new owner's.
 func (s *Store) SaveDomain(ctx context.Context, d HostedDomain, opt DomainSave, now time.Time) (DomainChange, error) {
 	other := opt.Other
 	var ch DomainChange
@@ -1003,7 +1005,7 @@ func (s *Store) SaveDomain(ctx context.Context, d HostedDomain, opt DomainSave, 
 			switch other.State {
 			case DomainActive:
 				return ErrDomainInUse
-			case DomainSuspended:
+			case DomainSuspended, DomainOwnerless:
 				if !opt.Rule.Allows(d, now) {
 					return ErrTakeoverWait
 				}
@@ -1015,6 +1017,11 @@ func (s *Store) SaveDomain(ctx context.Context, d HostedDomain, opt DomainSave, 
 				}
 				if n > 0 {
 					return ErrTakeoverWait
+				}
+			}
+			if other.State == DomainOwnerless {
+				if _, err := tx.ExecContext(ctx, `UPDATE reg_hosted_addresses SET owner = ? WHERE domain = ? AND owner = ?`, d.Owner, d.Domain, other.Owner); err != nil {
+					return err
 				}
 			}
 			if ch, err = w.takeOverDomain(d.Domain, d.Owner, now); err != nil {
@@ -1035,6 +1042,13 @@ func (s *Store) SaveDomain(ctx context.Context, d HostedDomain, opt DomainSave, 
 				return err
 			}
 			for _, o := range owners {
+				// The checks of whoever may inherit the domain counted
+				// already, and go on.
+				if c, err := otherClaimTx(ctx, tx, d.Domain, o); err != nil {
+					return err
+				} else if c.State == DomainOwnerless {
+					continue
+				}
 				problem, next, anchor := opt.Waiting()
 				if _, err := tx.ExecContext(ctx, `UPDATE reg_domains SET problem = ?, next_check = ?, streak_checks = 0, streak_first = 0, slot_anchor = ?, neutral = 0,
 					problem_until = 0, rev = rev + 1 WHERE domain = ? AND owner = ?`, problem, next, anchor, d.Domain, o); err != nil {
@@ -1042,14 +1056,7 @@ func (s *Store) SaveDomain(ctx context.Context, d HostedDomain, opt DomainSave, 
 				}
 			}
 		}
-		for _, a := range opt.Alerts {
-			it := a.Item
-			it.Kind, it.Sender, it.Size = KindDomain, "", int64(len(it.Data))
-			if err := w.putAlert(it, a.Devices); err != nil {
-				return err
-			}
-		}
-		return nil
+		return w.putDomainAlerts(opt.Alerts)
 	})
 	if err != nil {
 		return DomainChange{}, err
@@ -1077,7 +1084,9 @@ func addressesTx(ctx context.Context, tx *sql.Tx, q string, args ...any) ([]stri
 // takeOverDomainTx makes domain owner's: other claims go, the addresses
 // other owners gave out on it are closed and their grants void, and
 // owner's own closed addresses are served again. Routine rechecks of an
-// active claim do not call it, so they leave other people's claims alone.
+// active claim do not call it, so they leave other people's claims alone; a
+// claim without an owner that is served again leaves them too, as somebody
+// may be about to inherit the domain.
 func (w *wtx) takeOverDomain(domain, owner string, now time.Time) (DomainChange, error) {
 	ctx, tx := w.ctx, w.tx
 	var ch DomainChange
@@ -1098,11 +1107,15 @@ func (w *wtx) takeOverDomain(domain, owner string, now time.Time) (DomainChange,
 			return ch, err
 		}
 	}
+	if !isOwnerless(owner) {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM reg_domains WHERE domain = ? AND owner != ?`, domain, owner); err != nil {
+			return ch, err
+		}
+	}
 	for _, q := range []struct {
 		sql  string
 		args []any
 	}{
-		{`DELETE FROM reg_domains WHERE domain = ? AND owner != ?`, []any{domain, owner}},
 		{`DELETE FROM reg_grants WHERE domain = ? AND owner != ?`, []any{domain, owner}},
 		{`UPDATE reg_hosted_addresses SET closed = ? WHERE domain = ? AND owner != ? AND closed = 0`, []any{now.Unix(), domain, owner}},
 		{`UPDATE reg_hosted_addresses SET closed = 0 WHERE domain = ? AND owner = ? AND closed != 0`, []any{domain, owner}},
@@ -1230,8 +1243,9 @@ func (s *Store) AddGrant(ctx context.Context, hash []byte, domain, owner, addres
 
 // PruneRegistration drops used challenges, grants, the operator's grants
 // of names and counts of refused names past their expiry, App Attest keys
-// unused for keyAge, finished rebinds older than rebindAge, and the changes
-// of address and places given up that count for nothing any more.
+// unused for keyAge, finished rebinds older than rebindAge, the changes of
+// address and places given up that count for nothing any more, and the claims
+// without an owner of domains nobody has an address on.
 func (s *Store) PruneRegistration(ctx context.Context, now time.Time, keyAge, rebindAge, moveAge time.Duration) error {
 	for _, q := range []struct {
 		sql string
@@ -1252,7 +1266,7 @@ func (s *Store) PruneRegistration(ctx context.Context, now time.Time, keyAge, re
 			return err
 		}
 	}
-	return nil
+	return s.dropOwnerless(ctx)
 }
 
 // AddressDevices lists the device ids stored for an address.

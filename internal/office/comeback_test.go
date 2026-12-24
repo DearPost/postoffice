@@ -115,8 +115,8 @@ func TestComeBackToAnAddressLeft(t *testing.T) {
 	}
 	asNew := client.New(a.base, dev)
 	asNew.Now = w.clk.Now
-	if _, err := asNew.RegisterWith(ctx, client.RegisterOptions{Prekeys: 5, Attester: app()}); errCode(err) != dearpost.ErrCodeBadRequest {
-		t.Fatalf("a record that does not follow the last one: %v", err)
+	if _, err := asNew.RegisterWith(ctx, client.RegisterOptions{Prekeys: 5, Attester: app()}); errCode(err) != dearpost.ErrCodeNameTaken {
+		t.Fatalf("registered as a new address: %v", err)
 	}
 
 	home := moveTo(t, there, "anna@a.test", app())

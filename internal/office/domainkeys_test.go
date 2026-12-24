@@ -181,6 +181,37 @@ func TestDomainKeyChangeUnsigned(t *testing.T) {
 	wantLetter(t, boris, "after")
 }
 
+// While a letter waits in a person's drafts, their app only looks at the
+// other post office, for its own 72 hours. The post office's run at the same
+// time, so that the letter goes when the app says it can, not 3 days later.
+func TestDomainKeyWaitStartsAtALookup(t *testing.T) {
+	ctx := context.Background()
+	w := newWorld(t, 1<<30, "a.test", "b.test")
+	alice, boris := w.withKT(w.user("alice@a.test")), w.withKT(w.user("boris@b.test"))
+	if _, err := boris.Send(ctx, "alice@a.test", "before", client.SendOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	wantLetter(t, alice, "before")
+	waiting := sealFor(t, alice, "boris@b.test", "sealed before")
+	w.changeKey("b.test", true)
+	w.clk.Advance(time.Hour + time.Minute) // a.test fetches the descriptor again
+	a, looks := w.offices["a.test"], newKeyLooks()
+	if _, err := alice.Lookup(ctx, "boris@b.test"); !retriable(err) {
+		t.Fatalf("a lookup while the new key waits: %v", err)
+	}
+	if ws, err := a.store.KeyWaits(ctx); err != nil || len(ws) != 1 {
+		t.Fatalf("the lookup starts no wait: %+v %v", ws, err)
+	}
+	for range 9 {
+		w.clk.Advance(8*time.Hour + time.Minute)
+		a.lookAtWaitingKeys(ctx, looks)
+	}
+	if err := alice.Post(ctx, waiting); err != nil {
+		t.Fatalf("after 72 hours: %v", err)
+	}
+	wantLetter(t, boris, "sealed before")
+}
+
 // A key that a domain shows for a while and then not any more never counts:
 // whoever holds a domain for three days less an hour gains nothing.
 func TestDomainKeyShownForAWhile(t *testing.T) {

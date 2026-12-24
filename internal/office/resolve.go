@@ -610,8 +610,9 @@ type outbound struct {
 	limit        int64 // the most answer bytes read
 	// lookup marks a lookup or prekey claim of a device, which goes out
 	// also while the domain's new key does not count here yet: the device
-	// judges the answer by a wait of its own, which so runs at the same
-	// time as ours (PROTOCOL.md, section 5.1).
+	// judges the answer by a wait of its own, which runs at the same time
+	// as ours (PROTOCOL.md, section 5.1): the lookup starts both, ours once
+	// the descriptor held is older than CacheFor.
 	lookup bool
 }
 
@@ -657,11 +658,12 @@ func (f *fedClient) call(ctx context.Context, domain string, out outbound) (answ
 	if err != nil {
 		return answer{}, err
 	}
-	if f.keyCounts != nil && !out.lookup {
-		if err := f.keyCounts(ctx, domain, d, f.resolver.fetchedAt(domain, d)); err != nil {
-			if errors.Is(err, errKeyWaits) {
-				return answer{}, ErrOfficeDown
-			}
+	if f.keyCounts != nil {
+		err := f.keyCounts(ctx, domain, d, f.resolver.fetchedAt(domain, d))
+		switch {
+		case errors.Is(err, errKeyWaits) && !out.lookup:
+			return answer{}, ErrOfficeDown
+		case err != nil && !errors.Is(err, errKeyWaits):
 			return answer{}, err
 		}
 	}

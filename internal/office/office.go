@@ -64,17 +64,17 @@ type Config struct {
 	AppAttest              AppAttestVerifier
 	Play                   PlayVerifier
 	DeviceCheck            DeviceBitsService // optional, for DeviceLimit on iOS
-	MaxAddressesPerAccount int               // addresses ever issued per account; default 3
+	MaxAddressesPerAccount int               // addresses in use per account; default 3. The place of a deleted one comes back by steps (section 9.1)
 	DeviceLimit            int               // registrations per device within DeviceWindow, 1 to 3; 0 = no limit
-	DeviceWindow           time.Duration     // default 365 days
+	DeviceWindow           time.Duration     // default 30 days, from the first of the month of the last one (attest.DeviceCountEnds)
 
 	// MaxAddressChanges is how often a person may change the address here
-	// (PROTOCOL.md, section 6.8), counted per registration account for
-	// good. 0 means the default of 3, below 0 no limit. Every change uses
-	// up a name.
+	// at once (PROTOCOL.md, section 6.8), counted per registration account;
+	// as many more come back by steps. 0 means the default of 3, below 0 no
+	// limit. Every change uses up a name.
 	MaxAddressChanges int
 	// MaxOwnDomainChanges is how often a person may change the address to a
-	// new name on a domain they host here, counted apart from
+	// new name on a domain they host here at once, counted apart from
 	// MaxAddressChanges and in the same way: such a change uses up only a
 	// name of their own domain. 0 means the default of 10, below 0 no
 	// limit, which only goes with no limit on the other changes, since apps
@@ -585,7 +585,7 @@ func checkRegistrationConfig(cfg *Config) error {
 		cfg.MaxAddressesPerAccount = 3
 	}
 	if cfg.DeviceWindow <= 0 {
-		cfg.DeviceWindow = 365 * 24 * time.Hour
+		cfg.DeviceWindow = 30 * 24 * time.Hour
 	}
 	if cfg.MaxHostedDomains <= 0 {
 		cfg.MaxHostedDomains = 3

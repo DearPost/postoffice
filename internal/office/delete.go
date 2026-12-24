@@ -16,7 +16,7 @@ import (
 // which the name could go to someone else (store.DeletePerson).
 
 // handleDelete takes the request to delete the address. Asked again, it
-// answers the time of the deletion that waits.
+// answers the times of the deletion that waits.
 func (o *Office) handleDelete(w http.ResponseWriter, r *http.Request) {
 	a, body, ok := o.readOwner(w, r, true)
 	if !ok {
@@ -49,7 +49,7 @@ func (o *Office) handleDelete(w http.ResponseWriter, r *http.Request) {
 		o.internal(w, err)
 		return
 	}
-	at, err = o.store.AskDeletion(ctx, a.person, at, notice, a.address, otherDevices(a.record, a.deviceID))
+	del, err := o.store.AskDeletion(ctx, a.person, at, o.freeing(a.person), notice, a.address, otherDevices(a.record, a.deviceID), now)
 	switch {
 	case errors.Is(err, store.ErrConflict):
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "a rebind of this address is on hold; cancel it or wait until it ends")
@@ -60,7 +60,7 @@ func (o *Office) handleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	o.hub.wakeAddress(a.address)
 	o.pokePush() // the store queued their wake-ups with the notice
-	writeCBOR(w, http.StatusAccepted, dearpost.DeletionResponse{At: uint64(at.Unix())})
+	writeCBOR(w, http.StatusAccepted, dearpost.DeletionResponse{At: uint64(del.At.Unix()), PlaceAt: unixOrZero(del.PlaceAt)})
 }
 
 // handleDeleteCancel keeps the address after all.
@@ -97,7 +97,7 @@ func (o *Office) deletePeople(ctx context.Context) {
 		return
 	}
 	for _, person := range due {
-		d, err := o.store.DeletePerson(ctx, person, [][]byte{o.standingKey(person)}, now)
+		d, err := o.store.DeletePerson(ctx, person, o.freeing(person), now)
 		if err != nil {
 			o.log.Warn("delete an address", "err", err)
 			continue

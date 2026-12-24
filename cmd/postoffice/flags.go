@@ -156,12 +156,12 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.BoolVar(&o.acme, "acme", envBool("DEARPOST_ACME"), "serve HTTPS on :443 with Let's Encrypt certificates for -domains and the -api host")
 	fs.Var(o.peers, "peer", "domain=url: reach the post office of domain at url (private networks and tests); repeatable")
 
-	fs.IntVar(&o.maxPerAccount, "max-addresses-per-account", envInt("DEARPOST_MAX_ADDRESSES_PER_ACCOUNT", 3), "addresses ever issued to one Apple or Google account")
-	fs.IntVar(&o.addressChanges, "address-changes", envInt("DEARPOST_ADDRESS_CHANGES", 3), "changes of address to a new name per Apple or Google account, for good (each uses one up); -1 for no limit")
+	fs.IntVar(&o.maxPerAccount, "max-addresses-per-account", envInt("DEARPOST_MAX_ADDRESSES_PER_ACCOUNT", 3), "addresses one Apple or Google account may have in use; the place of a deleted one comes back by steps (docs/limits.md)")
+	fs.IntVar(&o.addressChanges, "address-changes", envInt("DEARPOST_ADDRESS_CHANGES", 3), "changes of address to a new name per Apple or Google account at once (each uses one up for good); as many more come back by steps (docs/limits.md); -1 for no limit")
 	fs.IntVar(&o.ownDomainChanges, "own-domain-changes", envInt("DEARPOST_OWN_DOMAIN_CHANGES", 10), "changes of address to a new name on a domain the person hosts here, counted apart from -address-changes in the same way; -1 for no limit, only with -address-changes -1")
 	fs.IntVar(&o.deletionDays, "deletion-days", envInt("DEARPOST_DELETION_DAYS", 7), "days an address stays in use after its owner asked to delete it, while any of their devices can cancel; 7 to 365")
 	fs.IntVar(&o.deviceLimit, "device-limit", envInt("DEARPOST_DEVICE_LIMIT", 0), "registrations per device within -device-window, 1 to 3 (DeviceCheck and Play device recall); 0 for no limit")
-	fs.DurationVar(&o.deviceWindow, "device-window", envDuration("DEARPOST_DEVICE_WINDOW", 365*24*time.Hour), "how long a device's registrations count")
+	fs.DurationVar(&o.deviceWindow, "device-window", envDuration("DEARPOST_DEVICE_WINDOW", 30*24*time.Hour), "how long a device's registrations count, from the first of the month of the last one, and never less than to the end of that month")
 	fs.StringVar(&o.trustedProxy, "trusted-proxy", env("DEARPOST_TRUSTED_PROXY", ""), "address of the reverse proxy in front of the office, e.g. 127.0.0.1; on its connections the client address is the last X-Forwarded-For entry, the one the proxy appended (several proxies: comma-separated addresses)")
 
 	fs.StringVar(&o.appleTeam, "apple-team-id", env("DEARPOST_APPLE_TEAM_ID", ""), "Apple developer team id of the iPhone and Mac app")

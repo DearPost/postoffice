@@ -109,7 +109,7 @@ func TestDueDomainsCountingFirst(t *testing.T) {
 	reg := func(addr, account string) {
 		if err := a.store.Register(ctx, store.Registration{
 			Address: addr, NameHash: dearpost.AddressHash(addr), Skeleton: dearpost.SkeletonHash(addr),
-			Record: []byte("record"), DeviceID: []byte(addr), Account: []byte(account), MaxPerAccount: 3,
+			Record: []byte("record"), DeviceID: []byte(addr), Account: []byte(account), Places: store.PlaceLimits{Account: 3, OwnDomain: 10},
 		}, now); err != nil {
 			t.Fatal(err)
 		}

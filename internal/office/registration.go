@@ -55,6 +55,7 @@ type apiError struct {
 	msg    string
 	retry  time.Duration
 	time   time.Time // the office's time, with request-expired
+	until  time.Time // when the same request passes again, with the limits of an account or a device
 }
 
 func (e *apiError) Error() string { return e.code + ": " + e.msg }
@@ -71,7 +72,25 @@ func (o *Office) writeAPIError(w http.ResponseWriter, e *apiError) {
 	if !e.time.IsZero() {
 		r.Time = uint64(e.time.Unix())
 	}
+	if !e.until.IsZero() {
+		r.Until = uint64(e.until.Unix())
+	}
 	writeCBOR(w, e.status, r)
+}
+
+// limitReached is the refusal of a limit with when it passes, the zero time
+// if that is not known.
+func limitReached(code string, until time.Time) *apiError {
+	return &apiError{status: http.StatusForbidden, code: code, until: until}
+}
+
+// storeLimit is limitReached for a refusal of the store.
+func storeLimit(code string, err error) *apiError {
+	var l *store.LimitError
+	if errors.As(err, &l) {
+		return limitReached(code, l.Until)
+	}
+	return limitReached(code, time.Time{})
 }
 
 // verifierError maps a verifier failure: a refusal, or "try again later"
@@ -236,7 +255,7 @@ func (o *Office) deviceLimit(ctx context.Context, p *proof) (*deviceCount, *apiE
 		}
 		n := attest.DeviceCount(bits, now, o.cfg.DeviceWindow)
 		if n >= limit {
-			return nil, refuse(http.StatusForbidden, dearpost.ErrCodeDeviceLimit, "")
+			return nil, limitReached(dearpost.ErrCodeDeviceLimit, attest.DeviceCountEnds(bits.Written, o.cfg.DeviceWindow))
 		}
 		return &deviceCount{platform: "ios", n: n}, nil
 	case "android":
@@ -248,7 +267,7 @@ func (o *Office) deviceLimit(ctx context.Context, p *proof) (*deviceCount, *apiE
 		}
 		n := attest.DeviceCount(attest.DeviceBits{Bits: p.recall.Bits[:], Written: p.recall.Written}, now, o.cfg.DeviceWindow)
 		if n >= limit {
-			return nil, refuse(http.StatusForbidden, dearpost.ErrCodeDeviceLimit, "")
+			return nil, limitReached(dearpost.ErrCodeDeviceLimit, attest.DeviceCountEnds(p.recall.Written, o.cfg.DeviceWindow))
 		}
 		return &deviceCount{platform: "android", n: n}, nil
 	}
@@ -573,12 +592,26 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 		if e = o.signIn(ctx, p, binding, att); e != nil {
 			return dearpost.AddressRecord{}, e
 		}
-		n, err := o.store.AccountIssued(ctx, p.account)
-		if err != nil {
+		// An address on a domain hosted for a person of the same account has
+		// a limit of its own, and one with the operator's grant beyond the
+		// limits has none; neither uses the device's. The transaction
+		// decides again what the address counts against.
+		onOwnDomain, beyond := false, false
+		if own {
+			g, err := o.nameGrant(ctx, rec.Address, nameCode, now)
+			if err != nil {
+				return dearpost.AddressRecord{}, internalError(o, err)
+			}
+			beyond = g != nil && g.Beyond
+		} else if onOwnDomain, err = o.store.HostsDomainOf(ctx, domain, p.account); err != nil {
 			return dearpost.AddressRecord{}, internalError(o, err)
 		}
-		if n >= o.cfg.MaxAddressesPerAccount {
-			return dearpost.AddressRecord{}, refuse(http.StatusForbidden, dearpost.ErrCodeAccountLimit, "")
+		if !beyond {
+			if room, err := o.store.AccountPlaces(ctx, p.account, onOwnDomain, o.placeLimits(), now); err != nil {
+				return dearpost.AddressRecord{}, internalError(o, err)
+			} else if room.Left == 0 {
+				return dearpost.AddressRecord{}, limitReached(dearpost.ErrCodeAccountLimit, room.Next)
+			}
 		}
 		// A read first, so an account that used up its refusals is answered
 		// before Google is asked anything; the slot itself is taken below.
@@ -595,12 +628,14 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 		// The device's limit comes before the name, so a device that used
 		// up its registrations learns nothing about names: every name it is
 		// told is free costs it a registration.
-		if count, e = o.deviceLimit(ctx, p); e != nil {
-			return dearpost.AddressRecord{}, e
+		if !beyond && !onOwnDomain {
+			if count, e = o.deviceLimit(ctx, p); e != nil {
+				return dearpost.AddressRecord{}, e
+			}
 		}
 		reg.Proof = p.store
 		reg.Account = p.account
-		reg.MaxPerAccount = o.cfg.MaxAddressesPerAccount
+		reg.Places = o.placeLimits()
 	}
 	free, e := o.checkName(ctx, &reg, p, own, nameCode, now)
 	if e != nil {
@@ -759,19 +794,15 @@ const nameGrantSize = 16
 // many names.
 func (o *Office) nameFree(ctx context.Context, reg *store.Registration, own bool, code []byte, now time.Time) (bool, error) {
 	listed := o.names.Listed(reg.Address, own) || o.names.Grantable(reg.Address, own)
-	g := o.secrets.nameGrant(reg.Address, code)
-	stored, err := o.store.NameGrantCode(ctx, g.Name, now)
+	// A matching grant is used up whether or not the name is kept: at a
+	// closed post office it is what lets the person in at all, and one
+	// beyond the limits what lets a person with no place left in.
+	g, err := o.nameGrant(ctx, reg.Address, code, now)
 	if err != nil {
 		return false, err
 	}
-	if stored == nil {
-		// Compared all the same, so the time does not tell a grant.
-		stored = make([]byte, len(g.Code))
-	}
-	// A matching grant is used up whether or not the name is kept: at a
-	// closed post office it is what lets the person in at all.
-	if hmac.Equal(stored, g.Code) && len(code) > 0 {
-		listed, reg.NameGrant = false, &g
+	if g != nil {
+		listed, reg.NameGrant = false, g
 	}
 	issued, err := o.store.NameIssued(ctx, reg.NameHash)
 	if err != nil {
@@ -782,6 +813,37 @@ func (o *Office) nameFree(ctx context.Context, reg *store.Registration, own bool
 		return false, err
 	}
 	return !listed && !issued && !lookalike, nil
+}
+
+// nameGrant returns the operator's open grant of an address if code is its
+// code, and nil otherwise.
+func (o *Office) nameGrant(ctx context.Context, address string, code []byte, now time.Time) (*store.NameGrant, error) {
+	g := o.secrets.nameGrant(address, code)
+	open, err := o.store.OpenNameGrant(ctx, g.Name, now)
+	if err != nil {
+		return nil, err
+	}
+	stored := open.Code
+	if stored == nil {
+		// Compared all the same, so the time does not tell a grant.
+		stored = make([]byte, len(g.Code))
+	}
+	if !hmac.Equal(stored, g.Code) || len(code) == 0 {
+		return nil, nil
+	}
+	return &open, nil
+}
+
+// maxOwnDomainAddresses is how many addresses an account may hold on
+// domains hosted here for a person of the same account, apart from
+// MaxAddressesPerAccount: they use up only names of the person's own
+// domain. An owner's grants alone would let one account make as many
+// addresses as a domain takes, each with its devices, prekeys and share of
+// the cache.
+const maxOwnDomainAddresses = 10
+
+func (o *Office) placeLimits() store.PlaceLimits {
+	return store.PlaceLimits{Account: o.cfg.MaxAddressesPerAccount, OwnDomain: maxOwnDomainAddresses}
 }
 
 // closedGrant lets a register request in at a closed post office: it must
@@ -796,12 +858,11 @@ func (o *Office) closedGrant(ctx context.Context, address string, code []byte, n
 	if len(code) != nameGrantSize || !o.isOwnDomain(domain) {
 		return closed
 	}
-	g := o.secrets.nameGrant(address, code)
-	stored, err := o.store.NameGrantCode(ctx, g.Name, now)
+	g, err := o.nameGrant(ctx, address, code, now)
 	if err != nil {
 		return internalError(o, err)
 	}
-	if stored == nil || !hmac.Equal(stored, g.Code) {
+	if g == nil {
 		return closed
 	}
 	return nil
@@ -812,10 +873,12 @@ func (o *Office) closedGrant(ctx context.Context, address string, code []byte, n
 // running: a one-time code that lets the next registration of exactly
 // that address, carrying the code, pass the reserved file until expires.
 // So may a service name that Names.Grantable allows; the other public name
-// rules and every limit still apply. The office keeps
-// only keyed hashes of the address and of the code; a new grant of the
-// name voids the one before.
-func GrantName(ctx context.Context, dataDir, address string, expires time.Time) ([]byte, error) {
+// rules still apply. So does every limit, unless beyond is set: then the
+// registration neither needs nor uses a place of the account and a
+// registration of the device, and only the sign-in and the attestation of
+// the app stay. The office keeps only keyed hashes of the address and of
+// the code; a new grant of the name voids the one before.
+func GrantName(ctx context.Context, dataDir, address string, beyond bool, expires time.Time) ([]byte, error) {
 	// Opening a path that does not exist would make a new, empty database.
 	db := filepath.Join(dataDir, databaseFile)
 	if _, err := os.Stat(db); err != nil {
@@ -830,7 +893,9 @@ func GrantName(ctx context.Context, dataDir, address string, expires time.Time) 
 		return nil, err
 	}
 	// The running office holds the store; the grant goes in beside it.
-	err = store.GrantNameAt(ctx, db, dearpost.AddressHash(address), sec.nameGrant(address, code), expires)
+	g := sec.nameGrant(address, code)
+	g.Beyond = beyond
+	err = store.GrantNameAt(ctx, db, dearpost.AddressHash(address), g, expires)
 	if errors.Is(err, store.ErrNameTaken) {
 		return nil, errors.New("the address is already issued")
 	}
@@ -852,7 +917,7 @@ func (o *Office) registrationError(err error) *apiError {
 	case errors.Is(err, store.ErrKeyUsed), errors.Is(err, store.ErrCounter):
 		return refuse(http.StatusForbidden, dearpost.ErrCodeAttestationFailed, "App Attest key replayed")
 	case errors.Is(err, store.ErrAccountLimit):
-		return refuse(http.StatusForbidden, dearpost.ErrCodeAccountLimit, "")
+		return storeLimit(dearpost.ErrCodeAccountLimit, err)
 	case errors.Is(err, store.ErrGrant):
 		return refuse(http.StatusForbidden, dearpost.ErrCodeForbidden, "no valid grant for this address")
 	case errors.Is(err, store.ErrDomainFull):

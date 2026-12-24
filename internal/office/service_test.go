@@ -113,7 +113,7 @@ func TestGrantedServiceName(t *testing.T) {
 	o := w.offices["a.test"]
 	grant := func(addr string) []byte {
 		t.Helper()
-		code, err := GrantName(ctx, o.cfg.DataDir, addr, w.clk.Now().Add(time.Hour))
+		code, err := GrantName(ctx, o.cfg.DataDir, addr, false, w.clk.Now().Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}

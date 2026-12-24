@@ -2,8 +2,6 @@ package store
 
 import (
 	"errors"
-	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -49,15 +47,7 @@ func TestOwnDomainChangesCountApart(t *testing.T) {
 	hostDomain(t, s, "carl@b.test", "carl.test", now, "one", "two")
 	counts := func(p string) (int, int) {
 		t.Helper()
-		n, err := s.ChangesMade(ctx, p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		own, err := s.OwnDomainChangesMade(ctx, p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return n, own
+		return changes(t, s, p, false, now), changes(t, s, p, true, now)
 	}
 
 	// The general changes are used up; those on the own domain are not.
@@ -68,7 +58,7 @@ func TestOwnDomainChangesCountApart(t *testing.T) {
 		t.Fatalf("after three changes: %d, %d on the own domain", n, own)
 	}
 	c := onHosted("anna2@b.test", 1, "one@anna.test")
-	c.OwnDomainLimit = 2
+	c.Limits.OwnDomain = 2
 	mustChange(t, s, c, now)
 	// Another address of the same account counts on the same account.
 	c = changeTo("second1@b.test", 1, "second2@b.test", 1)
@@ -84,13 +74,13 @@ func TestOwnDomainChangesCountApart(t *testing.T) {
 		t.Fatalf("onto another owner's domain with no changes left: %v", err)
 	}
 	c = onHosted("one@anna.test", 1, "two@anna.test")
-	c.OwnDomainLimit = 2
+	c.Limits.OwnDomain = 2
 	mustChange(t, s, c, now)
 	if n, own := counts("anna@b.test"); n != 3 || own != 2 {
 		t.Fatalf("after two changes on the own domain: %d, %d", n, own)
 	}
 	c = onHosted("two@anna.test", 1, "three@anna.test")
-	c.OwnDomainLimit = 2
+	c.Limits.OwnDomain = 2
 	if err := s.ChangeAddress(ctx, c, now); !errors.Is(err, ErrChangeLimit) {
 		t.Fatalf("over the limit of the own domain: %v", err)
 	}
@@ -100,12 +90,12 @@ func TestOwnDomainChangesCountApart(t *testing.T) {
 	// Taking back counts on neither, and a higher limit lets one more in.
 	mustChange(t, s, changeTo("two@anna.test", 1, "one@anna.test", 2), now)
 	mustChange(t, s, changeTo("one@anna.test", 2, "anna1@b.test", 2), now)
-	mustChange(t, s, onHosted("anna1@b.test", 2, "three@anna.test"), now) // OwnDomainLimit 10
+	mustChange(t, s, onHosted("anna1@b.test", 2, "three@anna.test"), now) // of 10 by default
 	if n, own := counts("anna@b.test"); n != 3 || own != 3 {
 		t.Fatalf("after taking back and one more: %d, %d", n, own)
 	}
 	c = onHosted("three@anna.test", 1, "four@anna.test")
-	c.OwnDomainLimit = -1
+	c.Limits.OwnDomain = -1 // no limit: not counted either
 	mustChange(t, s, c, now)
 
 	// Without an account the person counts for themselves.
@@ -125,14 +115,14 @@ func TestOwnDomainChangesCountApart(t *testing.T) {
 	s.Close()
 	s = openAt(t, dir, testArea, clk)
 	defer s.Close()
-	if n, own := counts("anna@b.test"); n != 3 || own != 4 {
+	if n, own := counts("anna@b.test"); n != 3 || own != 3 {
 		t.Fatalf("after a restart: %d, %d", n, own)
 	}
 	checkInvariants(t, s)
 }
 
 // A deletion forgets the changes of a person without an account, and keeps
-// those of an account for good, both numbers alike.
+// those of an account.
 func TestDeletionAndOwnDomainChanges(t *testing.T) {
 	s, clk, _ := openTest(t)
 	now := clk.Now()
@@ -148,48 +138,15 @@ func TestDeletionAndOwnDomainChanges(t *testing.T) {
 	}
 	clk.Advance(7 * 24 * time.Hour)
 	for _, p := range []string{"anna@b.test", "carl@b.test"} {
-		if _, err := s.DeletePerson(ctx, p, nil, clk.Now()); err != nil {
+		if _, err := s.DeletePerson(ctx, p, freeing(), clk.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if n := count(t, s, `SELECT own_domain_changes FROM address_changes WHERE account = ?`, account); n != 1 {
+	if n := count(t, s, `SELECT COUNT(*) FROM address_changes WHERE account = ? AND own_domain = 1`, account); n != 1 {
 		t.Errorf("own domain changes of the account: %d", n)
 	}
-	if n := count(t, s, `SELECT COUNT(*) FROM address_people WHERE person = 'carl@b.test'`); n != 0 {
-		t.Errorf("the numbers of a person without an account stayed")
+	if n := count(t, s, `SELECT COUNT(*) FROM address_changes`); n != 1 {
+		t.Errorf("the changes of a person without an account stayed")
 	}
 	checkInvariants(t, s)
-}
-
-// A database in use gets the new numbers at 0 and keeps the old ones.
-func TestOwnDomainChangesMigration(t *testing.T) {
-	dir := t.TempDir()
-	all := migrations
-	migrations = slices.DeleteFunc(slices.Clone(all), func(m migration) bool { return m.name == "0901_own_domain_changes" })
-	defer func() { migrations = all }()
-	if len(migrations) != len(all)-1 {
-		t.Fatal("the migration is gone")
-	}
-	db := openAtRaw(t, filepath.Join(dir, "postoffice.db"))
-	migrations = all
-	for _, q := range []string{
-		`INSERT INTO address_changes(account, changes) VALUES (x'01', 2)`,
-		`INSERT INTO address_people(person, changes) VALUES ('carl@b.test', 1)`,
-	} {
-		if _, err := db.Exec(q); err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-	}
-	db.Close()
-	s := openAt(t, dir, testArea, newClock())
-	defer s.Close()
-	if n := count(t, s, `SELECT changes * 10 + own_domain_changes FROM address_changes WHERE account = x'01'`); n != 20 {
-		t.Errorf("an account: %d", n)
-	}
-	if n, err := s.ChangesMade(ctx, "carl@b.test"); err != nil || n != 1 {
-		t.Errorf("a person without an account: %d %v", n, err)
-	}
-	if n, err := s.OwnDomainChangesMade(ctx, "carl@b.test"); err != nil || n != 0 {
-		t.Errorf("on own domains: %d %v", n, err)
-	}
 }

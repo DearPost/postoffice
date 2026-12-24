@@ -208,10 +208,10 @@ func TestRegisterRebuiltAfterCrash(t *testing.T) {
 			t.Fatalf("after %v: the stored record %v, %d attestations (want %d)", c.wait, bytes.Equal(dearpost.MustMarshal(rec), stored), app.n, c.attests)
 		}
 		now, _, _ := o.store.Record(ctx, "anna@a.test")
-		n, _ := o.store.AccountIssued(ctx, account)
+		room, _ := o.store.AccountPlaces(ctx, account, false, o.placeLimits(), w.clk.Now())
 		k, _ := o.store.OneTimeCount(ctx, cl.Device.ID)
-		if !bytes.Equal(now, stored) || n != 1 || k != prekeys {
-			t.Fatalf("after %v: changed: record %v, account %d, prekeys %d (were %d)", c.wait, !bytes.Equal(now, stored), n, k, prekeys)
+		if !bytes.Equal(now, stored) || room.Left != 2 || k != prekeys {
+			t.Fatalf("after %v: changed: record %v, %d places left, prekeys %d (were %d)", c.wait, !bytes.Equal(now, stored), room.Left, k, prekeys)
 		}
 	}
 }

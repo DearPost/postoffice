@@ -12,12 +12,32 @@ import (
 // Deleting an address (PROTOCOL.md, section 6.9): a device asks, the
 // deletion waits, and any active device can cancel it until then.
 
+// Deletion is a deletion that waits.
+type Deletion struct {
+	At time.Time // when the address is deleted
+	// PlaceAt is when its place comes back to the account, the zero time
+	// if it holds none.
+	PlaceAt time.Time
+}
+
+func readDeletion(ctx context.Context, q rowQuerier, person string) (d Deletion, asked time.Time, err error) {
+	var at, ask, place int64
+	if err := q.QueryRowContext(ctx, `SELECT at, asked, place_at FROM address_deletions WHERE person = ?`, person).Scan(&at, &ask, &place); err != nil {
+		return Deletion{}, time.Time{}, err
+	}
+	d.At = time.Unix(at, 0)
+	if place != 0 {
+		d.PlaceAt = time.Unix(place, 0)
+	}
+	return d, time.Unix(ask, 0), nil
+}
+
 // AskDeletion records that a person wants the address deleted at, and
-// tells the other devices. If a deletion waits already, its time stays and
+// tells the other devices. If a deletion waits already, its times stay and
 // nobody is told again. It fails with ErrConflict while a rebind is on
 // hold, and with ErrNotFound if the person has nothing here.
-func (s *Store) AskDeletion(ctx context.Context, person string, at time.Time, notice Item, address string, devices [][]byte) (time.Time, error) {
-	var when int64
+func (s *Store) AskDeletion(ctx context.Context, person string, at time.Time, f Freeing, notice Item, address string, devices [][]byte, now time.Time) (Deletion, error) {
+	var d Deletion
 	err := s.wtx(ctx, func(w *wtx) error {
 		rows, err := addressesOf(ctx, w.tx, person)
 		if err != nil {
@@ -26,7 +46,7 @@ func (s *Store) AskDeletion(ctx context.Context, person string, at time.Time, no
 		if len(rows) == 0 {
 			return ErrNotFound
 		}
-		err = w.tx.QueryRowContext(ctx, `SELECT at FROM address_deletions WHERE person = ?`, person).Scan(&when)
+		d, _, err = readDeletion(ctx, w.tx, person)
 		if err == nil || !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -39,13 +59,22 @@ func (s *Store) AskDeletion(ctx context.Context, person string, at time.Time, no
 				return ErrConflict
 			}
 		}
-		when = at.Unix()
-		if _, err := w.tx.ExecContext(ctx, `INSERT INTO address_deletions(person, at) VALUES (?, ?)`, person, when); err != nil {
+		account, _, back, err := w.placeBack(person, f, at, now)
+		if err != nil {
+			return err
+		}
+		d = Deletion{At: time.Unix(at.Unix(), 0)}
+		placeAt := int64(0)
+		if account != nil {
+			placeAt = back.Unix()
+			d.PlaceAt = time.Unix(placeAt, 0)
+		}
+		if _, err := w.tx.ExecContext(ctx, `INSERT INTO address_deletions(person, at, asked, place_at) VALUES (?, ?, ?, ?)`, person, at.Unix(), now.Unix(), placeAt); err != nil {
 			return err
 		}
 		return w.putNotice(notice, address, devices)
 	})
-	return time.Unix(when, 0), err
+	return d, err
 }
 
 // CancelDeletion keeps the address after all, and tells the other devices.
@@ -66,15 +95,14 @@ func (s *Store) CancelDeletion(ctx context.Context, person string, notice Item, 
 	return waited, err
 }
 
-// DeletionAt returns when the address of a person will be deleted, or the
-// zero time if nobody asked.
-func (s *Store) DeletionAt(ctx context.Context, person string) (time.Time, error) {
-	var at int64
-	err := s.rdb.QueryRowContext(ctx, `SELECT at FROM address_deletions WHERE person = ?`, person).Scan(&at)
+// DeletionAt returns the deletion of a person's address that waits, or the
+// zero value if nobody asked for one.
+func (s *Store) DeletionAt(ctx context.Context, person string) (Deletion, error) {
+	d, _, err := readDeletion(ctx, s.rdb, person)
 	if errors.Is(err, sql.ErrNoRows) {
-		return time.Time{}, nil
+		return Deletion{}, nil
 	}
-	return time.Unix(at, 0), err
+	return d, err
 }
 
 // DueDeletions lists people whose deletion is due. A person with a rebind
@@ -106,21 +134,26 @@ type Deleted struct {
 //     and the other claims go.
 //
 // What stays are issued_names and reg_skeletons, the leaves of the log, and
-// per account reg_accounts and address_changes. What the person sent stays
-// until it expires, with its charge, as for anyone.
+// per account, for as long as they count, address_changes and the time its
+// place comes back (reg_places_freed): the one the device was told, or 30
+// days from the request if the address was reported since. What the person
+// sent stays until it expires, with its charge, as for anyone.
 //
 // It does nothing if the deletion was cancelled, or a rebind came.
-func (s *Store) DeletePerson(ctx context.Context, person string, standing [][]byte, now time.Time) (Deleted, error) {
+func (s *Store) DeletePerson(ctx context.Context, person string, f Freeing, now time.Time) (Deleted, error) {
 	var d Deleted
 	err := s.wtx(ctx, func(w *wtx) error {
 		d = Deleted{}
 		tx := w.tx
-		res, err := tx.ExecContext(ctx, `DELETE FROM address_deletions WHERE person = ? AND at <= ?`, person, now.Unix())
+		del, asked, err := readDeletion(ctx, tx, person)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && del.At.After(now) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return nil
+		if _, err := tx.ExecContext(ctx, `DELETE FROM address_deletions WHERE person = ?`, person); err != nil {
+			return err
 		}
 		rows, err := addressesOf(ctx, tx, person)
 		if err != nil {
@@ -133,6 +166,20 @@ func (s *Store) DeletePerson(ctx context.Context, person string, standing [][]by
 			}
 			if pending > 0 {
 				return ErrConflict
+			}
+		}
+		if !del.PlaceAt.IsZero() {
+			var account []byte
+			var place int
+			if err := tx.QueryRowContext(ctx, `SELECT account, place FROM reg_address_accounts WHERE address = ?`, person).Scan(&account, &place); err != nil {
+				return err
+			}
+			back, err := f.heldBack(ctx, tx, del.PlaceAt, asked, now)
+			if err != nil {
+				return err
+			}
+			if err := w.freePlace(account, place, asked, back); err != nil {
+				return err
 			}
 		}
 		for _, r := range rows {
@@ -156,10 +203,16 @@ func (s *Store) DeletePerson(ctx context.Context, person string, standing [][]by
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM reg_claim_adds WHERE account = ?`, []byte("address:"+person)); err != nil {
-			return err
+		// Without an account the counts are the person's own.
+		for _, q := range []string{
+			`DELETE FROM reg_claim_adds WHERE account = ?`,
+			`DELETE FROM address_changes WHERE account = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, []byte("address:"+person)); err != nil {
+				return err
+			}
 		}
-		for _, h := range standing {
+		for _, h := range f.Standing {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM sender_standing WHERE sender = ?`, h); err != nil {
 				return err
 			}

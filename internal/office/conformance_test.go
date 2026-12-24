@@ -204,7 +204,7 @@ func TestConformance(t *testing.T) {
 	ctx := context.Background()
 	grant := func(t *testing.T, o *Office, addr string) *conformance.Grant {
 		t.Helper()
-		code, err := GrantName(ctx, o.cfg.DataDir, addr, time.Now().Add(time.Hour))
+		code, err := GrantName(ctx, o.cfg.DataDir, addr, false, time.Now().Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}

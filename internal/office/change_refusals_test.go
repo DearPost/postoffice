@@ -280,9 +280,6 @@ func TestTakingBackDoesNotCount(t *testing.T) {
 		w.clk.Advance(10 * time.Minute)
 		mustMove(t, anna, to, client.ChangeOptions{})
 	}
-	if n, err := w.offices["a.test"].store.ChangesMade(ctx, "anna@a.test"); err != nil || n != 3 {
-		t.Fatalf("%d changes counted, %v", n, err)
-	}
 	if n, left := changesLeft(t, anna); n != 0 || len(left) != 3 {
 		t.Fatalf("%d changes left, %v", n, left)
 	}
@@ -339,8 +336,8 @@ func TestChangeSentAgain(t *testing.T) {
 			t.Fatalf("at once: %v", codes)
 		}
 	}
-	if n, _ := w.offices["a.test"].store.ChangesMade(context.Background(), "anna@a.test"); n != 3 {
-		t.Fatalf("%d changes", n)
+	if n, _ := changesLeft(t, anna); n != 0 {
+		t.Fatalf("%d changes left of 3", n)
 	}
 }
 

@@ -5,6 +5,7 @@ package store
 func init() {
 	register("0900_address_change", schemaAddressChange)
 	register("0901_own_domain_changes", schemaOwnDomainChanges)
+	register("0902_limits_come_back", schemaLimitsComeBack)
 }
 
 // schemaAddressChange ties the addresses of one person at this post office
@@ -73,4 +74,53 @@ CREATE INDEX kt_former_devices_address ON kt_former_devices(address);
 const schemaOwnDomainChanges = `
 ALTER TABLE address_people ADD COLUMN own_domain_changes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE address_changes ADD COLUMN own_domain_changes INTEGER NOT NULL DEFAULT 0;
+`
+
+// schemaLimitsComeBack makes the limits of an account come back (limits.go):
+// in place of numbers that only grew it keeps when each change was made and
+// each place freed, for as long as that counts.
+//
+//   - address_changes has a row for each change to a new name in the last
+//     year. The changes counted before this migration have no date: they
+//     count as long past, and everyone has a full set.
+//   - reg_address_accounts.place says which limit an address counts
+//     against. Those on a domain hosted for a person of the same account
+//     leave the places of the account.
+//   - reg_places_freed has a row for each address deleted, or left for
+//     another post office, in the last year. Those before this migration
+//     count as returned: an account holds the addresses it has.
+//   - address_deletions.place_at is what the device that asked was told. A
+//     deletion that waits already has its place back when it is done.
+//   - reg_name_grants.beyond marks a grant that lets a registration in
+//     beyond the limits of the account and the device.
+const schemaLimitsComeBack = `
+DROP TABLE address_changes;
+CREATE TABLE address_changes (
+	account    BLOB NOT NULL,          -- keyed hash of a registration account, or "address:" and the person without one
+	own_domain INTEGER NOT NULL,       -- 1: to a name on a domain the person hosted here
+	at         INTEGER NOT NULL,
+	used       INTEGER NOT NULL,       -- changes made of the current set, with this one
+	next       INTEGER NOT NULL        -- the last one of a set: when the next set comes; 0 otherwise
+);
+CREATE INDEX address_changes_account ON address_changes(account, own_domain, at);
+CREATE INDEX address_changes_at ON address_changes(at);
+ALTER TABLE address_people DROP COLUMN changes;
+ALTER TABLE address_people DROP COLUMN own_domain_changes;
+DROP TABLE reg_accounts;
+ALTER TABLE reg_address_accounts ADD COLUMN place INTEGER NOT NULL DEFAULT 0; -- 0 of the account, 1 of its own domains, 2 none
+UPDATE reg_address_accounts SET place = 1 WHERE EXISTS (
+	SELECT 1 FROM reg_hosted_addresses h JOIN reg_address_accounts o ON o.address = h.owner
+	WHERE h.address = reg_address_accounts.address AND o.account = reg_address_accounts.account);
+CREATE TABLE reg_places_freed (
+	account BLOB NOT NULL,             -- keyed hash of a registration account
+	place   INTEGER NOT NULL,          -- as in reg_address_accounts
+	at      INTEGER NOT NULL,          -- when the deletion was asked for, or the person left
+	back    INTEGER NOT NULL           -- when the place comes back
+);
+CREATE INDEX reg_places_freed_account ON reg_places_freed(account, place, at);
+CREATE INDEX reg_places_freed_at ON reg_places_freed(at);
+ALTER TABLE address_deletions ADD COLUMN asked INTEGER NOT NULL DEFAULT 0;    -- when it was asked for
+ALTER TABLE address_deletions ADD COLUMN place_at INTEGER NOT NULL DEFAULT 0; -- when the place of the address comes back; 0 if it holds none
+UPDATE address_deletions SET asked = at - 7 * 86400, place_at = at WHERE person IN (SELECT address FROM reg_address_accounts);
+ALTER TABLE reg_name_grants ADD COLUMN beyond INTEGER NOT NULL DEFAULT 0;
 `

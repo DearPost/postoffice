@@ -32,7 +32,7 @@ func TestClosedOfficeGrant(t *testing.T) {
 	o := w.offices["a.test"]
 	grant := func(addr string, d time.Duration) []byte {
 		t.Helper()
-		code, err := GrantName(ctx, o.cfg.DataDir, addr, w.clk.Now().Add(d))
+		code, err := GrantName(ctx, o.cfg.DataDir, addr, false, w.clk.Now().Add(d))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -100,7 +100,7 @@ func TestClosedOfficeGrant(t *testing.T) {
 		t.Fatalf("a public rule: %d %s", got.status, got.code())
 	}
 	// An issued name is never granted.
-	if _, err := GrantName(ctx, o.cfg.DataDir, "anna@a.test", w.clk.Now().Add(time.Hour)); err == nil {
+	if _, err := GrantName(ctx, o.cfg.DataDir, "anna@a.test", false, w.clk.Now().Add(time.Hour)); err == nil {
 		t.Fatal("an issued name was granted")
 	}
 	// A look-alike of an issued name is taken, grant or not.
@@ -122,7 +122,7 @@ func TestAttestedOfficeGrantKeepsChecks(t *testing.T) {
 	ctx := context.Background()
 	w, p := namesWorld(t, 0)
 	o := w.offices["a.test"]
-	code, err := GrantName(ctx, o.cfg.DataDir, "marta.kolar@a.test", w.clk.Now().Add(time.Hour))
+	code, err := GrantName(ctx, o.cfg.DataDir, "marta.kolar@a.test", false, w.clk.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,14 +137,14 @@ func TestAttestedOfficeGrantKeepsChecks(t *testing.T) {
 		t.Fatalf("with the grant and the app: %v", err)
 	}
 	// A grant of a free name is used up too, so it never serves twice.
-	free, err := GrantName(ctx, o.cfg.DataDir, "elena.novak@a.test", w.clk.Now().Add(time.Hour))
+	free, err := GrantName(ctx, o.cfg.DataDir, "elena.novak@a.test", false, w.clk.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := w.newClient("elena.novak@a.test").RegisterWith(ctx, client.RegisterOptions{Prekeys: 1, Attester: p.ios(w.clk, "elena-apple"), Grant: free}); err != nil {
 		t.Fatal(err)
 	}
-	if stored, err := o.store.NameGrantCode(ctx, o.secrets.nameGrant("elena.novak@a.test", free).Name, w.clk.Now()); err != nil || stored != nil {
+	if g, err := o.nameGrant(ctx, "elena.novak@a.test", free, w.clk.Now()); err != nil || g != nil {
 		t.Fatalf("the grant of a free name stayed open: %v", err)
 	}
 }

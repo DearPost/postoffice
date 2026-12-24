@@ -45,7 +45,7 @@ var backupTables = map[string]string{
 	"reg_challenges": "0",
 
 	// A person's addresses, those they left with their pointers, the
-	// numbers of their changes and a deletion that waits: without them a
+	// changes that still count and a deletion that waits: without them a
 	// restored post office would give a name out again, forget a limit or
 	// keep an address its person asked to delete.
 	"address_changes":   "1",
@@ -84,7 +84,6 @@ var backupTables = map[string]string{
 	"push_handles":         "1",
 	"push_tickets":         "1",
 	"record_history":       "1",
-	"reg_accounts":         "1",
 	"reg_address_accounts": "1",
 	"reg_appattest_keys":   "1",
 	"reg_claim_adds":       "1",
@@ -94,6 +93,7 @@ var backupTables = map[string]string{
 	"reg_moves":            "1",
 	"reg_name_grants":      "1",
 	"reg_name_refusals":    "1",
+	"reg_places_freed":     "1",
 	"reg_rebinds":          "1",
 	"reg_skeletons":        "1",
 	"schema_migrations":    "1",

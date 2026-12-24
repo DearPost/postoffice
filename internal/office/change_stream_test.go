@@ -92,11 +92,11 @@ func TestStreamsFollowAChange(t *testing.T) {
 	send1(t, bob, "fresh@a.test", "to the middle one", client.SendOptions{})
 	letter("to the middle one", "taken back")
 
-	at, err := anna.DeleteAddress(ctx)
+	del, err := anna.DeleteAddress(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := take(desk, mac); n.DeletesAt != uint64(at.Unix()) {
+	if n := take(desk, mac); n.DeletesAt != uint64(del.At.Unix()) {
 		t.Fatalf("the Mac: %+v", n)
 	}
 	if err := mac.CancelDeletion(ctx); err != nil {

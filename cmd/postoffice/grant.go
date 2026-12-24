@@ -15,7 +15,7 @@ import (
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
-const grantUsage = "usage: postoffice grant-name NAME[@DOMAIN] [-for 10m] [-data DIR] [-domains LIST] [-register-base URL]"
+const grantUsage = "usage: postoffice grant-name [-beyond-limits] NAME[@DOMAIN] [-for 10m] [-data DIR] [-domains LIST] [-register-base URL]"
 
 // maxNameGrant is the longest an operator's grant of a name may last.
 const maxNameGrant = 7 * 24 * time.Hour
@@ -33,9 +33,11 @@ const registerLink = "https://dearpost.app/register"
 // Service names the operator may need, such as postoffice, can be
 // granted too; the other public name rules still apply. At a post
 // office whose registration is closed the grant is what lets the person
-// register at all, without a sign-in or an attestation. A NAME without a
-// domain is on the first of -domains. It writes to the database of the
-// office in -data, which may be running.
+// register at all, without a sign-in or an attestation. With -beyond-limits
+// the registration also passes the limits of the account and the device,
+// and uses neither: for a person whose case the limits did not foresee. A
+// NAME without a domain is on the first of -domains. It writes to the
+// database of the office in -data, which may be running.
 func grantName(args []string, getenv func(string) string, out io.Writer, now time.Time) error {
 	fs := flag.NewFlagSet("grant-name", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -48,6 +50,7 @@ func grantName(args []string, getenv func(string) string, out io.Writer, now tim
 	data := fs.String("data", env("DEARPOST_DATA", "/var/lib/dearpost"), "data directory of the post office")
 	domains := fs.String("domains", env("DEARPOST_DOMAINS", ""), "domains the post office serves")
 	d := fs.Duration("for", 10*time.Minute, "how long the grant lasts")
+	beyond := fs.Bool("beyond-limits", false, "let the registration pass the limits of the account and the device, and use neither")
 	base := fs.String("register-base", env("DEARPOST_REGISTER_BASE", registerLink), "link that opens registration in your app")
 	// Flags may come before or after the name.
 	var names []string
@@ -91,11 +94,14 @@ func grantName(args []string, getenv func(string) string, out io.Writer, now tim
 		return fmt.Errorf("%s is not one of -domains; the reserved file applies only to them", domain)
 	}
 	until := now.Add(*d)
-	code, err := office.GrantName(context.Background(), *data, addr, until)
+	code, err := office.GrantName(context.Background(), *data, addr, *beyond, until)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "Until %s the next registration of %s that carries this code passes the reserved file and the service names an operator may give out, once; the other public name rules still apply. With -registration closed it is the only way in, and needs neither a sign-in nor an app check. A new grant of the name voids this one.\n\n", until.UTC().Format(time.RFC3339), addr)
+	if *beyond {
+		fmt.Fprintf(out, "It passes the limits of the account and the device too, and uses neither. The sign-in and the app check stay.\n\n")
+	}
 	fmt.Fprintf(out, "Code: %s\n", dearpost.B64(code))
 	fmt.Fprintf(out, "Link: %s#name=%s&grant=%s\n", *base, url.QueryEscape(addr), dearpost.B64(code))
 	return nil

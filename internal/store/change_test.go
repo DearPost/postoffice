@@ -24,7 +24,7 @@ func person(t testing.TB, s *Store, address string, account []byte, now time.Tim
 	dev := devOf(address)
 	err := s.Register(ctx, Registration{
 		Address: address, NameHash: nameOf(address), Skeleton: nameOf("skeleton " + address), Record: []byte("record 1 of " + address),
-		DeviceID: dev, Account: account, MaxPerAccount: 10,
+		DeviceID: dev, Account: account, Places: PlaceLimits{Account: 10, OwnDomain: 10},
 		Prekeys: prekeys(dev, "one-time", 1, 5, now.Add(365*24*time.Hour).Unix()), MaxOneTime: 100,
 	}, now)
 	if err != nil {
@@ -38,9 +38,26 @@ func person(t testing.TB, s *Store, address string, account []byte, now time.Tim
 func changeTo(from string, fromVersion uint64, to string, version uint64) AddressChange {
 	return AddressChange{
 		Leaving: Leaving{Address: from, Version: fromVersion, Pointer: []byte(from + " to " + to), Issued: 1, Show: true, Body: sumOf([]byte(from + to + fmt.Sprint(fromVersion)))},
-		To:      to, Record: []byte(fmt.Sprintf("record %d of %s", version, to)), Version: version, Limit: 3, OwnDomainLimit: 10,
+		To:      to, Record: []byte(fmt.Sprintf("record %d of %s", version, to)), Version: version, Limits: ChangeLimits{Others: 3, OwnDomain: 10},
 		NameHash: nameOf(to), Skeleton: nameOf("skeleton " + to),
 	}
+}
+
+// changes returns how many changes a person has made of the current set of
+// 3, or of 10 on a domain they host here.
+func changes(t testing.TB, s *Store, person string, ownDomain bool, now time.Time) int {
+	t.Helper()
+	l := ChangeLimits{Others: 3, OwnDomain: 10}
+	r, err := s.ChangesLeft(ctx, person, ownDomain, l, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l.of(ownDomain) - r.Left
+}
+
+// freeing frees places by the limits of the tests here.
+func freeing(standing ...[]byte) Freeing {
+	return Freeing{Limits: PlaceLimits{Account: 3, OwnDomain: 10}, Standing: standing}
 }
 
 func mustChange(t testing.TB, s *Store, c AddressChange, now time.Time) {
@@ -148,7 +165,7 @@ func TestChangeTakesEverythingAlong(t *testing.T) {
 	checkInvariants(t, s)
 }
 
-func TestChangeLimitCountsPerAccountForGood(t *testing.T) {
+func TestChangeLimitCountsPerAccount(t *testing.T) {
 	s, clk, dir := openTest(t)
 	now := clk.Now()
 	account := []byte("one person")
@@ -157,8 +174,8 @@ func TestChangeLimitCountsPerAccountForGood(t *testing.T) {
 	person(t, s, "carl@b.test", nil, now) // registered without an account
 	mustChange(t, s, changeTo("anna@b.test", 1, "anna1@b.test", 1), now)
 	mustChange(t, s, changeTo("anna1@b.test", 1, "anna@b.test", 2), now) // back: no new name, not counted
-	if n, err := s.ChangesMade(ctx, "anna@b.test"); err != nil || n != 1 {
-		t.Fatalf("changes after taking an address back: %d %v", n, err)
+	if n := changes(t, s, "anna@b.test", false, now); n != 1 {
+		t.Fatalf("changes after taking an address back: %d", n)
 	}
 	mustChange(t, s, changeTo("second@b.test", 1, "third@b.test", 1), now)
 	mustChange(t, s, changeTo("anna@b.test", 2, "anna3@b.test", 1), now)
@@ -167,8 +184,8 @@ func TestChangeLimitCountsPerAccountForGood(t *testing.T) {
 	s.Close()
 	s = openAt(t, dir, testArea, clk)
 	defer s.Close()
-	if n, err := s.ChangesMade(ctx, "anna@b.test"); err != nil || n != 3 {
-		t.Fatalf("changes of the account: %d %v", n, err)
+	if n := changes(t, s, "anna@b.test", false, now); n != 3 {
+		t.Fatalf("changes of the account: %d", n)
 	}
 	for _, c := range []AddressChange{changeTo("anna3@b.test", 1, "anna2@b.test", 1), changeTo("third@b.test", 1, "fourth@b.test", 1)} {
 		if err := s.ChangeAddress(ctx, c, now); !errors.Is(err, ErrChangeLimit) {
@@ -182,24 +199,25 @@ func TestChangeLimitCountsPerAccountForGood(t *testing.T) {
 			t.Fatalf("a refused change left %s: %v", c.Address, err)
 		}
 	}
-	if n, err := s.ChangesMade(ctx, "carl@b.test"); err != nil || n != 1 {
-		t.Fatalf("changes without an account: %d %v", n, err)
+	if n := changes(t, s, "carl@b.test", false, now); n != 1 {
+		t.Fatalf("changes without an account: %d", n)
 	}
 	// No limit, and leaving for another post office always works.
 	// Above the limit the person still takes an address back.
 	mustChange(t, s, changeTo("anna3@b.test", 1, "anna1@b.test", 2), now)
-	if n, err := s.ChangesMade(ctx, "anna@b.test"); err != nil || n != 3 {
-		t.Fatalf("changes after taking back above the limit: %d %v", n, err)
+	if n := changes(t, s, "anna@b.test", false, now); n != 3 {
+		t.Fatalf("changes after taking back above the limit: %d", n)
 	}
 	free := changeTo("anna1@b.test", 2, "anna2@b.test", 1)
-	free.Limit = -1
+	free.Limits.Others = -1
 	mustChange(t, s, free, now)
-	if err := s.MoveAway(ctx, changeTo("anna2@b.test", 1, "anna@else.test", 1).Leaving, now.Add(time.Hour), now); err != nil {
+	if err := s.MoveAway(ctx, changeTo("anna2@b.test", 1, "anna@else.test", 1).Leaving, freeing(), now.Add(time.Hour), now); err != nil {
 		t.Fatalf("move away above the limit: %v", err)
 	}
-	// Changes are not addresses of the account.
-	if n, err := s.AccountIssued(ctx, account); err != nil || n != 2 {
-		t.Fatalf("addresses of the account: %d %v", n, err)
+	// Changes are not addresses of the account: one is in use, and the
+	// place of the one left has not come back yet.
+	if r, err := s.AccountPlaces(ctx, account, false, freeing().Limits, now); err != nil || r.Left != 1 || !r.Next.Equal(now.Add(7*24*time.Hour).Truncate(time.Second)) {
+		t.Fatalf("places of the account: %+v %v", r, err)
 	}
 }
 
@@ -219,7 +237,7 @@ func TestChangeRefusesWhatChangedMeanwhile(t *testing.T) {
 		t.Fatalf("an address that does not exist: %v", err)
 	}
 	// While a deletion waits, and while a rebind is on hold.
-	if _, err := s.AskDeletion(ctx, "anna@b.test", now.Add(time.Hour), Item{ID: randBytes(16)}, "anna@b.test", nil); err != nil {
+	if _, err := s.AskDeletion(ctx, "anna@b.test", now.Add(time.Hour), freeing(), Item{ID: randBytes(16)}, "anna@b.test", nil, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ChangeAddress(ctx, changeTo("anna@b.test", 1, "anna1@b.test", 1), now); !errors.Is(err, ErrConflict) {
@@ -301,7 +319,7 @@ func TestOneNameForOneOfMany(t *testing.T) {
 	}); ok != 1 {
 		t.Fatalf("%d changes of one address at once", ok)
 	}
-	if n, _ := s.ChangesMade(ctx, "p0@b.test"); n != 1 {
+	if n := changes(t, s, "p0@b.test", false, now); n != 1 {
 		t.Fatalf("%d changes counted", n)
 	}
 }
@@ -323,7 +341,7 @@ func TestMovedAwayDevicesAreForgottenLater(t *testing.T) {
 	}
 	l.Version, l.Devices = 2, [][]byte{other}
 	l.Notice = Item{ID: randBytes(16), Expires: now.Add(time.Hour).Unix(), Data: []byte("moved")}
-	if err := s.MoveAway(ctx, l, now.Add(7*24*time.Hour), now); err != nil {
+	if err := s.MoveAway(ctx, l, freeing(), now.Add(7*24*time.Hour), now); err != nil {
 		t.Fatal(err)
 	}
 	if got := pending(t, s, other); len(got) != 1 || got[0].Kind != KindAddress || string(got[0].Data) != "moved" {

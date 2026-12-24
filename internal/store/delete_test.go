@@ -14,11 +14,11 @@ import (
 
 func ask(t testing.TB, s *Store, person, address string, at time.Time, devices ...[]byte) time.Time {
 	t.Helper()
-	got, err := s.AskDeletion(ctx, person, at, Item{ID: randBytes(16), Expires: at.Unix(), Data: []byte("deletes")}, address, devices)
+	got, err := s.AskDeletion(ctx, person, at, freeing(), Item{ID: randBytes(16), Expires: at.Unix(), Data: []byte("deletes")}, address, devices, at.Add(-7*24*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return got
+	return got.At
 }
 
 func TestDeletionWaitsAndIsCancelled(t *testing.T) {
@@ -44,7 +44,7 @@ func TestDeletionWaitsAndIsCancelled(t *testing.T) {
 	if got := pending(t, s, other); len(got) != 1 || got[0].Kind != KindAddress {
 		t.Fatalf("notices: %+v", got)
 	}
-	if d, err := s.DeletePerson(ctx, "anna@b.test", nil, week.Add(-time.Second)); err != nil || len(d.Addresses) != 0 {
+	if d, err := s.DeletePerson(ctx, "anna@b.test", freeing(), week.Add(-time.Second)); err != nil || len(d.Addresses) != 0 {
 		t.Fatalf("deleted early: %+v %v", d, err)
 	}
 	if due, _ := s.DueDeletions(ctx, week, 10); len(due) != 1 {
@@ -60,10 +60,10 @@ func TestDeletionWaitsAndIsCancelled(t *testing.T) {
 		t.Fatalf("notices after the cancel: %d", len(got))
 	}
 	// A cancel between the list of due deletions and the deletion wins.
-	if d, err := s.DeletePerson(ctx, "anna@b.test", nil, week.Add(time.Hour)); err != nil || len(d.Addresses) != 0 {
+	if d, err := s.DeletePerson(ctx, "anna@b.test", freeing(), week.Add(time.Hour)); err != nil || len(d.Addresses) != 0 {
 		t.Fatalf("deleted after the cancel: %+v %v", d, err)
 	}
-	if _, err := s.AskDeletion(ctx, "nobody@b.test", week, Item{ID: randBytes(16)}, "nobody@b.test", nil); !errors.Is(err, ErrNotFound) {
+	if _, err := s.AskDeletion(ctx, "nobody@b.test", week, freeing(), Item{ID: randBytes(16)}, "nobody@b.test", nil, now); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("an address nobody has: %v", err)
 	}
 }
@@ -84,7 +84,7 @@ func TestRebindAndDeletion(t *testing.T) {
 	if due, err := s.DueDeletions(ctx, week, 10); err != nil || len(due) != 0 {
 		t.Fatalf("due with a rebind on hold: %v %v", due, err)
 	}
-	if _, err := s.DeletePerson(ctx, "anna@b.test", nil, week); !errors.Is(err, ErrConflict) {
+	if _, err := s.DeletePerson(ctx, "anna@b.test", freeing(), week); !errors.Is(err, ErrConflict) {
 		t.Fatalf("deleted with a rebind on hold: %v", err)
 	}
 	// A rebind that takes effect ends it: whoever asked does not hold the
@@ -92,8 +92,8 @@ func TestRebindAndDeletion(t *testing.T) {
 	if err := s.FinishRebind(ctx, "anna@b.test", 2, [][]byte{dev}, week.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if at, err := s.DeletionAt(ctx, "anna@b.test"); err != nil || !at.IsZero() {
-		t.Fatalf("the deletion still waits: %v %v", at, err)
+	if d, err := s.DeletionAt(ctx, "anna@b.test"); err != nil || !d.At.IsZero() {
+		t.Fatalf("the deletion still waits: %+v %v", d, err)
 	}
 }
 
@@ -181,7 +181,7 @@ func TestNothingOfADeletedPersonIsLeft(t *testing.T) {
 
 	ask(t, s, "anna@b.test", "anna@new.test", week)
 	clk.Advance(7 * 24 * time.Hour)
-	d, err := s.DeletePerson(ctx, "anna@b.test", [][]byte{[]byte("standing of anna")}, clk.Now())
+	d, err := s.DeletePerson(ctx, "anna@b.test", freeing([]byte("standing of anna")), clk.Now())
 	if err != nil || len(d.Addresses) != 2 || len(d.Domains) != 1 || d.Domains[0] != "empty.test" {
 		t.Fatalf("deleted %+v %v", d, err)
 	}
@@ -203,7 +203,7 @@ func TestNothingOfADeletedPersonIsLeft(t *testing.T) {
 			t.Errorf("%q is still in %s", text, strings.Join(at, ", "))
 		}
 	}
-	// What stays: the names, and the numbers of the account.
+	// What stays: the names, and what counts for the account.
 	for _, a := range []string{"anna@b.test", "anna@new.test"} {
 		if used, err := s.NameIssued(ctx, nameOf(a)); err != nil || !used {
 			t.Errorf("the name %s is free: %v", a, err)
@@ -215,10 +215,10 @@ func TestNothingOfADeletedPersonIsLeft(t *testing.T) {
 			t.Errorf("%s registered again: %v", a, err)
 		}
 	}
-	if n, err := s.AccountIssued(ctx, account); err != nil || n != 1 {
-		t.Errorf("addresses of the account: %d %v", n, err)
+	if n := count(t, s, `SELECT COUNT(*) FROM reg_places_freed WHERE account = ?`, account); n != 1 {
+		t.Errorf("places the account freed: %d", n)
 	}
-	if n := count(t, s, `SELECT changes FROM address_changes WHERE account = ?`, account); n != 1 {
+	if n := count(t, s, `SELECT COUNT(*) FROM address_changes WHERE account = ?`, account); n != 1 {
 		t.Errorf("changes of the account: %d", n)
 	}
 
@@ -243,8 +243,8 @@ func TestNothingOfADeletedPersonIsLeft(t *testing.T) {
 	}
 	checkInvariants(t, s)
 
-	// Nor in a backup taken now, in any byte of the file: only the numbers
-	// under the hash of the account stay, as in the database.
+	// Nor in a backup taken now, in any byte of the file: only what is kept
+	// under the hash of the account stays, as in the database.
 	out := filepath.Join(t.TempDir(), "backup.db")
 	if err := Backup(ctx, filepath.Join(dir, "postoffice.db"), out); err != nil {
 		t.Fatal(err)
@@ -299,7 +299,7 @@ func TestDeletedOwnerOfADomain(t *testing.T) {
 		}
 	}
 	ask(t, s, "owner@b.test", "self@own.test", now)
-	d, err := s.DeletePerson(ctx, "owner@b.test", nil, now)
+	d, err := s.DeletePerson(ctx, "owner@b.test", freeing(), now)
 	if err != nil || len(d.Domains) != 1 || d.Domains[0] != "own.test" {
 		t.Fatalf("%+v %v", d, err)
 	}

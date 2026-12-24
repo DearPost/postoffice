@@ -1600,7 +1600,7 @@ func addTarpitDomains(t *testing.T, a *testOffice, p *providers, accounts int, d
 			addr := fmt.Sprintf("tarpit%dx%d@a.test", i, j)
 			if err := a.store.Register(ctx, store.Registration{
 				Address: addr, NameHash: dearpost.AddressHash(addr), Skeleton: dearpost.SkeletonHash(addr),
-				Record: []byte("record"), DeviceID: []byte(addr), Account: fmt.Appendf(nil, "account %d", i), MaxPerAccount: 3,
+				Record: []byte("record"), DeviceID: []byte(addr), Account: fmt.Appendf(nil, "account %d", i), Places: store.PlaceLimits{Account: 3, OwnDomain: 10},
 			}, now); err != nil {
 				t.Fatal(err)
 			}

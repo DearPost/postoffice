@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -27,8 +26,9 @@ import (
 //	  reg_rebinds                    the time of the last cancelled rebind
 //	stays under the person (the first address here)
 //	  blocks, reg_address_accounts, reg_domains.owner, reg_grants.owner,
-//	  reg_hosted_addresses.owner, reg_claim_adds, address_deletions,
-//	  sender_standing and seen_hashes (by keyed hash), and as the sender:
+//	  reg_hosted_addresses.owner, reg_claim_adds, address_changes,
+//	  address_deletions, sender_standing and seen_hashes (by keyed hash),
+//	  and as the sender:
 //	  items.sender, unfinished uploads, cache_charges, cache_repeats,
 //	  uploads_finished, outbox_returns
 //	stays with the address left, for proofs and for good
@@ -43,9 +43,10 @@ import (
 // what happened to the address.
 const KindAddress = "address"
 
-// ErrChangeLimit means the account used up its changes of address of the
-// kind asked for: those to a new name, or those to a new name on a domain
-// the person hosts here, which are counted apart.
+// ErrChangeLimit means the account has no change of address of the kind
+// asked for left now: those to a new name, or those to a new name on a
+// domain the person hosts here, which are counted apart. It comes as a
+// LimitError.
 var ErrChangeLimit = errors.New("store: the account reached its limit of address changes")
 
 // AddressRow is an address this post office issued and did not delete.
@@ -94,6 +95,15 @@ func (s *Store) PersonOf(ctx context.Context, address string) (string, error) {
 // first. person is a name PersonOf returned.
 func (s *Store) AddressesOf(ctx context.Context, person string) ([]AddressRow, error) {
 	return addressesOf(ctx, s.rdb, person)
+}
+
+func personTx(ctx context.Context, tx *sql.Tx, address string) (string, error) {
+	var p string
+	err := tx.QueryRowContext(ctx, `SELECT person FROM addresses WHERE address = ?`, address).Scan(&p)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && p == "" {
+		return address, nil
+	}
+	return p, err
 }
 
 func addressesOf(ctx context.Context, q querier, person string) ([]AddressRow, error) {
@@ -245,73 +255,6 @@ func (s *Store) LastChange(ctx context.Context, person string) ([]byte, error) {
 	return h, err
 }
 
-// ChangesMade returns how many changes of address to a new name count
-// against a person: those of the registration account, or the person's own
-// without one. Changes to a new name on a domain the person hosts here are
-// counted apart (OwnDomainChangesMade).
-func (s *Store) ChangesMade(ctx context.Context, person string) (int, error) {
-	c, _, err := changesMade(ctx, s.rdb, person)
-	return c.others, err
-}
-
-// OwnDomainChangesMade returns how many changes to a new name on a domain
-// the person hosts here count against them, counted like ChangesMade.
-func (s *Store) OwnDomainChangesMade(ctx context.Context, person string) (int, error) {
-	c, _, err := changesMade(ctx, s.rdb, person)
-	return c.ownDomain, err
-}
-
-// changeCounts are the two numbers of changes of a person (section 6.8).
-type changeCounts struct {
-	others    int // to a new name anywhere but on a domain the person hosts here
-	ownDomain int // to a new name on a domain the person hosts here
-}
-
-// changesMade also returns the account the changes are counted under, nil
-// for a person without one.
-func changesMade(ctx context.Context, q rowQuerier, person string) (changeCounts, []byte, error) {
-	var account []byte
-	err := q.QueryRowContext(ctx, `SELECT account FROM reg_address_accounts WHERE address = ?`, person).Scan(&account)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return changeCounts{}, nil, err
-	}
-	var c changeCounts
-	if account != nil {
-		err = q.QueryRowContext(ctx, `SELECT changes, own_domain_changes FROM address_changes WHERE account = ?`, account).Scan(&c.others, &c.ownDomain)
-	} else {
-		err = q.QueryRowContext(ctx, `SELECT changes, own_domain_changes FROM address_people WHERE person = ?`, person).Scan(&c.others, &c.ownDomain)
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
-	}
-	return c, account, err
-}
-
-// countChange counts one change against a person, within limit (below 0:
-// none): one to a new name on a domain the person hosts here if ownDomain,
-// any other to a new name otherwise.
-func (w *wtx) countChange(person string, limit int, ownDomain bool) error {
-	c, account, err := changesMade(w.ctx, w.tx, person)
-	if err != nil {
-		return err
-	}
-	n, others, own := c.others, 1, 0
-	if ownDomain {
-		n, others, own = c.ownDomain, 0, 1
-	}
-	if limit >= 0 && n >= limit {
-		return ErrChangeLimit
-	}
-	if account != nil {
-		_, err = w.tx.ExecContext(w.ctx, `INSERT INTO address_changes(account, changes, own_domain_changes) VALUES (?, ?, ?)
-			ON CONFLICT(account) DO UPDATE SET changes = changes + excluded.changes, own_domain_changes = own_domain_changes + excluded.own_domain_changes`,
-			account, others, own)
-		return err
-	}
-	_, err = w.tx.ExecContext(w.ctx, `UPDATE address_people SET changes = changes + ?, own_domain_changes = own_domain_changes + ? WHERE person = ?`, others, own, person)
-	return err
-}
-
 // Leaving is what every change records about the address left.
 type Leaving struct {
 	Address string
@@ -335,10 +278,7 @@ type AddressChange struct {
 	// Settings, if set, are the settings of the new address; otherwise it
 	// starts with the defaults.
 	Settings *Settings
-	Limit    int // changes to a new name per account; below 0: none
-	// OwnDomainLimit is the limit of changes to a new name on a domain the
-	// person hosts here, which are counted apart; below 0: none.
-	OwnDomainLimit int
+	Limits   ChangeLimits
 
 	// For an address the person does not take back, as in a Registration.
 	NameHash           []byte
@@ -439,8 +379,8 @@ const itemKinds = `('envelope', 'return', 'rebind', 'domain', 'address')`
 // leaveAddress does, or if an address to take back changed; with
 // ErrChangeLimit, which an address taken back never gets; and with the
 // errors of a registration: ErrNameTaken, ErrGrant and ErrDomainFull. A new
-// name on a domain whose served claim is the person's own counts against
-// OwnDomainLimit, any other against Limit.
+// name on a domain whose served claim is the person's own counts apart from
+// any other (ChangeLimits).
 func (s *Store) ChangeAddress(ctx context.Context, c AddressChange, now time.Time) error {
 	return s.wtx(ctx, func(w *wtx) error {
 		tx := w.tx
@@ -461,11 +401,7 @@ func (s *Store) ChangeAddress(ctx context.Context, c AddressChange, now time.Tim
 			if err != nil {
 				return err
 			}
-			limit := c.Limit
-			if own {
-				limit = c.OwnDomainLimit
-			}
-			if err := w.countChange(person, limit, own); err != nil {
+			if err := w.countChange(person, c.Limits, own, now); err != nil {
 				return err
 			}
 		}
@@ -567,11 +503,11 @@ func (w *wtx) takeName(c AddressChange, person string, now time.Time) error {
 		}
 	}
 	if g := c.NameGrant; g != nil {
-		code, err := nameGrantTx(ctx, tx, g.Name, now)
+		cur, err := nameGrantTx(ctx, tx, g.Name, now)
 		if err != nil {
 			return err
 		}
-		if code == nil || !hmac.Equal(code, g.Code) {
+		if !cur.opens(g.Code) {
 			return ErrNameTaken
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM reg_name_grants WHERE name = ?`, g.Name); err != nil {
@@ -643,12 +579,26 @@ func (w *wtx) putNotice(it Item, address string, devices [][]byte) error {
 // MoveAway records that a person moved to another post office: the address
 // keeps its last record and the pointer, and its devices take what still
 // waits for them until forget (DueForget). It uses up no name, so it does
-// not count as a change. It fails with ErrConflict as ChangeAddress does.
-func (s *Store) MoveAway(ctx context.Context, l Leaving, forget, now time.Time) error {
+// not count as a change. The place of the address comes back to the account
+// as after a deletion. It fails with ErrConflict as ChangeAddress does.
+func (s *Store) MoveAway(ctx context.Context, l Leaving, f Freeing, forget, now time.Time) error {
 	return s.wtx(ctx, func(w *wtx) error {
-		person, err := w.leaveAddress(l, now)
+		// Read while the person still holds it.
+		person, err := personTx(ctx, w.tx, l.Address)
 		if err != nil {
 			return err
+		}
+		account, place, back, err := w.placeBack(person, f, now, now)
+		if err != nil {
+			return err
+		}
+		if _, err := w.leaveAddress(l, now); err != nil {
+			return err
+		}
+		if account != nil {
+			if err := w.freePlace(account, place, now, back); err != nil {
+				return err
+			}
 		}
 		if _, err := w.tx.ExecContext(ctx, `UPDATE address_people SET forget_at = ? WHERE person = ?`, forget.Unix(), person); err != nil {
 			return err

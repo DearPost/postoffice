@@ -251,7 +251,8 @@ func TestAPersonAndTheirContactsThroughChangesAndDeletion(t *testing.T) {
 	}
 
 	// ----- deletion -----
-	at, err := anna.DeleteAddress(ctx)
+	del, err := anna.DeleteAddress(ctx)
+	at := del.At
 	if err != nil || at.Sub(w.clk.Now()).Round(time.Minute) != 7*24*time.Hour {
 		t.Fatalf("deletion at %v, %v", at, err)
 	}
@@ -278,13 +279,13 @@ func TestAPersonAndTheirContactsThroughChangesAndDeletion(t *testing.T) {
 	if _, err := bob.Lookup(ctx, "a.last@a.test"); err != nil {
 		t.Fatalf("deleted after the cancel: %v", err)
 	}
-	if at, err = anna.DeleteAddress(ctx); err != nil {
+	if del, err = anna.DeleteAddress(ctx); err != nil {
 		t.Fatal(err)
 	}
 	w.clk.Advance(6 * 24 * time.Hour)
 	a.Sweep(ctx)
-	if again, err := mac.DeleteAddress(ctx); err != nil || !again.Equal(at) {
-		t.Fatalf("asked again: %v, was %v, %v", again, at, err)
+	if again, err := mac.DeleteAddress(ctx); err != nil || again != del {
+		t.Fatalf("asked again: %v, was %v, %v", again, del, err)
 	}
 	// Until then she writes and gets letters as before.
 	for _, c := range []*client.Client{anna, mac} {

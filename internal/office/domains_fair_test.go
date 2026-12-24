@@ -161,7 +161,7 @@ func fairLoad(t *testing.T, sh fairShape) {
 			addr := fmt.Sprintf("load%dx%d@a.test", i, j)
 			if err := a.store.Register(ctx, store.Registration{
 				Address: addr, NameHash: dearpost.AddressHash(addr), Skeleton: dearpost.SkeletonHash(addr),
-				Record: []byte("record"), DeviceID: []byte(addr), Account: accountKey(i), MaxPerAccount: 3,
+				Record: []byte("record"), DeviceID: []byte(addr), Account: accountKey(i), Places: store.PlaceLimits{Account: 3, OwnDomain: 10},
 			}, now); err != nil {
 				t.Fatal(err)
 			}

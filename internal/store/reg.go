@@ -144,8 +144,8 @@ type Registration struct {
 	DeviceID []byte
 	Proof    Proof
 
-	Account       []byte // keyed hash of the sign-in account; nil on open offices
-	MaxPerAccount int
+	Account []byte // keyed hash of the sign-in account; nil on open offices
+	Places  PlaceLimits
 
 	GrantHash          []byte // hosted domains only
 	HostedDomain       string
@@ -222,6 +222,7 @@ func (s *Store) Register(ctx context.Context, r Registration, now time.Time) err
 		if err := useProofTx(ctx, tx, r.Proof, now); err != nil {
 			return err
 		}
+		place := placeAccount
 		if r.HostedDomain != "" {
 			owner, err := checkGrantTx(ctx, tx, r.GrantHash, r.HostedDomain, r.Address, r.MaxHostedAddresses, now)
 			if err != nil {
@@ -233,33 +234,29 @@ func (s *Store) Register(ctx context.Context, r Registration, now time.Time) err
 			if _, err := tx.ExecContext(ctx, `INSERT INTO reg_hosted_addresses(address, domain, owner) VALUES (?, ?, ?)`, r.Address, r.HostedDomain, owner); err != nil {
 				return err
 			}
+			if own, err := ownedBy(ctx, tx, owner, r.Account); err != nil {
+				return err
+			} else if own {
+				place = placeOwnDomain
+			}
 		}
 		if g := r.NameGrant; g != nil {
-			code, err := nameGrantTx(ctx, tx, g.Name, now)
+			cur, err := nameGrantTx(ctx, tx, g.Name, now)
 			if err != nil {
 				return err
 			}
-			if code == nil || !hmac.Equal(code, g.Code) {
+			if !cur.opens(g.Code) {
 				return ErrNameTaken
+			}
+			if cur.Beyond {
+				place = placeNone
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM reg_name_grants WHERE name = ?`, g.Name); err != nil {
 				return err
 			}
 		}
 		if r.Account != nil {
-			var issued int
-			err := tx.QueryRowContext(ctx, `SELECT issued FROM reg_accounts WHERE account = ?`, r.Account).Scan(&issued)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			if issued >= r.MaxPerAccount {
-				return ErrAccountLimit
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO reg_accounts(account, issued) VALUES (?, 1)
-				ON CONFLICT(account) DO UPDATE SET issued = issued + 1`, r.Account); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO reg_address_accounts(address, account) VALUES (?, ?)`, r.Address, r.Account); err != nil {
+			if err := usePlace(ctx, tx, r.Address, r.Account, place, r.Places, now); err != nil {
 				return err
 			}
 		}
@@ -305,23 +302,19 @@ func (s *Store) SkeletonTaken(ctx context.Context, skeleton []byte) (bool, error
 	return err == nil, err
 }
 
-// AccountIssued returns how many addresses an account was ever issued.
-func (s *Store) AccountIssued(ctx context.Context, account []byte) (int, error) {
-	var n int
-	err := s.rdb.QueryRowContext(ctx, `SELECT issued FROM reg_accounts WHERE account = ?`, account).Scan(&n)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	return n, err
-}
-
 // NameGrant is the operator's grant of a name (postoffice grant-name):
 // keyed hashes of the address and of its one-time code with the address,
 // so the database alone tells neither.
 type NameGrant struct {
 	Name []byte
 	Code []byte
+	// Beyond lets the registration in beyond the limits of its account and
+	// its device: it holds no place (placeNone).
+	Beyond bool
 }
+
+// opens reports whether a stored grant is there and has this code.
+func (g NameGrant) opens(code []byte) bool { return g.Code != nil && hmac.Equal(g.Code, code) }
 
 // GrantNameAt stores a grant (as GrantName does) in the database at path,
 // of a post office that may be running. It takes neither the office's lock
@@ -351,8 +344,14 @@ func GrantNameAt(ctx context.Context, path string, nameHash []byte, g NameGrant,
 	case !errors.Is(err, sql.ErrNoRows):
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO reg_name_grants(name, code, expires) VALUES (?, ?, ?)
-		ON CONFLICT(name) DO UPDATE SET code = excluded.code, expires = excluded.expires`, g.Name, g.Code, expires.Unix()); err != nil {
+	var known int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('reg_name_grants') WHERE name = 'beyond'`).Scan(&known); err != nil {
+		return err
+	}
+	if known == 0 {
+		return errors.New("the database is of an older version: start this version of the post office once, then grant the name")
+	}
+	if _, err := tx.ExecContext(ctx, putNameGrantSQL, g.Name, g.Code, expires.Unix(), g.Beyond); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -362,26 +361,26 @@ func GrantNameAt(ctx context.Context, path string, nameHash []byte, g NameGrant,
 // grant's code pass the reserved file, once, until expires. A new grant of
 // the same name replaces the one before, whose code no longer works.
 func (s *Store) GrantName(ctx context.Context, g NameGrant, expires time.Time) error {
-	_, err := s.execW(ctx, `INSERT INTO reg_name_grants(name, code, expires) VALUES (?, ?, ?)
-		ON CONFLICT(name) DO UPDATE SET code = excluded.code, expires = excluded.expires`, g.Name, g.Code, expires.Unix())
+	_, err := s.execW(ctx, putNameGrantSQL, g.Name, g.Code, expires.Unix(), g.Beyond)
 	return err
 }
 
-// NameGrantCode returns the keyed hash of the code of the operator's open
-// grant of a name, or nil if there is none.
-func (s *Store) NameGrantCode(ctx context.Context, name []byte, now time.Time) ([]byte, error) {
+const putNameGrantSQL = `INSERT INTO reg_name_grants(name, code, expires, beyond) VALUES (?, ?, ?, ?)
+	ON CONFLICT(name) DO UPDATE SET code = excluded.code, expires = excluded.expires, beyond = excluded.beyond`
+
+// OpenNameGrant returns the operator's open grant of a name; without one,
+// its code is nil.
+func (s *Store) OpenNameGrant(ctx context.Context, name []byte, now time.Time) (NameGrant, error) {
 	return nameGrantTx(ctx, s.db, name, now)
 }
 
-func nameGrantTx(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, name []byte, now time.Time) ([]byte, error) {
-	var code []byte
-	err := q.QueryRowContext(ctx, `SELECT code FROM reg_name_grants WHERE name = ? AND expires > ?`, name, now.Unix()).Scan(&code)
+func nameGrantTx(ctx context.Context, q rowQuerier, name []byte, now time.Time) (NameGrant, error) {
+	g := NameGrant{Name: name}
+	err := q.QueryRowContext(ctx, `SELECT code, beyond FROM reg_name_grants WHERE name = ? AND expires > ?`, name, now.Unix()).Scan(&g.Code, &g.Beyond)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return NameGrant{Name: name}, nil
 	}
-	return code, err
+	return g, err
 }
 
 // NameRefusals returns how many names an account was refused within its
@@ -761,11 +760,8 @@ func (s *Store) AddDomain(ctx context.Context, d HostedDomain, lim ClaimLimits, 
 			return ErrTooManyPending
 		}
 		if lim.Adds > 0 {
-			var key []byte
-			err := tx.QueryRowContext(ctx, `SELECT account FROM reg_address_accounts WHERE address = ?`, d.Owner).Scan(&key)
-			if errors.Is(err, sql.ErrNoRows) {
-				key = []byte("address:" + d.Owner)
-			} else if err != nil {
+			key, err := accountOf(ctx, tx, d.Owner)
+			if err != nil {
 				return err
 			}
 			var adds int
@@ -1233,8 +1229,9 @@ func (s *Store) AddGrant(ctx context.Context, hash []byte, domain, owner, addres
 }
 
 // PruneRegistration drops used challenges, grants, the operator's grants
-// of names and counts of refused names past their expiry, App Attest keys unused for keyAge, and finished
-// rebinds older than rebindAge.
+// of names and counts of refused names past their expiry, App Attest keys
+// unused for keyAge, finished rebinds older than rebindAge, and the changes
+// of address and places given up that count for nothing any more.
 func (s *Store) PruneRegistration(ctx context.Context, now time.Time, keyAge, rebindAge, moveAge time.Duration) error {
 	for _, q := range []struct {
 		sql string
@@ -1245,6 +1242,8 @@ func (s *Store) PruneRegistration(ctx context.Context, now time.Time, keyAge, re
 		{`DELETE FROM reg_name_refusals WHERE until <= ?`, now.Unix()},
 		{`DELETE FROM reg_claim_adds WHERE until <= ?`, now.Unix()},
 		{`DELETE FROM reg_name_grants WHERE expires <= ?`, now.Unix()},
+		{`DELETE FROM address_changes WHERE at <= ?`, now.Add(-limitYear).Unix()},
+		{`DELETE FROM reg_places_freed WHERE at <= ?1 AND back <= ?1 + 365 * 86400`, now.Add(-limitYear).Unix()},
 		{`DELETE FROM reg_appattest_keys WHERE last_used < ?`, now.Add(-keyAge).Unix()},
 		{`DELETE FROM reg_rebinds WHERE state != 'pending' AND MAX(active_from, cancelled_at) < ?`, now.Add(-rebindAge).Unix()},
 		{`DELETE FROM reg_moves WHERE address IN (SELECT address FROM reg_hosted_addresses WHERE closed != 0 AND closed < ?)`, now.Add(-moveAge).Unix()},

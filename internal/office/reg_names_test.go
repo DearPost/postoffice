@@ -256,7 +256,7 @@ func TestOperatorNameGrant(t *testing.T) {
 	o.log = slog.New(slog.NewTextHandler(&logs, nil))
 	grant := func(addr string, d time.Duration) []byte {
 		t.Helper()
-		code, err := GrantName(ctx, o.cfg.DataDir, addr, w.clk.Now().Add(d))
+		code, err := GrantName(ctx, o.cfg.DataDir, addr, false, w.clk.Now().Add(d))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -264,11 +264,11 @@ func TestOperatorNameGrant(t *testing.T) {
 	}
 	open := func(addr string, code []byte) bool {
 		t.Helper()
-		stored, err := o.store.NameGrantCode(ctx, o.secrets.nameGrant(addr, code).Name, w.clk.Now())
+		g, err := o.store.OpenNameGrant(ctx, o.secrets.nameGrant(addr, code).Name, w.clk.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
-		return stored != nil
+		return g.Code != nil
 	}
 	code := grant("marta.kolar@a.test", time.Hour)
 	w.clk.Advance(5 * time.Minute)

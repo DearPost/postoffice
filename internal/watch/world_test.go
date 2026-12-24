@@ -450,7 +450,7 @@ func (x *watched) register() {
 	var gs []conformance.Grant
 	for _, d := range []string{"one.test", "two.test"} {
 		a := "quiet.harbour@" + d
-		code, err := office.GrantName(context.Background(), x.w.offices[d].dir, a, x.w.now().Add(30*time.Minute))
+		code, err := office.GrantName(context.Background(), x.w.offices[d].dir, a, false, x.w.now().Add(30*time.Minute))
 		if err != nil {
 			x.w.t.Fatal(err)
 		}

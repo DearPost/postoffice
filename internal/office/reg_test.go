@@ -110,6 +110,12 @@ func (d *fakeDNS) setZones(unsigned, stale bool) {
 	d.unsigned, d.stale = unsigned, stale
 }
 
+func (d *fakeDNS) setFresh(on bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.unfresh = !on
+}
+
 func newFakeDNS() *fakeDNS {
 	return &fakeDNS{txt: map[string][]string{}, srv: map[string][]*net.SRV{}, lookups: map[string]int{}}
 }

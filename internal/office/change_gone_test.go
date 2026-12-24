@@ -94,7 +94,7 @@ func TestHiddenDeletedAndClosedAnswerAlike(t *testing.T) {
 	w.clk.Advance(dearpost.DeletionDelay + time.Minute)
 	a.Sweep(ctx)
 	// The same office holds a closed address of a hosted domain.
-	rec := httptestRecorder(func(rw http.ResponseWriter) { a.writeClosed(rw, ctx, "closed@hosted.test") })
+	rec := httptestRecorder(func(rw http.ResponseWriter) { a.writeClosed(rw, ctx, "closed@hosted.test", 0, false) })
 
 	want := answers(t, w, local, remote, b, env, "hidden@a.test")
 	for name, got := range want {

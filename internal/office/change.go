@@ -334,9 +334,17 @@ func (o *Office) change(r *http.Request, a *addressOwner, c *dearpost.AddressCha
 	// the person can always undo a change, also one made by someone who got
 	// past the device's lock. For any other name the limit comes first, so
 	// that a person without changes left learns nothing about names. A new
-	// name on a domain the person hosts here counts apart (section 6.8).
+	// name on a domain the person hosts here counts apart (section 6.8), and
+	// a change from an address closed with its domain does not count
+	// (section 5.3).
 	own := o.isOwnDomain(domain)
-	if !mine {
+	free := false
+	if !a.closed.IsZero() {
+		if free, err = o.store.FreeChange(ctx, a.address); err != nil {
+			return internalError(o, err)
+		}
+	}
+	if !mine && !free {
 		hosts := false
 		if !own {
 			if hosts, err = o.hostsDomain(ctx, a.person, domain); err != nil {
@@ -534,9 +542,8 @@ func (o *Office) changeError(err error) *apiError {
 }
 
 // handleMove says what an address the person left answers (section 6.8),
-// and keeps the pointer a device of a closed address leaves, which is the
-// only request it may still make, for dearpost.MovePointerWindow after the
-// closure (section 5.3).
+// and keeps the pointer a device of a closed address leaves, for
+// dearpost.MovePointerWindow after the closure (section 5.3).
 func (o *Office) handleMove(w http.ResponseWriter, r *http.Request) {
 	a, body, ok := o.readOwner(w, r, true)
 	if !ok {

@@ -380,10 +380,15 @@ const itemKinds = `('envelope', 'return', 'rebind', 'domain', 'address')`
 // ErrChangeLimit, which an address taken back never gets; and with the
 // errors of a registration: ErrNameTaken, ErrGrant and ErrDomainFull. A new
 // name on a domain whose served claim is the person's own counts apart from
-// any other (ChangeLimits).
+// any other (ChangeLimits), and a change from an address closed with its
+// domain does not count (freeChange).
 func (s *Store) ChangeAddress(ctx context.Context, c AddressChange, now time.Time) error {
 	return s.wtx(ctx, func(w *wtx) error {
 		tx := w.tx
+		free, err := freeChange(ctx, tx, c.Address) // read while the person still has it
+		if err != nil {
+			return err
+		}
 		person, err := w.leaveAddress(c.Leaving, now)
 		if err != nil {
 			return err
@@ -396,7 +401,7 @@ func (s *Store) ChangeAddress(ctx context.Context, c AddressChange, now time.Tim
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if back := err == nil && owner == person && left != 0; !back {
+		if back := err == nil && owner == person && left != 0; !back && !free {
 			own, err := w.hostsDomain(person, c.HostedDomain)
 			if err != nil {
 				return err

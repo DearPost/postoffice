@@ -290,8 +290,11 @@ func (o *Office) storedAddress(ctx context.Context, address string) (store.Addre
 // such address", so senders do not fall back to ordinary email, with the
 // move pointer its owner left, if any (PROTOCOL.md, sections 5.3 and 6.8).
 // The answer for an address that its person left without showing it, or
-// deleted, is the same as for one closed without a pointer.
-func (o *Office) writeClosed(w http.ResponseWriter, ctx context.Context, address string) {
+// deleted, is the same as for one closed without a pointer. own says that
+// the person asks: the answer then carries the last record of an address
+// closed with its domain, with its proof, as a change to another address
+// starts from it (section 6.8). since is the kt_since of a lookup.
+func (o *Office) writeClosed(w http.ResponseWriter, ctx context.Context, address string, since uint64, own bool) {
 	e := dearpost.ErrorResponse{Error: dearpost.ErrCodeAddressClosed, Message: "the address is closed"}
 	raw, err := o.store.MovePointer(ctx, address, o.cfg.Now().Add(-dearpost.MovePointerKept))
 	if err != nil {
@@ -300,6 +303,16 @@ func (o *Office) writeClosed(w http.ResponseWriter, ctx context.Context, address
 	var m dearpost.MovePointer
 	if raw != nil && dearpost.Unmarshal(raw, &m) == nil {
 		e.Move = &m
+	}
+	if own {
+		closed, err := o.addressClosed(ctx, address)
+		if err == nil && !closed.IsZero() {
+			e.Record, e.KTProof, err = o.kt.proof(ctx, address, since)
+		}
+		if err != nil {
+			o.internal(w, err)
+			return
+		}
 	}
 	writeCBOR(w, http.StatusGone, e)
 }
@@ -311,7 +324,7 @@ func (o *Office) writeGone(w http.ResponseWriter, ctx context.Context, address s
 		o.writeMoved(w, ctx, address, since)
 		return
 	}
-	o.writeClosed(w, ctx, address)
+	o.writeClosed(w, ctx, address, since, false)
 }
 
 // writeMoved answers 410 address-moved for an address its person left: its
@@ -339,7 +352,7 @@ func (o *Office) writeMoved(w http.ResponseWriter, ctx context.Context, address 
 		return
 	}
 	if rec == nil {
-		o.writeClosed(w, ctx, address) // deleted this moment
+		o.writeClosed(w, ctx, address, since, false) // deleted this moment
 		return
 	}
 	writeCBOR(w, http.StatusGone, dearpost.ErrorResponse{
@@ -368,7 +381,7 @@ func (o *Office) answeredGone(w http.ResponseWriter, ctx context.Context, addres
 				}
 			}
 		}
-		o.writeClosed(w, ctx, address)
+		o.writeClosed(w, ctx, address, since, own)
 	default:
 		o.internal(w, err)
 	}

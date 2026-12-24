@@ -1,0 +1,435 @@
+package office
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/DearPost/postoffice/internal/store"
+	"github.com/DearPost/protocol/go/client"
+	"github.com/DearPost/protocol/go/dearpost"
+)
+
+// Hosted domains that pass to somebody with an address on them, and the
+// people whose address was closed with a domain (PROTOCOL.md, section 5.3).
+
+// hostedWorld is an attested post office a.test that serves testHostedName
+// for holder@a.test.
+func hostedWorld(t *testing.T) (*world, *providers, *client.Client, dearpost.DomainStatus) {
+	t.Helper()
+	ctx := context.Background()
+	w, p := newAttestedWorld(t, 0, "a.test")
+	owner, err := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := owner.AddDomain(ctx, testHostedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.dns.set(st)
+	if st, err = owner.VerifyDomain(ctx, testHostedName); err != nil || st.State != dearpost.DomainActive {
+		t.Fatalf("verify: %+v %v", st, err)
+	}
+	return w, p, owner, st
+}
+
+// onDomain registers name on the hosted domain with a grant of its owner.
+func onDomain(t *testing.T, w *world, p *providers, owner *client.Client, name string) *client.Client {
+	t.Helper()
+	g, err := owner.GrantAddress(context.Background(), name+"@"+testHostedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := w.register(name+"@"+testHostedName, p.ios(w.clk, name+"-apple"), g.Grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// domainAlertsOf returns the alerts about domains in the inbox of a device,
+// and acknowledges them.
+func domainAlertsOf(t *testing.T, c *client.Client) []dearpost.DomainAlert {
+	t.Helper()
+	var out []dearpost.DomainAlert
+	for _, it := range inboxItems(t, c) {
+		if it.Domain == nil {
+			continue
+		}
+		out = append(out, *it.Domain)
+		if err := c.Ack(context.Background(), it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out
+}
+
+func checkHours(w *world, o *testOffice, n int) {
+	for range n {
+		w.clk.Advance(time.Hour)
+		o.CheckDueDomains(context.Background())
+	}
+}
+
+func TestHandOverADomain(t *testing.T) {
+	w, p, owner, st := hostedWorld(t)
+	ctx := context.Background()
+	a := w.offices["a.test"]
+	carol, dan := onDomain(t, w, p, owner, "carol"), onDomain(t, w, p, owner, "dan")
+	mac, carolMac := another(t, w, owner), another(t, w, carol)
+	bob, err := w.register("bob@a.test", p.ios(w.clk, "bob-apple"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := owner.GrantAddress(ctx, "erin@"+testHostedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Carol claimed the domain herself before, which was hopeless.
+	if _, err := carol.AddDomain(ctx, testHostedName); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, x := range []struct {
+		what   string
+		c      *client.Client
+		domain string
+		to     string
+		code   string
+	}{
+		{"by somebody else", carol, testHostedName, "dan@" + testHostedName, dearpost.ErrCodeConflict}, // her claim is pending
+		{"by a stranger", bob, testHostedName, "dan@" + testHostedName, dearpost.ErrCodeNoSuchDomain},
+		{"to an address elsewhere", owner, testHostedName, "bob@a.test", dearpost.ErrCodeBadRequest},
+		{"to a name nobody has", owner, testHostedName, "nobody@" + testHostedName, dearpost.ErrCodeConflict},
+		{"another domain", owner, "other.example.org", "dan@" + testHostedName, dearpost.ErrCodeNoSuchDomain},
+	} {
+		if err := x.c.HandOverDomain(ctx, x.domain, x.to); errCode(err) != x.code {
+			t.Fatalf("%s: %v", x.what, err)
+		}
+	}
+	// An address about to be deleted would leave the domain without an
+	// owner again.
+	if _, err := dan.DeleteAddress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.HandOverDomain(ctx, testHostedName, "dan@"+testHostedName); errCode(err) != dearpost.ErrCodeConflict {
+		t.Fatalf("to an address that waits for its deletion: %v", err)
+	}
+	if err := dan.CancelDeletion(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []*client.Client{owner, mac, carol, carolMac} {
+		domainAlertsOf(t, c)
+	}
+	if err := owner.HandOverDomain(ctx, testHostedName, "carol@"+testHostedName); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range []*client.Client{owner, mac, carol, carolMac} {
+		got := domainAlertsOf(t, c)
+		if len(got) != 1 || got[0].Event != dearpost.DomainEventHandedOver || got[0].Domain != testHostedName || got[0].To != "carol@"+testHostedName || got[0].At != uint64(w.clk.Now().Unix()) {
+			t.Fatalf("device %d hears %+v", i, got)
+		}
+	}
+	if err := owner.HandOverDomain(ctx, testHostedName, "carol@"+testHostedName); errCode(err) != dearpost.ErrCodeNoSuchDomain {
+		t.Fatalf("handed over twice: %v", err)
+	}
+	if list, err := owner.Domains(ctx); err != nil || len(list) != 0 {
+		t.Fatalf("domains of the last owner: %+v %v", list, err)
+	}
+	list, err := carol.Domains(ctx)
+	if err != nil || len(list) != 1 || list[0].State != dearpost.DomainActive || list[0].TXTValue != st.TXTValue || list[0].SRVTarget != st.SRVTarget {
+		t.Fatalf("domains of the new owner: %+v %v", list, err)
+	}
+	// The records stand as they are, everybody keeps the address, and the
+	// grants given out before still open.
+	checkHours(w, a, 5*24)
+	if s, err := carol.DomainStatus(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive {
+		t.Fatalf("after 5 days of checks: %+v %v", s, err)
+	}
+	send1(t, bob, "dan@"+testHostedName, "Hello", client.SendOptions{})
+	if got := openAll(t, dan); len(got) != 1 {
+		t.Fatalf("%d letters", len(got))
+	}
+	if _, err := w.register("erin@"+testHostedName, p.ios(w.clk, "erin-apple"), grant.Grant); err != nil {
+		t.Fatalf("a grant from before: %v", err)
+	}
+	onDomain(t, w, p, carol, "fay")
+	if _, err := owner.GrantAddress(ctx, "gus@"+testHostedName); errCode(err) != dearpost.ErrCodeNoSuchDomain {
+		t.Fatalf("a grant of the last owner: %v", err)
+	}
+	// The last owner goes for good; the domain does not notice.
+	if _, err := owner.DeleteAddress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.clk.Advance(dearpost.DeletionDelay + time.Minute)
+	a.Sweep(ctx)
+	if s, err := carol.DomainStatus(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive {
+		t.Fatalf("after the last owner's deletion: %+v %v", s, err)
+	}
+}
+
+// TestDomainWithoutAnOwner: once the owner of a domain deleted the address,
+// somebody with an address on it gets it after the usual run of checks,
+// also if the zone is not signed, and nobody's address is closed.
+func TestDomainWithoutAnOwner(t *testing.T) {
+	w, p, owner, st := hostedWorld(t)
+	ctx := context.Background()
+	a := w.offices["a.test"]
+	carol, dan := onDomain(t, w, p, owner, "carol"), onDomain(t, w, p, owner, "dan")
+	bob, err := w.register("bob@a.test", p.ios(w.clk, "bob-apple"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.DeleteAddress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.clk.Advance(dearpost.DeletionDelay + time.Minute)
+	a.Sweep(ctx)
+	p.dns.setZones(true, false) // not signed
+
+	add := func(c *client.Client) dearpost.DomainStatus {
+		t.Helper()
+		s, err := c.AddDomain(ctx, testHostedName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.dns.set(s)
+		return s
+	}
+	if s := add(bob); s.Problem != problemInUse {
+		t.Fatalf("a stranger's claim: %+v", s)
+	}
+	if s := add(carol); s.State != dearpost.DomainPending || s.Problem != problemTakeoverWait {
+		t.Fatalf("the claim of somebody on the domain: %+v", s)
+	}
+	stored := func(owner string) store.HostedDomain {
+		t.Helper()
+		hd, err := a.store.Domain(ctx, testHostedName, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hd
+	}
+	// A check asked for looks nothing up and changes nothing.
+	n := p.dns.txtLookups(st.TXTName)
+	if s, err := carol.VerifyDomain(ctx, testHostedName); err != nil || s.State != dearpost.DomainPending || p.dns.txtLookups(st.TXTName) != n {
+		t.Fatalf("a check asked for: %+v %v", s, err)
+	}
+	// Answers that are not shown fresh count for nothing.
+	p.dns.setFresh(false)
+	checkHours(w, a, 4*24)
+	if hd := stored("carol@" + testHostedName); hd.State != store.DomainPending || hd.StreakChecks != 0 {
+		t.Fatalf("on answers not shown fresh: %+v", hd)
+	}
+	p.dns.setFresh(true)
+	checkHours(w, a, 71)
+	if hd := stored("carol@" + testHostedName); hd.State != store.DomainPending || hd.StreakChecks < 10 {
+		t.Fatalf("before 72 hours: %+v", hd)
+	}
+	checkHours(w, a, 30)
+	if s, err := carol.DomainStatus(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive {
+		t.Fatalf("after 72 hours of checks: %+v %v", s, err)
+	}
+	if hd, err := a.store.Domain(ctx, testHostedName, "bob@a.test"); err == nil {
+		t.Fatalf("the stranger's claim: %+v", hd)
+	}
+	for _, c := range []*client.Client{carol, dan} {
+		if _, err := bob.Lookup(ctx, c.Device.Address); err != nil {
+			t.Fatalf("%s: %v", c.Device.Address, err)
+		}
+		if _, err := c.UploadPrekeys(ctx, 1, false); err != nil {
+			t.Fatalf("%s: %v", c.Device.Address, err)
+		}
+	}
+	if n, err := a.store.HostedAddresses(ctx, testHostedName, "carol@"+testHostedName); err != nil || n != 2 {
+		t.Fatalf("addresses of the new owner: %d %v", n, err)
+	}
+	onDomain(t, w, p, carol, "erin")
+}
+
+// TestHeirReplacesTheRecords: whoever takes a domain without an owner may
+// replace its old TXT record. The domain is then suspended on the way, and
+// the run of checks goes on.
+func TestHeirReplacesTheRecords(t *testing.T) {
+	w, p, owner, st := hostedWorld(t)
+	ctx := context.Background()
+	a := w.offices["a.test"]
+	carol, dan := onDomain(t, w, p, owner, "carol"), onDomain(t, w, p, owner, "dan")
+	if _, err := owner.DeleteAddress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.clk.Advance(dearpost.DeletionDelay + time.Minute)
+	a.Sweep(ctx)
+	s, err := carol.AddDomain(ctx, testHostedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.dns.clear(st)
+	p.dns.set(s)
+	checkHours(w, a, 90)
+	if s, err = carol.DomainStatus(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive || !a.isHosted(testHostedName) {
+		t.Fatalf("after 90 hours: %+v %v", s, err)
+	}
+	if _, err := carol.Lookup(ctx, dan.Device.Address); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDomainNobodyIsOn: once nobody has an address on a domain without an
+// owner, anybody can claim it like a new one.
+func TestDomainNobodyIsOn(t *testing.T) {
+	w, p, owner, _ := hostedWorld(t)
+	ctx := context.Background()
+	a := w.offices["a.test"]
+	carol := onDomain(t, w, p, owner, "carol")
+	for _, c := range []*client.Client{owner, carol} {
+		if _, err := c.DeleteAddress(ctx); err != nil {
+			t.Fatal(err)
+		}
+		w.clk.Advance(dearpost.DeletionDelay + time.Minute)
+		a.Sweep(ctx)
+	}
+	a.CheckDueDomains(ctx)
+	if a.isHosted(testHostedName) {
+		t.Fatal("still served")
+	}
+	bob, err := w.register("bob@a.test", p.ios(w.clk, "bob-apple"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := bob.AddDomain(ctx, testHostedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.dns.set(s)
+	if s, err = bob.VerifyDomain(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive {
+		t.Fatalf("claimed anew: %+v %v", s, err)
+	}
+}
+
+// passDomain has the domain pass from owner to a new person as one that was
+// sold, and returns their client.
+func passDomain(t *testing.T, w *world, p *providers, st dearpost.DomainStatus, to string) *client.Client {
+	t.Helper()
+	ctx := context.Background()
+	a := w.offices["a.test"]
+	next, err := w.register(to+"@a.test", p.ios(w.clk, to+"-apple"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := next.AddDomain(ctx, testHostedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.dns.clear(st)
+	p.dns.set(s)
+	for i := 0; s.State != dearpost.DomainActive; i++ {
+		if i > 10*24 {
+			t.Fatalf("the domain does not pass on: %+v", s)
+		}
+		checkHours(w, a, 1)
+		if s, err = next.DomainStatus(ctx, testHostedName); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return next
+}
+
+// TestClosedAddressChanges: somebody whose address was closed with its
+// domain takes another one here, which uses neither a change nor a place,
+// and stays the person their contacts know.
+func TestClosedAddressChanges(t *testing.T) {
+	w, p, owner, st := hostedWorld(t)
+	ctx := context.Background()
+	carol := onDomain(t, w, p, owner, "carol")
+	mac := another(t, w, carol)
+	bob, err := w.register("bob@a.test", p.ios(w.clk, "bob-apple"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	carolOfBob := pinned(carol)
+	before := settingsOf(t, carol)
+	passDomain(t, w, p, st, "next")
+
+	// The devices learn that the address is closed, and its last record;
+	// anybody else only the former.
+	var ae *client.APIError
+	if _, err := carol.Lookup(ctx, carol.Device.Address); !errors.As(err, &ae) || ae.Code != dearpost.ErrCodeAddressClosed || ae.Record == nil {
+		t.Fatalf("the own address: %+v", err)
+	}
+	if _, err := bob.Lookup(ctx, carol.Device.Address); !errors.As(err, &ae) || ae.Code != dearpost.ErrCodeAddressClosed || ae.Record != nil {
+		t.Fatalf("the address of somebody else: %+v", err)
+	}
+	if _, _, err := carol.Settings(ctx); errCode(err) != dearpost.ErrCodeAddressClosed {
+		t.Fatalf("settings: %v", err)
+	}
+	if _, err := carol.ChangeAddress(ctx, "holder@a.test", client.ChangeOptions{}); errCode(err) != dearpost.ErrCodeNameTaken {
+		t.Fatalf("a change to a taken name: %v", err)
+	}
+	mustMove(t, carol, "carol.new@a.test", client.ChangeOptions{})
+	if s := settingsOf(t, carol); left(s.ChangesLeft) != 3 || left(s.AddressesLeft) != left(before.AddressesLeft) || !slices.Equal(s.Left, []dearpost.LeftAddress{{Address: "carol@" + testHostedName, Show: true}}) {
+		t.Fatalf("settings: %+v, before %+v", s, before)
+	}
+	if n := takeNotices(t, mac); len(n) != 1 || n[0].Changed == nil || mac.Device.Address != "carol.new@a.test" {
+		t.Fatalf("the Mac: %+v", n)
+	}
+	// Bob, who knows her, finds her at the new address.
+	if moved, err := bob.FollowContact(ctx, carolOfBob); err != nil || !moved || carolOfBob.Address != "carol.new@a.test" {
+		t.Fatalf("followed to %s, %v", carolOfBob.Address, err)
+	}
+	send1(t, bob, "carol.new@a.test", "Hello again", client.SendOptions{ExpectedIdentity: &carolOfBob.Identity})
+	if got := openAll(t, carol); len(got) != 1 {
+		t.Fatalf("%d letters", len(got))
+	}
+	// From here on she changes like anybody.
+	mustMove(t, carol, "carol.newer@a.test", client.ChangeOptions{})
+	if s := settingsOf(t, carol); left(s.ChangesLeft) != 2 {
+		t.Fatalf("settings: %+v", s)
+	}
+}
+
+// TestClosedOwnDomainAddressChanges: the addresses somebody had on a domain
+// of their own hold none of the places of the account, so a change away
+// from them counts: otherwise whoever passes a domain on would get ten
+// other names for it.
+func TestClosedOwnDomainAddressChanges(t *testing.T) {
+	w, p, owner, st := hostedWorld(t)
+	ctx := context.Background()
+	g, err := owner.GrantAddress(ctx, "own@"+testHostedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, err := w.register("own@"+testHostedName, p.ios(w.clk, "owner-apple"), g.Grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := onDomain(t, w, p, owner, "other")
+	passDomain(t, w, p, st, "next")
+	mustMove(t, own, "own.new@a.test", client.ChangeOptions{})
+	if s := settingsOf(t, own); left(s.ChangesLeft) != 2 {
+		t.Fatalf("settings: %+v", s)
+	}
+	// A closed address can be deleted too.
+	del, err := other.DeleteAddress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.CancelDeletion(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if del, err = other.DeleteAddress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.clk.Advance(del.At.Sub(w.clk.Now()) + time.Second)
+	w.offices["a.test"].Sweep(ctx)
+	if _, err := own.Lookup(ctx, other.Device.Address); errCode(err) != dearpost.ErrCodeAddressClosed {
+		t.Fatalf("the deleted address: %v", err)
+	}
+	if _, err := w.offices["a.test"].store.Address(ctx, other.Device.Address); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("not deleted: %v", err)
+	}
+}

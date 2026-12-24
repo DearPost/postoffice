@@ -206,10 +206,15 @@ func run(opts *options, log *slog.Logger) error {
 		mux.Handle("GET /metrics", o.MetricsHandler())
 		mux.Handle("GET /healthz", o.Handler())
 		mux.Handle("GET /readyz", o.Handler())
-		ms := quietServer(&http.Server{Addr: opts.metricsListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
-			ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10})
-		servers = append(servers, ms)
-		go func() { errc <- ms.ListenAndServe() }()
+		ms := quietServer(&http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10})
+		if ln, err := listen(opts.metricsListen); err != nil {
+			// People's letters do not wait for the operator's figures.
+			log.Error("the metrics cannot be served; the post office runs without them", "err", err)
+		} else {
+			servers = append(servers, ms)
+			go func() { errc <- ms.Serve(ln) }()
+		}
 	}
 	log.Info("post office started", "domains", opts.domains, "api", opts.api, "cache_bytes", cfg.CacheBytes, "registration", cfg.Registration)
 

@@ -132,7 +132,7 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.StringVar(&o.api, "api", env("DEARPOST_API", ""), "public base URL of the API, e.g. https://post.example.org")
 	fs.StringVar(&o.listen, "listen", env("DEARPOST_LISTEN", ":8080"), "HTTP listen address (behind a reverse proxy)")
 	fs.StringVar(&o.data, "data", env("DEARPOST_DATA", "/var/lib/dearpost"), "data directory")
-	fs.StringVar(&o.metricsListen, "metrics-listen", env("DEARPOST_METRICS_LISTEN", ""), "private listen address for /metrics, /healthz and /readyz, e.g. 127.0.0.1:9090; empty: no metrics")
+	fs.StringVar(&o.metricsListen, "metrics-listen", env("DEARPOST_METRICS_LISTEN", ""), "private listen address for /metrics, /healthz and /readyz: host:port, e.g. 127.0.0.1:9090, or unix:/path; empty: no metrics")
 	fs.StringVar(&o.cache, "cache", env("DEARPOST_CACHE", "5GiB"), "envelope cache size, reserved on disk at start, e.g. 500MiB or 5GiB (at least 64MiB)")
 	fs.StringVar(&o.cachePath, "cache-path", env("DEARPOST_CACHE_PATH", ""), "file of the envelope cache; default cache.area in the data directory. Keep it out of backups")
 	fs.Float64Var(&o.senderShare, "sender-share", envFloat("DEARPOST_SENDER_SHARE", office.DefaultSenderShare), "most of the cache one sender address may send in any 7 days, as a fraction")

@@ -38,7 +38,7 @@ Every flag except `-restored`, `-peer` and `-print-header-checks` can also be se
 | `-acme` | Serve HTTPS on :443 with Let's Encrypt instead. |
 | `-trusted-proxy` | The address of the reverse proxy in front of the office, for example `127.0.0.1` (several proxies: their addresses, comma-separated; ranges are refused). Only on connections from it does the office believe `X-Forwarded-For`, and it takes the client's address from the last entry, the one the proxy appended. See [Behind a reverse proxy](deploy.md#behind-a-reverse-proxy). |
 | `-data` | Data directory: keys, database and cache. See [Data, backups, upgrades and restores](data.md) for what to back up. |
-| `-metrics-listen` | Private address for `/metrics`, `/healthz` and `/readyz`, for example `127.0.0.1:9090`. |
+| `-metrics-listen` | Private address for `/metrics`, `/healthz` and `/readyz`: `host:port`, for example `127.0.0.1:9090`, or `unix:/path` for a socket that only the office's user and its group can open. If it cannot be opened, the office logs an error and runs without it. |
 | `-drain-timeout` | How long a shutdown waits for requests in flight (default `25s`). |
 | `-peer domain=url` | Reach another office at a fixed URL (tests, private networks). |
 | `-restored` | Start with this once after any restore of `postoffice.db`; see [Restoring](data.md#restoring). |

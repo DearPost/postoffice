@@ -424,7 +424,8 @@ func TestLimitsMigration(t *testing.T) {
 		// The account registered three addresses: anna, whose address was
 		// changed three times; carl, who left for another post office; and
 		// one that was deleted. It hosts a domain with an address of its
-		// own there, and one of somebody else.
+		// own there, and one of somebody else. The owner of another domain,
+		// which passed on, deleted their address.
 		{`INSERT INTO reg_accounts(account, issued) VALUES (x'01', 3), (x'02', 1), (x'03', 3)`, nil},
 		{`INSERT INTO addresses(address, version, record, created, person, left_at) VALUES
 			('anna@b.test', 1, x'01', 1, 'anna@b.test', 5), ('anna3@b.test', 1, x'01', 1, 'anna@b.test', 0),
@@ -433,6 +434,7 @@ func TestLimitsMigration(t *testing.T) {
 		{`INSERT INTO reg_address_accounts(address, account) VALUES ('anna@b.test', x'01'), ('carl@b.test', x'01'), ('me@anna.test', x'01'), ('you@anna.test', x'02'),
 			('p1@b.test', x'03'), ('p2@b.test', x'03'), ('p3@b.test', x'03')`, nil},
 		{`INSERT INTO reg_hosted_addresses(address, domain, owner) VALUES ('me@anna.test', 'anna.test', 'anna@b.test'), ('you@anna.test', 'anna.test', 'anna@b.test')`, nil},
+		{`INSERT INTO reg_hosted_addresses(address, domain, owner, closed) VALUES ('them@sold.test', 'sold.test', 'gone@b.test', 7)`, nil},
 		{`INSERT INTO address_changes(account, changes, own_domain_changes) VALUES (x'01', 3, 10)`, nil},
 		{`INSERT INTO address_people(person, changes, own_domain_changes) VALUES ('dora@b.test', 3, 1)`, nil},
 		{`INSERT INTO address_deletions(person, at) VALUES ('p1@b.test', ?), ('eve@b.test', ?)`, []any{due.Unix(), due.Unix()}},
@@ -463,6 +465,9 @@ func TestLimitsMigration(t *testing.T) {
 	}
 	if g, err := s.OpenNameGrant(ctx, []byte{7}, now); err != nil || !g.opens([]byte{8}) || g.Beyond {
 		t.Errorf("a grant of a name: %+v %v", g, err)
+	}
+	if n := count(t, s, `SELECT COUNT(*) FROM reg_hosted_addresses WHERE owner = 'anna@b.test' OR address = 'them@sold.test' AND instr(owner, '@') = 0 AND closed = 7`); n != 3 {
+		t.Errorf("%d of 3 hosted addresses have the right owner", n)
 	}
 	deleted(t, s, "p1@b.test", due)
 	room(t, s, three, false, due, 1, time.Time{})

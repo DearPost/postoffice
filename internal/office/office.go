@@ -649,6 +649,13 @@ func (o *Office) Descriptor(domain string) (dearpost.OfficeDescriptor, error) {
 	if !o.isLocal(domain) {
 		return dearpost.OfficeDescriptor{}, fmt.Errorf("office: %s is not served here", domain)
 	}
+	return o.signedDescriptor(domain)
+}
+
+// signedDescriptor is Descriptor for any domain with addresses given out
+// here, served now or not: the proofs of key transparency carry it, which a
+// person gets for their own address also while its domain is suspended.
+func (o *Office) signedDescriptor(domain string) (dearpost.OfficeDescriptor, error) {
 	d := dearpost.OfficeDescriptor{
 		V:            dearpost.Version,
 		Domain:       domain,

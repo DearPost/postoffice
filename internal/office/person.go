@@ -293,7 +293,8 @@ func (o *Office) storedAddress(ctx context.Context, address string) (store.Addre
 // deleted, is the same as for one closed without a pointer. own says that
 // the person asks: the answer then carries the last record of an address
 // closed with its domain, with its proof, as a change to another address
-// starts from it (section 6.8). since is the kt_since of a lookup.
+// and the cancel of a rebind start from it (sections 6.7 and 6.8). since is
+// the kt_since of a lookup.
 func (o *Office) writeClosed(w http.ResponseWriter, ctx context.Context, address string, since uint64, own bool) {
 	e := dearpost.ErrorResponse{Error: dearpost.ErrCodeAddressClosed, Message: "the address is closed"}
 	raw, err := o.store.MovePointer(ctx, address, o.cfg.Now().Add(-dearpost.MovePointerKept))
@@ -307,6 +308,7 @@ func (o *Office) writeClosed(w http.ResponseWriter, ctx context.Context, address
 	if own {
 		closed, err := o.addressClosed(ctx, address)
 		if err == nil && !closed.IsZero() {
+			e.Message += "; change to another one, or delete it"
 			e.Record, e.KTProof, err = o.kt.proof(ctx, address, since)
 		}
 		if err != nil {

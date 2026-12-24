@@ -228,3 +228,52 @@ func TestHandOverRefuses(t *testing.T) {
 	}
 	checkInvariants(t, s)
 }
+
+// TestOwnersAreForgotten: the address of whoever gave out addresses on a
+// domain goes when they delete it, also from those of a domain that is not
+// theirs any more, or on which nobody has an address now.
+func TestOwnersAreForgotten(t *testing.T) {
+	s, clk, _ := openTest(t)
+	now := clk.Now().Truncate(time.Second)
+	person(t, s, "owner@b.test", nil, now)
+	person(t, s, "next@b.test", nil, now)
+	for _, d := range []string{"sold.test", "empty.test", "used.test"} {
+		hostDomain(t, s, "owner@b.test", d, now)
+		onDomain(t, s, "owner@b.test", d, "carl", now)
+	}
+	// One domain passed to another owner, who gave an address out too; the
+	// only person on the second left it; on the third there is somebody.
+	d := claim(t, s, "sold.test", "next@b.test", now)
+	if _, err := s.execW(ctx, `UPDATE reg_domains SET state = ? WHERE domain = 'sold.test' AND owner = 'owner@b.test'`, DomainSuspended); err != nil {
+		t.Fatal(err)
+	}
+	was, err := s.OtherClaim(ctx, d.Domain, d.Owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.State, d.StreakChecks, d.StreakFirst = DomainActive, 1, now.Unix()
+	if _, err := s.SaveDomain(ctx, d, DomainSave{Other: was, Rule: TakeoverRule{Checks: 1}}, now); err != nil {
+		t.Fatal(err)
+	}
+	onDomain(t, s, "next@b.test", "sold.test", "dora", now)
+	mustChange(t, s, changeTo("carl@empty.test", 1, "carl@b.test", 1), now)
+
+	ask(t, s, "owner@b.test", "owner@b.test", now)
+	if _, err := s.DeletePerson(ctx, "owner@b.test", freeing(), now); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"reg_hosted_addresses", "reg_domains", "reg_grants"} {
+		if n := count(t, s, `SELECT COUNT(*) FROM `+table+` WHERE owner = 'owner@b.test'`); n != 0 {
+			t.Errorf("%s names the owner %d times", table, n)
+		}
+	}
+	// The rest is as it was: the next owner's address, the closed one, and
+	// the claim somebody on the third domain can take.
+	if n := count(t, s, `SELECT COUNT(*) FROM reg_hosted_addresses WHERE domain = 'sold.test' AND (owner = 'next@b.test') = (closed = 0)`); n != 2 {
+		t.Errorf("%d addresses on the domain that passed on", n)
+	}
+	if o, err := s.OtherClaim(ctx, "used.test", "carl@used.test"); err != nil || o.State != DomainOwnerless {
+		t.Errorf("the domain somebody is on: %+v %v", o, err)
+	}
+	checkInvariants(t, s)
+}

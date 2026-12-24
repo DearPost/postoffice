@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 // Registration errors.
@@ -24,6 +26,7 @@ var (
 	ErrTakeoverWait   = errors.New("store: the domain passes to another owner only after more checks")
 	ErrStale          = errors.New("store: changed since it was read")
 	ErrNotClosed      = errors.New("store: the address is not closed")
+	ErrClosed         = errors.New("store: the address was closed with its domain")
 	ErrMoveWindow     = errors.New("store: the address was closed too long ago")
 )
 
@@ -240,20 +243,10 @@ func (s *Store) Register(ctx context.Context, r Registration, now time.Time) err
 				place = placeOwnDomain
 			}
 		}
-		if g := r.NameGrant; g != nil {
-			cur, err := nameGrantTx(ctx, tx, g.Name, now)
-			if err != nil {
-				return err
-			}
-			if !cur.opens(g.Code) {
-				return ErrNameTaken
-			}
-			if cur.Beyond {
-				place = placeNone
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM reg_name_grants WHERE name = ?`, g.Name); err != nil {
-				return err
-			}
+		if beyond, err := useNameGrant(ctx, tx, r.NameGrant, now); err != nil {
+			return err
+		} else if beyond {
+			place = placeNone
 		}
 		if r.Account != nil {
 			if err := usePlace(ctx, tx, r.Address, r.Account, place, r.Places, now); err != nil {
@@ -316,13 +309,33 @@ type NameGrant struct {
 // opens reports whether a stored grant is there and has this code.
 func (g NameGrant) opens(code []byte) bool { return g.Code != nil && hmac.Equal(g.Code, code) }
 
-// GrantNameAt stores a grant (as GrantName does) in the database at path,
-// of a post office that may be running. It takes neither the office's lock
-// nor its cache area and runs no migration: in one transaction, which
-// SQLite serialises with the office's own writer, it checks issued_names
-// and writes one row of reg_name_grants. A name issued before gets
-// ErrNameTaken.
-func GrantNameAt(ctx context.Context, path string, nameHash []byte, g NameGrant, expires time.Time) error {
+// useNameGrant uses up the operator's grant g of a name, if there is one,
+// and reports whether it lets the registration in beyond the limits. It
+// fails with ErrNameTaken if the grant is not open any more.
+func useNameGrant(ctx context.Context, tx *sql.Tx, g *NameGrant, now time.Time) (beyond bool, err error) {
+	if g == nil {
+		return false, nil
+	}
+	cur, err := nameGrantTx(ctx, tx, g.Name, now)
+	if err != nil {
+		return false, err
+	}
+	if !cur.opens(g.Code) {
+		return false, ErrNameTaken
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM reg_name_grants WHERE name = ?`, g.Name)
+	return cur.Beyond, err
+}
+
+// GrantNameAt stores a grant of address (as GrantName does) in the database
+// at path, of a post office that may be running. It takes neither the
+// office's lock nor its cache area and runs no migration: in one
+// transaction, which SQLite serialises with the office's own writer, it
+// checks issued_names and writes one row of reg_name_grants. An address
+// issued before gets ErrNameTaken, unless its person left it for another
+// post office: the grant lets them come back (ComeBack), and nobody else,
+// as the name stays issued.
+func GrantNameAt(ctx context.Context, path, address string, g NameGrant, expires time.Time) error {
 	if _, err := os.Stat(path); err != nil {
 		return err // opening a missing path would make an empty database
 	}
@@ -337,19 +350,22 @@ func GrantNameAt(ctx context.Context, path string, nameHash []byte, g NameGrant,
 		return err
 	}
 	defer tx.Rollback()
-	var x int
-	switch err := tx.QueryRowContext(ctx, `SELECT 1 FROM issued_names WHERE hash = ?`, nameHash).Scan(&x); {
-	case err == nil:
-		return ErrNameTaken
-	case !errors.Is(err, sql.ErrNoRows):
-		return err
-	}
 	var known int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('reg_name_grants') WHERE name = 'beyond'`).Scan(&known); err != nil {
 		return err
 	}
 	if known == 0 {
 		return errors.New("the database is of an older version: start this version of the post office once, then grant the name")
+	}
+	var taken bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM issued_names WHERE hash = ?) AND NOT EXISTS (
+			SELECT 1 FROM addresses a WHERE a.address = ? AND a.left_at != 0
+				AND NOT EXISTS (SELECT 1 FROM addresses b WHERE b.person = a.person AND b.left_at = 0))`,
+		dearpost.AddressHash(address), address).Scan(&taken); err != nil {
+		return err
+	}
+	if taken {
+		return ErrNameTaken
 	}
 	if _, err := tx.ExecContext(ctx, putNameGrantSQL, g.Name, g.Code, expires.Unix(), g.Beyond); err != nil {
 		return err
@@ -512,10 +528,18 @@ type RebindStart struct {
 
 // StartRebind stores a rebind on hold in one transaction. The devices of
 // the old identity stay; the new devices are added; the old devices get
-// the alert.
+// the alert. It fails with ErrClosed for an address that was closed with
+// its domain, also since the rebind was asked for.
 func (s *Store) StartRebind(ctx context.Context, r RebindStart, now time.Time) error {
 	return s.wtx(ctx, func(w *wtx) error {
 		tx := w.tx
+		var closed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM reg_hosted_addresses WHERE address = ? AND closed != 0)`, r.Address).Scan(&closed); err != nil {
+			return err
+		}
+		if closed {
+			return ErrClosed
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE addresses SET version = ?, record = ? WHERE address = ? AND version = ? AND left_at = 0`, r.Version, r.Record, r.Address, r.PrevVersion)
 		if err != nil {
 			return err
@@ -1081,7 +1105,7 @@ func addressesTx(ctx context.Context, tx *sql.Tx, q string, args ...any) ([]stri
 	return out, rows.Err()
 }
 
-// takeOverDomainTx makes domain owner's: other claims go, the addresses
+// takeOverDomain makes domain owner's: other claims go, the addresses
 // other owners gave out on it are closed and their grants void, and
 // owner's own closed addresses are served again. Routine rechecks of an
 // active claim do not call it, so they leave other people's claims alone; a
@@ -1096,7 +1120,7 @@ func (w *wtx) takeOverDomain(domain, owner string, now time.Time) (DomainChange,
 			AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.address = a.address))`, domain, owner); err != nil {
 		return ch, err
 	}
-	if ch.Restored, err = addressesTx(ctx, tx, `SELECT address FROM reg_hosted_addresses WHERE domain = ? AND owner = ? AND closed != 0`, domain, owner); err != nil {
+	if ch.Restored, err = w.reopenHosted(domain, owner); err != nil {
 		return ch, err
 	}
 	// What waits for the addresses about to close goes now: their devices
@@ -1118,15 +1142,32 @@ func (w *wtx) takeOverDomain(domain, owner string, now time.Time) (DomainChange,
 	}{
 		{`DELETE FROM reg_grants WHERE domain = ? AND owner != ?`, []any{domain, owner}},
 		{`UPDATE reg_hosted_addresses SET closed = ? WHERE domain = ? AND owner != ? AND closed = 0`, []any{now.Unix(), domain, owner}},
-		{`UPDATE reg_hosted_addresses SET closed = 0 WHERE domain = ? AND owner = ? AND closed != 0`, []any{domain, owner}},
-		// Move pointers answer only for closed addresses.
-		{`DELETE FROM reg_moves WHERE address IN (SELECT address FROM reg_hosted_addresses WHERE domain = ? AND owner = ?)`, []any{domain, owner}},
 	} {
 		if _, err := tx.ExecContext(ctx, q.sql, q.args...); err != nil {
 			return ch, err
 		}
 	}
 	return ch, nil
+}
+
+// reopenHosted serves the addresses again that owner gave out on a domain
+// and that were closed while somebody else had it, and returns them. Their
+// move pointers go: those answer only for closed addresses.
+func (w *wtx) reopenHosted(domain, owner string) ([]string, error) {
+	const closed = ` FROM reg_hosted_addresses WHERE domain = ? AND owner = ? AND closed != 0`
+	addresses, err := addressesTx(w.ctx, w.tx, `SELECT address`+closed, domain, owner)
+	if err != nil {
+		return nil, err
+	}
+	for _, q := range []string{
+		`DELETE FROM reg_moves WHERE address IN (SELECT address` + closed + `)`,
+		`UPDATE reg_hosted_addresses SET closed = 0 WHERE domain = ? AND owner = ? AND closed != 0`,
+	} {
+		if _, err := w.tx.ExecContext(w.ctx, q, domain, owner); err != nil {
+			return nil, err
+		}
+	}
+	return addresses, nil
 }
 
 // DomainServed reports whether some owner's claim of domain is active.

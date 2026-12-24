@@ -93,6 +93,10 @@ ALTER TABLE address_changes ADD COLUMN own_domain_changes INTEGER NOT NULL DEFAU
 //     deletion that waits already has its place back when it is done.
 //   - reg_name_grants.beyond marks a grant that lets a registration in
 //     beyond the limits of the account and the device.
+//   - reg_hosted_addresses.changed marks an address that was closed and
+//     changed, which did not count as a change: the next one does. And
+//     whoever deleted their address is no longer named as the owner who
+//     gave others out, as delete.go sees to from now on.
 const schemaLimitsComeBack = `
 DROP TABLE address_changes;
 CREATE TABLE address_changes (
@@ -123,4 +127,7 @@ ALTER TABLE address_deletions ADD COLUMN asked INTEGER NOT NULL DEFAULT 0;    --
 ALTER TABLE address_deletions ADD COLUMN place_at INTEGER NOT NULL DEFAULT 0; -- when the place of the address comes back; 0 if it holds none
 UPDATE address_deletions SET asked = at - 7 * 86400, place_at = at WHERE person IN (SELECT address FROM reg_address_accounts);
 ALTER TABLE reg_name_grants ADD COLUMN beyond INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE reg_hosted_addresses ADD COLUMN changed INTEGER NOT NULL DEFAULT 0; -- 1: a change from it did not count
+UPDATE reg_hosted_addresses SET owner = lower(hex(randomblob(16)))
+	WHERE instr(owner, '@') > 0 AND NOT EXISTS (SELECT 1 FROM addresses WHERE addresses.address = reg_hosted_addresses.owner);
 `

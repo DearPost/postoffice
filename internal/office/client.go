@@ -101,9 +101,11 @@ func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
 	if !o.admitLookup(w, a.person, address) {
 		return
 	}
+	// The person's own address is answered also while its hosted domain is
+	// suspended: a rebind on hold goes on, and they cancel it.
 	_, domain := dearpost.SplitAddress(address)
-	if o.isLocal(domain) {
-		o.writeLocalLookup(w, r, address, since, o.samePerson(r.Context(), a.address, address))
+	if own := address == a.address; own || o.isLocal(domain) {
+		o.writeLocalLookup(w, r, address, since, own || o.samePerson(r.Context(), a.address, address))
 		return
 	}
 	// The recipient's post office limits lookups of missing addresses per
@@ -383,7 +385,11 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !o.refuseClosed(w, r, a) {
+	// A device that is in no record yet signed with the record it sent, which
+	// anybody can make. Only the identity key shows that it is the person's.
+	own := rec.IdentityKey.Equal(a.record.IdentityKey) || rec.IdentityKey.Equal(ownerKey(a.record, now))
+	if !a.closed.IsZero() && !a.away {
+		o.writeClosed(w, r.Context(), a.address, 0, own)
 		return
 	}
 	if a.away || rec.Address != a.address && o.samePerson(r.Context(), rec.Address, a.address) {
@@ -391,7 +397,7 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		// that has not heard of it yet, or one that comes back with the
 		// recovery code, learns where to go; anyone else learns what a
 		// lookup says.
-		if o.answeredGone(w, r.Context(), rec.Address, 0, rec.IdentityKey.Equal(a.record.IdentityKey)) {
+		if own && o.answeredLeft(w, r.Context(), rec.Address, 0) || o.answeredGone(w, r.Context(), rec.Address, 0, own) {
 			return
 		}
 	}

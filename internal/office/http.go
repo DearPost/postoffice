@@ -557,11 +557,13 @@ func (o *Office) verifyDevice(ctx context.Context, p *dearpost.ParsedRequestAuth
 }
 
 // deviceAllowed answers a device that may not make this request: one of a
-// closed address (410 address-closed for all but allowedClosed), and one
+// closed address (410 address-closed for all but allowedClosed), one whose
+// person moved to another post office (refuseAway, also if the address was
+// closed: they follow the person), and one
 // that is not active yet, on hold during a rebind or waiting for
 // its active_from, which may only prepare itself (allowedInactive).
 func (o *Office) deviceAllowed(w http.ResponseWriter, r *http.Request, a *deviceAuth) bool {
-	if !o.refuseClosed(w, r, a) || !o.refuseAway(w, r, a) {
+	if a.away && !o.refuseAway(w, r, a) || !a.away && !o.refuseClosed(w, r, a) {
 		return false
 	}
 	switch {
@@ -614,13 +616,16 @@ func (o *Office) requireDevice(w http.ResponseWriter, r *http.Request, body []by
 	return a
 }
 
-// refuseClosed answers 410 address-closed to a device of a closed address,
-// for anything but what allowedClosed lists.
+// refuseClosed answers 410 address-closed to a device of a closed address
+// that its record names, for anything but what allowedClosed lists. The
+// answer carries the last record: a rebind on hold is in it, whose alert
+// went with what waited for the address, so whichever request a device
+// makes tells it of the rebind.
 func (o *Office) refuseClosed(w http.ResponseWriter, r *http.Request, a *deviceAuth) bool {
 	if a.closed.IsZero() || allowedClosed(r, a) {
 		return true
 	}
-	writeErr(w, http.StatusGone, dearpost.ErrCodeAddressClosed, "the address is closed; change to another one, or delete it")
+	o.writeClosed(w, r.Context(), a.address, 0, true)
 	return false
 }
 
@@ -629,7 +634,8 @@ func (o *Office) refuseClosed(w http.ResponseWriter, r *http.Request, a *deviceA
 // which they look up its last record, and delete it.
 func allowedClosed(r *http.Request, a *deviceAuth) bool {
 	switch r.Method + " " + r.URL.Path {
-	case "POST " + dearpost.PathMove, "POST " + dearpost.PathAddressChange, "POST " + dearpost.PathAddressDelete, "POST " + dearpost.PathDeletionCancel:
+	case "POST " + dearpost.PathMove, "POST " + dearpost.PathAddressChange, "POST " + dearpost.PathAddressDelete, "POST " + dearpost.PathDeletionCancel,
+		"POST /v0/rebind/cancel":
 		return true
 	}
 	return r.Method == http.MethodGet && r.URL.Path == "/v0/address/"+a.address

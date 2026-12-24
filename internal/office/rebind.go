@@ -262,6 +262,9 @@ func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *ap
 	if errors.Is(err, store.ErrConflict) {
 		return refuse(http.StatusConflict, dearpost.ErrCodeConflict, "the address record changed; start again")
 	}
+	if errors.Is(err, store.ErrClosed) {
+		return refuse(http.StatusGone, dearpost.ErrCodeAddressClosed, "the address is closed")
+	}
 	if errors.Is(err, store.ErrCacheFull) {
 		// No rebind starts without its alert to the old devices. Alerts
 		// are not capped, so this is only a store that cannot write:
@@ -282,7 +285,10 @@ func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *ap
 
 // handleRebindCancel takes the record that cancels a rebind on hold. It is
 // signed by the old identity key and sent by one of its devices, or by a
-// request signed by the old identity key itself (handleOwnCancel).
+// request signed by the old identity key itself (handleOwnCancel). A hold
+// goes on, and can be cancelled, while the address's domain is suspended
+// and after it passed to another owner: whoever has the address at the end
+// also has its place and may change it for another one.
 func (o *Office) handleRebindCancel(w http.ResponseWriter, r *http.Request) {
 	if identitySigned(r) {
 		o.handleOwnCancel(w, r) // by a person without a device (ownlookup.go)

@@ -101,9 +101,20 @@ func (o *Office) comeBack(ctx context.Context, req *dearpost.RegisterRequest, pe
 		},
 		Version: rec.Version, Devices: ids,
 	}
-	if !own {
+	beyond := false
+	if own {
+		// The operator's grant, without which a closed post office takes
+		// nobody. The transaction uses it up.
+		if back.NameGrant, err = o.nameGrant(ctx, rec.Address, req.Grant, now); err != nil {
+			return none, internalError(o, err)
+		}
+		beyond = back.NameGrant != nil && back.NameGrant.Beyond
+	} else {
 		_, back.HostedDomain = dearpost.SplitAddress(rec.Address)
 		back.MaxHostedAddresses = o.cfg.MaxHostedAddresses
+	}
+	if o.cfg.Registration == RegistrationClosed && back.NameGrant == nil {
+		return none, registrationClosed() // the grant ran out just now
 	}
 
 	var p *proof
@@ -128,7 +139,7 @@ func (o *Office) comeBack(ctx context.Context, req *dearpost.RegisterRequest, pe
 				return none, internalError(o, err)
 			}
 		}
-		if !onOwnDomain {
+		if !onOwnDomain && !beyond {
 			if count, e = o.deviceLimit(ctx, p); e != nil {
 				return none, e
 			}

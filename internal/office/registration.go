@@ -889,7 +889,7 @@ func (o *Office) placeLimits() store.PlaceLimits {
 // second request with the same code is refused like one without. Without
 // a valid grant every request gets the same answer, whatever the address.
 func (o *Office) closedGrant(ctx context.Context, address string, code []byte, now time.Time) *apiError {
-	closed := refuse(http.StatusForbidden, dearpost.ErrCodeForbidden, "registration is closed; it needs the operator's grant of the address")
+	closed := registrationClosed()
 	_, domain := dearpost.SplitAddress(address)
 	if len(code) != nameGrantSize || !o.isOwnDomain(domain) {
 		return closed
@@ -904,10 +904,17 @@ func (o *Office) closedGrant(ctx context.Context, address string, code []byte, n
 	return nil
 }
 
+func registrationClosed() *apiError {
+	return refuse(http.StatusForbidden, dearpost.ErrCodeForbidden, "registration is closed; it needs the operator's grant of the address")
+}
+
 // GrantName makes the operator's grant of the name address (postoffice
 // grant-name) for the office whose data directory is dataDir, which may be
 // running: a one-time code that lets the next registration of exactly
 // that address, carrying the code, pass the reserved file until expires.
+// Of the addresses already issued it takes only one whose person left it
+// for another post office and has none here: they come back with it
+// (comeback.go), which nobody without the identity key can.
 // So may a service name that Names.Grantable allows; the other public name
 // rules still apply. So does every limit, unless beyond is set: then the
 // registration neither needs nor uses a place of the account and a
@@ -931,7 +938,7 @@ func GrantName(ctx context.Context, dataDir, address string, beyond bool, expire
 	// The running office holds the store; the grant goes in beside it.
 	g := sec.nameGrant(address, code)
 	g.Beyond = beyond
-	err = store.GrantNameAt(ctx, db, dearpost.AddressHash(address), g, expires)
+	err = store.GrantNameAt(ctx, db, address, g, expires)
 	if errors.Is(err, store.ErrNameTaken) {
 		return nil, errors.New("the address is already issued")
 	}

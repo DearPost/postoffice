@@ -45,7 +45,8 @@ var ErrDomainPending = errors.New("store: the domain is not verified")
 // owner in place of owner, with everything that hangs on it: the token, so
 // that the DNS records stay valid, the state of the checks, the addresses
 // given out and the open grants. A claim of the domain the new owner had
-// goes. alerts are stored with it. It fails with ErrNotFound if owner has
+// goes. If the domain was the new owner's before, the addresses they gave
+// out then are served again. alerts are stored with it. It fails with ErrNotFound if owner has
 // no claim of the domain, with ErrDomainPending, with ErrNotOnDomain, and
 // with ErrConflict if a rebind of either address is on hold or the new
 // owner's address waits for its deletion.
@@ -80,6 +81,9 @@ func (s *Store) HandOverDomain(ctx context.Context, domain, owner, to string, al
 		}
 		if busy > 0 {
 			return ErrConflict
+		}
+		if _, err := w.reopenHosted(domain, heir); err != nil {
+			return err
 		}
 		for _, q := range []struct {
 			sql  string
@@ -132,13 +136,14 @@ func (s *Store) dropOwnerless(ctx context.Context) error {
 
 // freeChange reports whether a change from address does not count: the
 // address was closed because its domain passed to another owner, which its
-// person could not help. It does count for an address on a domain of the
+// person could not help. That holds once for an address (changed), however
+// often its domain passes to and fro, and not for one on a domain of the
 // person's own account, which holds none of the account's places: passing
 // one's own domain on would otherwise make names of it into any others.
 func freeChange(ctx context.Context, q rowQuerier, address string) (bool, error) {
 	var n int
 	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM reg_hosted_addresses h JOIN addresses a ON a.address = h.address
-		WHERE h.address = ? AND h.closed != 0 AND a.left_at = 0
+		WHERE h.address = ? AND h.closed != 0 AND h.changed = 0 AND a.left_at = 0
 			AND NOT EXISTS (SELECT 1 FROM reg_address_accounts p WHERE p.address = COALESCE(NULLIF(a.person, ''), a.address) AND p.place = ?)`,
 		address, placeOwnDomain).Scan(&n)
 	return n > 0, err

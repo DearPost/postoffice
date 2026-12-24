@@ -474,28 +474,42 @@ func TestDomainNobodyIsOn(t *testing.T) {
 // sold, and returns their client.
 func passDomain(t *testing.T, w *world, p *providers, st dearpost.DomainStatus, to string) *client.Client {
 	t.Helper()
-	ctx := context.Background()
-	a := w.offices["a.test"]
 	next, err := w.register(to+"@a.test", p.ios(w.clk, to+"-apple"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := next.AddDomain(ctx, testHostedName)
+	passOn(t, w, p, st, next)
+	return next
+}
+
+// passOn has the domain pass to next: its records take the place of those of
+// st, the claim that holds it.
+func passOn(t *testing.T, w *world, p *providers, st dearpost.DomainStatus, next *client.Client) dearpost.DomainStatus {
+	t.Helper()
+	s, err := next.AddDomain(context.Background(), testHostedName)
 	if err != nil {
 		t.Fatal(err)
 	}
 	p.dns.clear(st)
 	p.dns.set(s)
-	for i := 0; s.State != dearpost.DomainActive; i++ {
-		if i > 10*24 {
-			t.Fatalf("the domain does not pass on: %+v", s)
-		}
-		checkHours(w, a, 1)
-		if s, err = next.DomainStatus(ctx, testHostedName); err != nil {
+	return untilPassed(t, w, next)
+}
+
+// untilPassed runs the checks until the domain is next's.
+func untilPassed(t *testing.T, w *world, next *client.Client) dearpost.DomainStatus {
+	t.Helper()
+	for range 10 * 24 {
+		s, err := next.DomainStatus(context.Background(), testHostedName)
+		if err != nil {
 			t.Fatal(err)
 		}
+		if s.State == dearpost.DomainActive {
+			return s
+		}
+		checkHours(w, w.offices["a.test"], 1)
 	}
-	return next
+	t.Fatal("the domain does not pass on")
+	return dearpost.DomainStatus{}
 }
 
 // TestClosedAddressChanges: somebody whose address was closed with its
@@ -525,6 +539,28 @@ func TestClosedAddressChanges(t *testing.T) {
 	}
 	if _, _, err := carol.Settings(ctx); errCode(err) != dearpost.ErrCodeAddressClosed {
 		t.Fatalf("settings: %v", err)
+	}
+	// A device that is in no record yet signs with the record it sends, so
+	// anybody can: it learns no more than they do, unless the identity key
+	// signed that record.
+	for _, x := range []struct {
+		what  string
+		key   *dearpost.SigningKey
+		knows bool
+	}{{"a stranger", bob.Device.Identity, false}, {"a new device of the person", carol.Device.Identity, true}} {
+		d, err := dearpost.NewDevice(carol.Device.Address, x.key, w.clk.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := dearpost.NewRecord(x.key, carol.Device.Address, 9, []dearpost.DeviceCertificate{d.Cert}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := client.New(carol.Base, d)
+		c.Now = w.clk.Now
+		if err := c.UpdateRecord(ctx, rec); !errors.As(err, &ae) || ae.Code != dearpost.ErrCodeAddressClosed || (ae.Record != nil) != x.knows {
+			t.Fatalf("the record of %s: %+v", x.what, err)
+		}
 	}
 	if _, err := carol.ChangeAddress(ctx, "holder@a.test", client.ChangeOptions{}); errCode(err) != dearpost.ErrCodeNameTaken {
 		t.Fatalf("a change to a taken name: %v", err)
@@ -614,5 +650,148 @@ func TestClosedAddressMovesAway(t *testing.T) {
 	// The name on the domain is not theirs to come back to.
 	if _, err := there.RegisterElsewhere(ctx, "carol@"+testHostedName, client.RegisterOptions{Prekeys: 2, Attester: p.ios(w.clk, "carol-apple")}); errCode(err) != dearpost.ErrCodeForbidden {
 		t.Fatalf("back to the closed address: %v", err)
+	}
+}
+
+// TestFreeChangeOnceForAClosedAddress: a domain that passes to and fro makes
+// no more than one address of the post office out of an address on it.
+func TestFreeChangeOnceForAClosedAddress(t *testing.T) {
+	w, p, owner, st := hostedWorld(t)
+	carol := onDomain(t, w, p, owner, "carol")
+	closed := carol.Device.Address
+	next := passDomain(t, w, p, st, "next")
+	mustMove(t, carol, "carol.one@a.test", client.ChangeOptions{})
+	if s := settingsOf(t, carol); left(s.ChangesLeft) != 3 {
+		t.Fatalf("after the first closure: %+v", s)
+	}
+	held, err := next.DomainStatus(context.Background(), testHostedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st = passOn(t, w, p, held, owner)
+	mustMove(t, carol, closed, client.ChangeOptions{})
+	passOn(t, w, p, st, next)
+	mustMove(t, carol, "carol.two@a.test", client.ChangeOptions{})
+	if s := settingsOf(t, carol); left(s.ChangesLeft) != 2 {
+		t.Fatalf("after the second closure: %+v", s)
+	}
+}
+
+// TestDomainBackAtItsFirstOwner: the people whose address was closed when
+// the domain passed to another owner are served again once it is back,
+// whichever way it came.
+func TestDomainBackAtItsFirstOwner(t *testing.T) {
+	for _, how := range []string{"handed over", "passed on"} {
+		t.Run(how, func(t *testing.T) {
+			w, p, owner, st := hostedWorld(t)
+			ctx := context.Background()
+			carol := onDomain(t, w, p, owner, "carol")
+			bob, err := w.register("bob@a.test", p.ios(w.clk, "bob-apple"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := passDomain(t, w, p, st, "next")
+			if err := carol.PublishMove(ctx, "carol@b.test"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := bob.Lookup(ctx, carol.Device.Address); errCode(err) != dearpost.ErrCodeAddressClosed {
+				t.Fatalf("while another has the domain: %v", err)
+			}
+			if how == "handed over" {
+				g, err := next.GrantAddress(ctx, "holder@"+testHostedName)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mustMove(t, owner, "holder@"+testHostedName, client.ChangeOptions{Grant: g.Grant})
+				if err := next.HandOverDomain(ctx, testHostedName, "holder@"+testHostedName); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				held, err := next.DomainStatus(ctx, testHostedName)
+				if err != nil {
+					t.Fatal(err)
+				}
+				passOn(t, w, p, held, owner)
+			}
+			send1(t, bob, carol.Device.Address, "Hello", client.SendOptions{})
+			if got := openAll(t, carol); len(got) != 1 {
+				t.Fatalf("%d letters", len(got))
+			}
+		})
+	}
+}
+
+// TestLatestPointerOfAClosedAddress: whoever pointed a closed address
+// elsewhere and then changed it is found where they are now, or nowhere if
+// they do not show it.
+func TestLatestPointerOfAClosedAddress(t *testing.T) {
+	w, p, owner, st := hostedWorld(t)
+	ctx := context.Background()
+	carol := onDomain(t, w, p, owner, "carol")
+	closed := carol.Device.Address
+	bob, err := w.register("bob@a.test", p.ios(w.clk, "bob-apple"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passDomain(t, w, p, st, "next")
+	leadsTo := func() string {
+		t.Helper()
+		var ae *client.APIError
+		if _, err := bob.Lookup(ctx, closed); !errors.As(err, &ae) || ae.Code != dearpost.ErrCodeAddressClosed {
+			t.Fatalf("a contact's lookup: %v", err)
+		}
+		if ae.Move == nil {
+			return ""
+		}
+		return ae.Move.To
+	}
+	if err := carol.PublishMove(ctx, "carol@b.test"); err != nil {
+		t.Fatal(err)
+	}
+	if to := leadsTo(); to != "carol@b.test" {
+		t.Fatalf("leads to %q", to)
+	}
+	w.clk.Advance(time.Hour)
+	mustMove(t, carol, "carol.new@a.test", client.ChangeOptions{})
+	if to := leadsTo(); to != "carol.new@a.test" {
+		t.Fatalf("after the change it leads to %q", to)
+	}
+	w.clk.Advance(time.Hour)
+	if err := carol.SetMove(ctx, closed, false); err != nil {
+		t.Fatal(err)
+	}
+	if to := leadsTo(); to != "" {
+		t.Fatalf("not shown, it leads to %q", to)
+	}
+}
+
+// TestDevicesOfAClosedAddressLeft: a person moves from a closed address to
+// another post office, and their other devices follow as from any address.
+func TestDevicesOfAClosedAddressLeft(t *testing.T) {
+	for _, hide := range []bool{false, true} {
+		w, p, owner, st := hostedWorld(t, "b.test")
+		ctx := context.Background()
+		carol := onDomain(t, w, p, owner, "carol")
+		mac := another(t, w, carol)
+		carol.Discover, mac.Discover = findIn(w), findIn(w)
+		passDomain(t, w, p, st, "next")
+		if _, err := carol.RegisterElsewhere(ctx, "carol@b.test", client.RegisterOptions{Prekeys: 5, Attester: p.ios(w.clk, "carol-apple")}); err != nil {
+			t.Fatal(err)
+		}
+		if err := carol.LeaveFor(ctx, "carol@b.test", client.ChangeOptions{Hide: hide}); err != nil {
+			t.Fatal(err)
+		}
+		// What tells a device to look for the notice, whoever signs.
+		var ae *client.APIError
+		for _, ask := range []func(context.Context) (dearpost.AddressRecord, error){
+			func(ctx context.Context) (dearpost.AddressRecord, error) { return mac.Lookup(ctx, mac.Device.Address) }, mac.LookupOwn,
+		} {
+			if _, err := ask(ctx); !errors.As(err, &ae) || ae.Code != dearpost.ErrCodeAddressMoved || ae.Move == nil || ae.Move.To != "carol@b.test" {
+				t.Fatalf("hidden %v: the own lookup: %v", hide, err)
+			}
+		}
+		if there := awayNotice(t, mac); there.Device.Address != "carol@b.test" {
+			t.Fatalf("hidden %v: the Mac follows to %s", hide, there.Device.Address)
+		}
 	}
 }

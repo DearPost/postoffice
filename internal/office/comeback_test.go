@@ -271,3 +271,110 @@ func TestWhoComesBack(t *testing.T) {
 		t.Fatalf("%d letters", len(got))
 	}
 }
+
+// TestComeBackWithAGrant: at a post office that is closed, or beyond the
+// limits, the operator's grant lets in whoever left the address, and nobody
+// else.
+func TestComeBackWithAGrant(t *testing.T) {
+	ctx := context.Background()
+	grant := func(t *testing.T, w *world, address string, beyond bool) ([]byte, error) {
+		t.Helper()
+		return GrantName(ctx, w.offices["a.test"].cfg.DataDir, address, beyond, w.clk.Now().Add(day))
+	}
+	t.Run("closed", func(t *testing.T) {
+		w := newWorld(t, 64<<20, "a.test", "b.test")
+		anna, bob := w.user("anna@a.test"), w.user("bob@a.test")
+		anna.Discover = findIn(w)
+		if _, err := grant(t, w, "anna@a.test", false); err == nil {
+			t.Fatal("a grant of an address in use")
+		}
+		there := moveTo(t, anna, "anna@b.test", nil)
+		w.restart("a.test", func(c *Config) { c.Registration = RegistrationClosed })
+		w.clk.Advance(2 * time.Hour)
+		if _, err := there.RegisterElsewhere(ctx, "anna@a.test", client.RegisterOptions{Prekeys: 2}); errCode(err) != dearpost.ErrCodeForbidden {
+			t.Fatalf("without a grant: %v", err)
+		}
+		code, err := grant(t, w, "anna@a.test", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The code is worth nothing to somebody without her key, and stays.
+		stranger := w.newClient("anna@a.test")
+		if _, err := stranger.RegisterWith(ctx, client.RegisterOptions{Prekeys: 2, Grant: code}); errCode(err) != dearpost.ErrCodeNameTaken {
+			t.Fatalf("somebody else with the code: %v", err)
+		}
+		home, err := there.RegisterElsewhere(ctx, "anna@a.test", client.RegisterOptions{Prekeys: 5, Grant: code})
+		if err != nil {
+			t.Fatalf("with the grant: %v", err)
+		}
+		send1(t, bob, "anna@a.test", "She is back", client.SendOptions{})
+		if got := openAll(t, home); len(got) != 1 {
+			t.Fatalf("%d letters", len(got))
+		}
+		// Once.
+		if err := there.LeaveFor(ctx, "anna@a.test", client.ChangeOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		w.clk.Advance(2 * time.Hour)
+		home.Discover = findIn(w)
+		there = moveTo(t, home, "anna@b.test", nil)
+		if _, err := there.RegisterElsewhere(ctx, "anna@a.test", client.RegisterOptions{Prekeys: 2, Grant: code}); errCode(err) != dearpost.ErrCodeForbidden {
+			t.Fatalf("with a grant that was used: %v", err)
+		}
+	})
+	t.Run("beyond the limits", func(t *testing.T) {
+		w, p := newAttestedWorld(t, 3, "a.test", "b.test")
+		app := p.ios(w.clk, "anna-apple")
+		anna, err := w.register("anna@a.test", app, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		anna.Discover = findIn(w)
+		there := moveTo(t, anna, "anna@b.test", p.ios(w.clk, "anna-apple"))
+		w.clk.Advance(8 * day)
+		w.offices["a.test"].Sweep(ctx)
+		var other *client.Client
+		for _, name := range []string{"anna.two", "anna.three", "anna.four"} {
+			if other, err = w.register(name+"@a.test", p.ios(w.clk, "anna-apple"), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		back := func(code []byte) (*client.Client, error) {
+			// The phone has registered as often as it may this month, too.
+			a := p.ios(w.clk, "anna-apple")
+			a.deviceToken = app.deviceToken
+			return there.RegisterElsewhere(ctx, "anna@a.test", client.RegisterOptions{Prekeys: 5, Attester: a, Grant: code})
+		}
+		code, err := grant(t, w, "anna@a.test", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := back(code); errCode(err) != dearpost.ErrCodeDeviceLimit {
+			t.Fatalf("with a grant of the name only: %v", err)
+		}
+		if code, err = grant(t, w, "anna@a.test", true); err != nil {
+			t.Fatal(err)
+		}
+		home, err := back(code)
+		if err != nil {
+			t.Fatalf("with a grant beyond the limits: %v", err)
+		}
+		if err := there.LeaveFor(ctx, "anna@a.test", client.ChangeOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		// It holds no place: with one of the others deleted there is room
+		// for one more.
+		if s := settingsOf(t, home); left(s.AddressesLeft) != 0 {
+			t.Fatalf("settings: %+v", s)
+		}
+		del, err := other.DeleteAddress(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.clk.Advance(del.PlaceAt.Sub(w.clk.Now()) + time.Second)
+		w.offices["a.test"].Sweep(ctx)
+		if s := settingsOf(t, home); left(s.AddressesLeft) != 1 {
+			t.Fatalf("after a deletion: %+v", s)
+		}
+	})
+}

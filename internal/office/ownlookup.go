@@ -25,6 +25,10 @@ import (
 //
 // While a rebind is on hold, the key of the address is the one the rebind
 // replaces; the new identity's device reads the record as a device.
+//
+// Both are answered also while the hosted domain of the address is
+// suspended and after it passed to another owner (section 5.3), as they are
+// for a device: the hold goes on meanwhile.
 
 // Limits of requests signed by an identity key. Requests that fail are
 // counted per network (an IPv4 address or an IPv6 /64), in memory only;
@@ -62,8 +66,8 @@ func (o *Office) identityFailed(w http.ResponseWriter, r *http.Request, now time
 // handleOwnLookup answers GET /v0/address/{address} signed by the
 // identity key of that address with the usual lookup response. Every
 // request that does not prove that key (a bad signature, an address that
-// does not exist, is not served here or is not the signer, a replayed
-// nonce) gets the answer an unsigned lookup gets, 401 unauthorized, and an
+// does not exist or is not the signer, a replayed nonce) gets the answer an
+// unsigned lookup gets, 401 unauthorized, and an
 // address that does not exist costs the same work as one that does, so
 // this path tells nobody whether an address exists.
 func (o *Office) handleOwnLookup(w http.ResponseWriter, r *http.Request) {
@@ -93,35 +97,46 @@ func (o *Office) handleOwnLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	since, ok := uintParam(w, r, "kt_since")
-	if !ok {
+	if !ok || o.answeredLeft(w, r.Context(), address, since) {
 		return
 	}
 	// A closed address is answered 410 address-closed with its move
 	// pointer, as its devices are once their requests verify (section
-	// 5.3), and one the person left always with the pointer (section 6.8).
+	// 5.3).
 	o.writeLocalLookup(w, r, address, since, true)
 }
 
+// answeredLeft answers the identity key of an address that its person left
+// with the pointer to where they went, shown or not and closed since or not
+// (section 6.8), and reports whether it did.
+func (o *Office) answeredLeft(w http.ResponseWriter, ctx context.Context, address string, since uint64) bool {
+	switch _, _, err := o.store.LeftPointer(ctx, address); {
+	case errors.Is(err, store.ErrNotFound):
+		return false
+	case err != nil:
+		o.internal(w, err)
+	default:
+		o.writeMoved(w, ctx, address, since)
+	}
+	return true
+}
+
 // authIdentity checks a request signed by an identity key whose signer,
-// an address, the caller has checked: the address is served here and the
-// signature verifies with its identity key (ownerKey). It returns the
+// an address, the caller has checked: the address was given out here and
+// the signature verifies with its identity key (ownerKey). It returns the
 // current record, or errUnauthorized for any other request, after one
 // record read and one signature check, as for an address that exists: an
 // address without a record is checked against a key of the office's own,
 // which no request can match.
 func (o *Office) authIdentity(ctx context.Context, p *dearpost.ParsedRequestAuth, now time.Time) (dearpost.AddressRecord, error) {
 	address := p.Signer
-	var rec dearpost.AddressRecord
 	key, found := o.decoyIdentity, false
-	if _, domain := dearpost.SplitAddress(address); o.isLocal(domain) {
-		var err error
-		rec, err = o.storedRecord(ctx, address)
-		switch {
-		case err == nil:
-			key, found = ownerKey(rec, now), true
-		case !errors.Is(err, store.ErrNotFound):
-			return rec, err
-		}
+	rec, err := o.storedRecord(ctx, address)
+	switch {
+	case err == nil:
+		key, found = ownerKey(rec, now), true
+	case !errors.Is(err, store.ErrNotFound):
+		return rec, err
 	}
 	if p.Verify(key) != nil || !found {
 		return rec, errUnauthorized
@@ -167,7 +182,7 @@ func (o *Office) handleOwnCancel(w http.ResponseWriter, r *http.Request) {
 		o.internal(w, err)
 		return
 	}
-	if o.answeredGone(w, r.Context(), cur.Address, 0, true) {
+	if o.answeredLeft(w, r.Context(), cur.Address, 0) {
 		return
 	}
 	body, ok := o.readSigned(w, r, p, o.pickMem, cur.Address, maxSmallBody, minDeviceRate)

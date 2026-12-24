@@ -314,5 +314,8 @@ func (w *wtx) disownDomains(person string) (dropped []string, err error) {
 			}
 		}
 	}
-	return dropped, nil
+	// Addresses they gave out on a domain that is not theirs any more, or
+	// that nobody has an address on now, name nobody either.
+	_, err = tx.ExecContext(ctx, `UPDATE reg_hosted_addresses SET owner = lower(hex(randomblob(16))) WHERE owner = ?`, person)
+	return dropped, err
 }

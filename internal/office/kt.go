@@ -607,8 +607,9 @@ func (e *ktEngine) indexOf(address string) (kt.Index, []byte) {
 	return idx, pi
 }
 
-// descriptor returns the signed descriptor of a served domain, re-signed
-// once an hour.
+// descriptor returns the signed descriptor of a domain for a proof,
+// re-signed once an hour. Whether the domain is served is for whoever asks
+// for the proof to check.
 func (e *ktEngine) descriptor(domain string) (dearpost.OfficeDescriptor, error) {
 	now := e.o.cfg.Now()
 	e.descMu.Lock()
@@ -617,7 +618,7 @@ func (e *ktEngine) descriptor(domain string) (dearpost.OfficeDescriptor, error) 
 	if ok && now.Before(c.until) {
 		return c.d, nil
 	}
-	d, err := e.o.Descriptor(domain)
+	d, err := e.o.signedDescriptor(domain)
 	if err != nil {
 		return d, err
 	}

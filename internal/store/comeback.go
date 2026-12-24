@@ -12,7 +12,7 @@ import (
 // Return is what brings a person who moved to another post office back to an
 // address they left here (section 6.8).
 type Return struct {
-	Registration          // Record, DeviceID, Prekeys, Proof, Account and Places, and the hosted domain with its limit
+	Registration          // Record, DeviceID, Prekeys, Proof, Account, Places and NameGrant, and the hosted domain with its limit
 	Version      uint64   // of Record: the one after the last version of the address
 	Devices      [][]byte // the devices of Record that are not revoked
 }
@@ -23,7 +23,8 @@ type Return struct {
 //
 // The address takes a place of the account that registers it, of the kind
 // it had if the account is the same. If the place it gave up is still held
-// for it, it takes that one.
+// for it, it takes that one. With the operator's grant beyond the limits it
+// takes none, and the one still held comes back when it would have.
 //
 // The device that registers starts with the prekeys it sends: letters that
 // still wait here for its former ones go back as lost, and their senders'
@@ -63,8 +64,12 @@ func (s *Store) ComeBack(ctx context.Context, r Return, now time.Time) error {
 				return err
 			}
 		}
+		beyond, err := useNameGrant(ctx, tx, r.NameGrant, now)
+		if err != nil {
+			return err
+		}
 		if r.Account != nil {
-			if err := w.placeAgain(person, r.Registration, last.LeftAt, now); err != nil {
+			if err := w.placeAgain(person, r.Registration, last.LeftAt, beyond, now); err != nil {
 				return err
 			}
 		}
@@ -115,14 +120,17 @@ func (s *Store) ComeBack(ctx context.Context, r Return, now time.Time) error {
 
 // placeAgain takes a place for an address its person left at left and comes
 // back to, in the name of the account that registers it now.
-func (w *wtx) placeAgain(person string, r Registration, left int64, now time.Time) error {
+func (w *wtx) placeAgain(person string, r Registration, left int64, beyond bool, now time.Time) error {
 	var account []byte
 	place := placeAccount
 	err := w.tx.QueryRowContext(w.ctx, `SELECT account, place FROM reg_address_accounts WHERE address = ?`, person).Scan(&account, &place)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if account != nil && bytes.Equal(account, r.Account) {
+	switch {
+	case beyond:
+		place = placeNone
+	case account != nil && bytes.Equal(account, r.Account):
 		// The place given up when the person left, if it has not come back
 		// yet: it was never empty.
 		if _, err := w.tx.ExecContext(w.ctx, `DELETE FROM reg_places_freed WHERE rowid IN (
@@ -130,7 +138,7 @@ func (w *wtx) placeAgain(person string, r Registration, left int64, now time.Tim
 			account, place, left, now.Unix()); err != nil {
 			return err
 		}
-	} else {
+	default:
 		place = placeAccount
 		if r.HostedDomain != "" {
 			owner, err := hostedOwnerTx(w.ctx, w.tx, r.HostedDomain)

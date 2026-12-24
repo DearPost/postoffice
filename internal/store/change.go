@@ -328,6 +328,8 @@ func (w *wtx) leaveAddress(l Leaving, now time.Time) (string, error) {
 		{`UPDATE addresses SET person = ?1, left_at = MAX(?2, (SELECT COALESCE(MAX(left_at), 0) + 1 FROM addresses WHERE person = ?1)) WHERE address = ?3`,
 			[]any{person, now.Unix(), l.Address}},
 		{`INSERT INTO address_left(address, pointer, issued, show) VALUES (?, ?, ?, ?)`, []any{l.Address, l.Pointer, l.Issued, show}},
+		// The pointer of a closed address from before this one.
+		{`DELETE FROM reg_moves WHERE address = ?`, []any{l.Address}},
 		{`INSERT INTO address_people(person, last_change) VALUES (?, ?) ON CONFLICT(person) DO UPDATE SET last_change = excluded.last_change`, []any{person, l.Body}},
 	} {
 		if _, err := tx.ExecContext(ctx, q.sql, q.args...); err != nil {
@@ -401,7 +403,14 @@ func (s *Store) ChangeAddress(ctx context.Context, c AddressChange, now time.Tim
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if back := err == nil && owner == person && left != 0; !back && !free {
+		back := err == nil && owner == person && left != 0
+		switch {
+		case back:
+		case free:
+			if _, err := tx.ExecContext(ctx, `UPDATE reg_hosted_addresses SET changed = 1 WHERE address = ?`, c.Address); err != nil {
+				return err
+			}
+		default:
 			own, err := w.hostsDomain(person, c.HostedDomain)
 			if err != nil {
 				return err
@@ -518,17 +527,8 @@ func (w *wtx) takeName(c AddressChange, person string, now time.Time) error {
 			return err
 		}
 	}
-	if g := c.NameGrant; g != nil {
-		cur, err := nameGrantTx(ctx, tx, g.Name, now)
-		if err != nil {
-			return err
-		}
-		if !cur.opens(g.Code) {
-			return ErrNameTaken
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM reg_name_grants WHERE name = ?`, g.Name); err != nil {
-			return err
-		}
+	if _, err := useNameGrant(ctx, tx, c.NameGrant, now); err != nil {
+		return err
 	}
 	for _, q := range []struct {
 		sql  string

@@ -801,9 +801,9 @@ func randomWithin(d time.Duration) time.Duration {
 // below its argument.
 //
 // While the other claim is suspended, or is one without an owner that this
-// one may inherit (mayPass), the checks of this claim fall at random times, one in each takeover slot, so the claimant cannot know
-// when to have the records in place. The slots start at the claim's
-// SlotAnchor, a random time that nobody is shown, so neither the claimant
+// one may inherit (mayPass), the checks of this claim fall at random times,
+// one in each takeover slot, so the claimant cannot know when to have the
+// records in place. The slots start at the claim's SlotAnchor, a random time that nobody is shown, so neither the claimant
 // nor the owner learns them from when a check ran or a run began. The
 // domain passes to the claim once a check that counts (checkResult.countsFor)
 // has passed in every slot from the first of a run on, the first and the

@@ -279,6 +279,45 @@ func TestHeirReplacesTheRecords(t *testing.T) {
 	}
 }
 
+// TestHeirOfASuspendedDomain: somebody on a domain without an owner can
+// claim it also once its records are gone and it is not served any more,
+// and it works again for everybody on it.
+func TestHeirOfASuspendedDomain(t *testing.T) {
+	w, p, owner, st := hostedWorld(t)
+	ctx := context.Background()
+	a := w.offices["a.test"]
+	carol, dan := onDomain(t, w, p, owner, "carol"), onDomain(t, w, p, owner, "dan")
+	if _, err := owner.DeleteAddress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.clk.Advance(dearpost.DeletionDelay + time.Minute)
+	a.Sweep(ctx)
+	p.dns.clear(st)
+	p.dns.setZones(true, false) // not signed
+	checkHours(w, a, 5*24)
+	if !a.isHosted(testHostedName) {
+		t.Fatal("suspended on the answers of an unsigned zone")
+	}
+	p.dns.setZones(false, false)
+	checkHours(w, a, 5*24)
+	if a.isHosted(testHostedName) {
+		t.Fatal("still served")
+	}
+	p.dns.setZones(true, false)
+	s, err := carol.AddDomain(ctx, testHostedName)
+	if err != nil || s.Problem != problemTakeoverWait {
+		t.Fatalf("a claim of the suspended domain: %+v %v", s, err)
+	}
+	p.dns.set(s)
+	checkHours(w, a, 90)
+	if s, err = carol.DomainStatus(ctx, testHostedName); err != nil || s.State != dearpost.DomainActive {
+		t.Fatalf("after 90 hours: %+v %v", s, err)
+	}
+	if _, err := carol.Lookup(ctx, dan.Device.Address); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestDomainNobodyIsOn: once nobody has an address on a domain without an
 // owner, anybody can claim it like a new one.
 func TestDomainNobodyIsOn(t *testing.T) {

@@ -512,6 +512,52 @@ func untilPassed(t *testing.T, w *world, next *client.Client) dearpost.DomainSta
 	return dearpost.DomainStatus{}
 }
 
+// TestClosedAddressDeleted: the other devices of a closed address hear of
+// its deletion, and of its end, like those of any address. Without news
+// their inbox answers that the address is closed.
+func TestClosedAddressDeleted(t *testing.T) {
+	w, p, owner, st := hostedWorld(t)
+	ctx := context.Background()
+	carol := onDomain(t, w, p, owner, "carol")
+	mac := another(t, w, carol)
+	passDomain(t, w, p, st, "next")
+	noNews := func(c *client.Client) {
+		t.Helper()
+		if _, err := c.Inbox(ctx); errCode(err) != dearpost.ErrCodeAddressClosed {
+			t.Fatalf("an inbox without news: %v", err)
+		}
+	}
+	noNews(carol)
+	noNews(mac)
+
+	d, err := carol.DeleteAddress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	news := func() dearpost.InboxItem {
+		t.Helper()
+		noNews(carol)
+		items, err := mac.Inbox(ctx)
+		if err != nil || len(items) != 1 || items[0].Address == nil {
+			t.Fatalf("%+v %v", items, err)
+		}
+		if err := mac.Ack(ctx, items[0]); err != nil {
+			t.Fatal(err)
+		}
+		noNews(mac)
+		return items[0]
+	}
+	if n := news(); n.Address.DeletesAt != uint64(d.At.Unix()) {
+		t.Fatalf("%+v, want a deletion at %v", n.Address, d.At)
+	}
+	if err := carol.CancelDeletion(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := news(); !n.Address.Kept {
+		t.Fatalf("%+v", n.Address)
+	}
+}
+
 // TestClosedAddressChanges: somebody whose address was closed with its
 // domain takes another one here, which uses neither a change nor a place,
 // and stays the person their contacts know.

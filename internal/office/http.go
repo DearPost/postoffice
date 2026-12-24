@@ -625,17 +625,25 @@ func (o *Office) refuseClosed(w http.ResponseWriter, r *http.Request, a *deviceA
 	if a.closed.IsZero() || allowedClosed(r, a) {
 		return true
 	}
+	if r.Method == http.MethodGet && r.URL.Path == "/v0/inbox" {
+		// The closure emptied it, so what is there came later: another
+		// device asked for the deletion of the address, or took it back.
+		if items, err := o.store.PendingFor(r.Context(), a.deviceID, 1); err == nil && len(items) > 0 {
+			return true
+		}
+	}
 	o.writeClosed(w, r.Context(), a.address, 0, true)
 	return false
 }
 
 // allowedClosed lists what the devices of a closed address may still do
 // (section 5.3): say where its person went, change to another address, for
-// which they look up its last record, and delete it.
+// which they look up its last record, delete it, and acknowledge the news of
+// that, for which refuseClosed opens the inbox.
 func allowedClosed(r *http.Request, a *deviceAuth) bool {
 	switch r.Method + " " + r.URL.Path {
 	case "POST " + dearpost.PathMove, "POST " + dearpost.PathAddressChange, "POST " + dearpost.PathAddressDelete, "POST " + dearpost.PathDeletionCancel,
-		"POST /v0/rebind/cancel":
+		"POST /v0/rebind/cancel", "POST /v0/inbox/ack":
 		return true
 	}
 	return r.Method == http.MethodGet && r.URL.Path == "/v0/address/"+a.address

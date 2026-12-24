@@ -229,6 +229,52 @@ func TestWarningOfAnAddedDevice(t *testing.T) {
 	}
 }
 
+// A phone in the wrong hands asks for the deletion of the address. The
+// owner's other device, its app swiped away, shows a warning after 25
+// minutes. Taken back in time, nobody is alarmed. A change of the address
+// is told, but it has happened: no warning.
+func TestWarningOfADeletion(t *testing.T) {
+	pw := newPushWorld(t, "b.test")
+	ctx := context.Background()
+	bob := pw.stocked("bob@b.test")
+	mac := selfAdd(t, pw.world, bob)
+	confirm(t, pw.world, bob, mac.Device)
+	pw.after(time.Hour)
+	tok, macTok := pw.withNotices(bob), pw.withNotices(mac)
+
+	if _, err := bob.DeleteAddress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pw.after(0)
+	pw.wantShown("at once", macTok, "")
+	pw.after(26 * time.Minute)
+	pw.wantShown("25 minutes", macTok, "", security)
+	if err := mac.CancelDeletion(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pw.after(time.Hour)
+	pw.wantShown("the one that asked hears that it is kept", tok, "")
+
+	if _, err := bob.DeleteAddress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pw.after(20 * time.Minute)
+	if err := bob.CancelDeletion(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pw.after(time.Hour)
+	pw.after(time.Hour)
+	if got := pw.shown(macTok); slices.Contains(got[2:], security) {
+		t.Fatalf("a late alarm: %q", got)
+	}
+	mustMove(t, bob, "robert@b.test", client.ChangeOptions{})
+	pw.after(time.Hour)
+	pw.after(time.Hour)
+	if got := pw.shown(macTok); slices.Contains(got[2:], security) {
+		t.Fatalf("a change gave a warning: %q", got)
+	}
+}
+
 // releasedItem is an inbox item as the apps released before the kind
 // "device" read it.
 type releasedItem struct {

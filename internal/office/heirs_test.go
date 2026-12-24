@@ -1,6 +1,7 @@
 package office
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
@@ -520,6 +521,10 @@ func TestClosedAddressDeleted(t *testing.T) {
 	ctx := context.Background()
 	carol := onDomain(t, w, p, owner, "carol")
 	mac := another(t, w, carol)
+	a := w.offices["a.test"]
+	if err := a.store.SetPushHandleOf(ctx, mac.Device.ID, testHostedName, "https://push.test", []byte("handle"), w.clk.Now().Add(30*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	passDomain(t, w, p, st, "next")
 	noNews := func(c *client.Client) {
 		t.Helper()
@@ -546,6 +551,19 @@ func TestClosedAddressDeleted(t *testing.T) {
 		}
 		noNews(mac)
 		return items[0]
+	}
+	// The app of the other device is closed: it is warned as at any address.
+	w.clk.Advance(store.WarningNoticeAfter + time.Second)
+	due, err := a.store.DueNotices(ctx, w.clk.Now(), 10)
+	due = slices.DeleteFunc(due, func(d store.DueNotice) bool { return d.Address != carol.Device.Address }) // the domain's warning to its owner
+	if err != nil || len(due) != 1 || due[0].Kind != store.KindAddress {
+		t.Fatalf("due: %+v %v", due, err)
+	}
+	if err := a.store.RaiseNotices(ctx, due, w.clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if pushes, err := a.store.DuePushes(ctx, w.clk.Now(), 0, 10); err != nil || len(pushes) != 1 || !bytes.Equal(pushes[0].DeviceID, mac.Device.ID) || pushes[0].Notice != security {
+		t.Fatalf("pushes: %+v %v", pushes, err)
 	}
 	if n := news(); n.Address.DeletesAt != uint64(d.At.Unix()) {
 		t.Fatalf("%+v, want a deletion at %v", n.Address, d.At)

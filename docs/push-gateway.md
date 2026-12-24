@@ -32,7 +32,7 @@ Devices get the gateway descriptors from memory. The office fetches them again e
 iOS delivers no background push to an app that its owner swiped away. Two signals therefore carry a notice, a push the person sees (PROTOCOL.md, sections 11.7 and 11.8):
 
 - **`letters`**, silent: a letter or an old email waited 24 hours and no device of the address fetched it. One per absence, to each active device it waits for.
-- **`security`**, with sound: a device has not fetched a security warning 25 minutes after it was stored. These warnings are a rebind asked for, a device added, and someone else's claim to the person's domain. One per warning and device.
+- **`security`**, with sound: a device has not fetched a security warning 25 minutes after it was stored. These warnings are a rebind asked for, a device added, someone else's claim to the person's domain, and a deletion of the address asked for: what the person still has days to stop. What has already happened gives none. One per warning and device.
 
 The due time, and the mark that a notice was given, are kept on the waiting item and leave with it: the office keeps nothing about when a person was last here. An index finds what is due, at most 100 items at a time. Right before each attempt the office checks that the notice is still true. A blocked sender's letter causes none, and no sender can see that a notice was given.
 

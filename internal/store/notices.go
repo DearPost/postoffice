@@ -13,7 +13,9 @@ import (
 // things are told in a way the system shows by itself (PROTOCOL.md, section
 // 11.8): that a letter waited for a day and no device of the address
 // fetched it, and a warning that a device did not fetch within
-// WarningNoticeAfter. The columns are described in migrate_notices.go.
+// WarningNoticeAfter. Only what the person still has days to stop is such a
+// warning: a rebind, an added device that waits, a claim to their domain and
+// the deletion of their address, not what has happened. The columns are described in migrate_notices.go.
 const (
 	// LettersNoticeAfter is how long an envelope waits before the devices
 	// it waits for get a notice. After a day every delivery hour of any

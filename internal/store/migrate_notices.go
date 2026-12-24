@@ -17,8 +17,8 @@ package store
 // Letters that wait when the migration runs are due a day after they were
 // accepted, as all are (they expire after 7), and so at once if they waited
 // for longer. When a warning was stored is not known; those of a rebind
-// are due as if stored now, and of a domain none are: the item does not say
-// outside its body whether it warns.
+// are due as if stored now, and of a domain or a deletion none are: the item
+// does not say outside its body whether it warns.
 func init() {
 	register("1000_push_notices", `
 ALTER TABLE items ADD COLUMN notice INTEGER NOT NULL DEFAULT 0;

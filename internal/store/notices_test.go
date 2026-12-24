@@ -343,6 +343,61 @@ func TestNoLateAlarm(t *testing.T) {
 	}
 }
 
+// Somebody with the phone in hand asks for the deletion of the address:
+// each other device that has not fetched the item is warned once. Taken
+// back before that, or while the notice waited for the gateway, there is no
+// late alarm, and what says so is no warning. A second request warns anew.
+func TestDeletionNotice(t *testing.T) {
+	n := newNoticeWorld(t)
+	n.phone("bob@x.test", "phone", "tablet", "mac")
+	others := [][]byte{[]byte("tablet"), []byte("mac")}
+	item := func(id string) Item {
+		return Item{ID: []byte(id), Expires: n.clk.Now().Add(7 * day24).Unix(), Data: []byte("address notice " + id)}
+	}
+	ask := func(id string) {
+		t.Helper()
+		if _, err := n.s.AskDeletion(ctx, "bob@x.test", n.clk.Now().Add(7*day24), freeing(), item(id), "bob@x.test", others, n.clk.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := func(id string) {
+		t.Helper()
+		if waited, err := n.s.CancelDeletion(ctx, "bob@x.test", item(id), "bob@x.test", others); err != nil || !waited {
+			t.Fatal(waited, err)
+		}
+	}
+	ask("one")
+	n.want("at once", n.round(), "mac:", "tablet:")
+	if err := n.s.Ack(ctx, KindAddress, []byte("one"), []byte("mac")); err != nil {
+		t.Fatal(err)
+	}
+	n.clk.Advance(WarningNoticeAfter - time.Minute)
+	n.want("too early", n.round())
+	ask("again") // changes nothing, and warns nobody again
+	n.clk.Advance(time.Minute)
+	n.want("25 minutes", n.round(), "tablet:security")
+	n.clk.Advance(day24)
+	n.want("a day later", n.round())
+	keep("kept one")
+	n.want("kept", n.round(), "mac:", "tablet:")
+	n.clk.Advance(day24)
+	n.want("kept is no warning", n.round())
+
+	for _, marked := range []bool{false, true} {
+		id := fmt.Sprint("marked ", marked)
+		ask(id)
+		n.want(id, n.round(), "mac:", "tablet:")
+		if marked {
+			n.clk.Advance(WarningNoticeAfter)
+			n.raise()
+		}
+		keep("kept " + id)
+		n.want(id+", kept", n.round(), "mac:", "tablet:")
+		n.clk.Advance(day24)
+		n.want(id+", a day later", n.round())
+	}
+}
+
 // A device can be due both: the warning goes first, and neither is lost.
 func TestWarningAndLetters(t *testing.T) {
 	n := newNoticeWorld(t)

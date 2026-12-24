@@ -33,7 +33,8 @@ func readDeletion(ctx context.Context, q rowQuerier, person string) (d Deletion,
 }
 
 // AskDeletion records that a person wants the address deleted at, and
-// tells the other devices. If a deletion waits already, its times stay and
+// warns the other devices: each that has not fetched the item after a while
+// gets a visible notice (notices.go). If a deletion waits already, its times stay and
 // nobody is told again. It fails with ErrConflict while a rebind is on
 // hold, and with ErrNotFound if the person has nothing here.
 func (s *Store) AskDeletion(ctx context.Context, person string, at time.Time, f Freeing, notice Item, address string, devices [][]byte, now time.Time) (Deletion, error) {
@@ -72,6 +73,7 @@ func (s *Store) AskDeletion(ctx context.Context, person string, at time.Time, f 
 		if _, err := w.tx.ExecContext(ctx, `INSERT INTO address_deletions(person, at, asked, place_at) VALUES (?, ?, ?, ?)`, person, at.Unix(), now.Unix(), placeAt); err != nil {
 			return err
 		}
+		notice.Warns = true
 		return w.putNotice(notice, address, devices)
 	})
 	return d, err
@@ -89,6 +91,17 @@ func (s *Store) CancelDeletion(ctx context.Context, person string, notice Item, 
 		n, _ := res.RowsAffected()
 		if waited = n > 0; !waited {
 			return nil
+		}
+		// The item may be stored under another address the person left than
+		// the one this request is made for.
+		rows, err := addressesOf(ctx, w.tx, person)
+		if err != nil {
+			return err
+		}
+		for _, r := range rows {
+			if err := w.warnedInTime(KindAddress, r.Address); err != nil {
+				return err
+			}
 		}
 		return w.putNotice(notice, address, devices)
 	})

@@ -41,6 +41,11 @@ func (o *Office) comeBack(ctx context.Context, req *dearpost.RegisterRequest, pe
 	bad := func(msg string) (dearpost.AddressRecord, *apiError) {
 		return none, refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, msg)
 	}
+	if closed, err := o.addressClosed(ctx, rec.Address); err != nil {
+		return none, internalError(o, err)
+	} else if !closed.IsZero() {
+		return none, refuse(http.StatusForbidden, dearpost.ErrCodeForbidden, "the address is closed: its domain has another owner")
+	}
 	if rec.Version != last.Version+1 || rec.Rebind != nil {
 		return bad("the record of an address that is taken back follows its last one")
 	}

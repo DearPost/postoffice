@@ -16,11 +16,11 @@ import (
 // people whose address was closed with a domain (PROTOCOL.md, section 5.3).
 
 // hostedWorld is an attested post office a.test that serves testHostedName
-// for holder@a.test.
-func hostedWorld(t *testing.T) (*world, *providers, *client.Client, dearpost.DomainStatus) {
+// for holder@a.test, with others beside it.
+func hostedWorld(t *testing.T, others ...string) (*world, *providers, *client.Client, dearpost.DomainStatus) {
 	t.Helper()
 	ctx := context.Background()
-	w, p := newAttestedWorld(t, 0, "a.test")
+	w, p := newAttestedWorld(t, 0, append([]string{"a.test"}, others...)...)
 	owner, err := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -431,5 +431,29 @@ func TestClosedOwnDomainAddressChanges(t *testing.T) {
 	}
 	if _, err := w.offices["a.test"].store.Address(ctx, other.Device.Address); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("not deleted: %v", err)
+	}
+}
+
+// TestClosedAddressMovesAway: somebody whose address was closed with its
+// domain may also go to another post office, and the closed address leads
+// there.
+func TestClosedAddressMovesAway(t *testing.T) {
+	w, p, owner, st := hostedWorld(t, "b.test")
+	ctx := context.Background()
+	carol := onDomain(t, w, p, owner, "carol")
+	carol.Discover = findIn(w)
+	bob, err := w.register("bob@b.test", p.ios(w.clk, "bob-apple"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	carolOfBob := pinned(carol)
+	passDomain(t, w, p, st, "next")
+	there := moveTo(t, carol, "carol@b.test", p.ios(w.clk, "carol-apple"))
+	if moved, err := bob.FollowContact(ctx, carolOfBob); err != nil || !moved || carolOfBob.Address != "carol@b.test" {
+		t.Fatalf("followed to %s, %v", carolOfBob.Address, err)
+	}
+	// The name on the domain is not theirs to come back to.
+	if _, err := there.RegisterElsewhere(ctx, "carol@"+testHostedName, client.RegisterOptions{Prekeys: 2, Attester: p.ios(w.clk, "carol-apple")}); errCode(err) != dearpost.ErrCodeForbidden {
+		t.Fatalf("back to the closed address: %v", err)
 	}
 }

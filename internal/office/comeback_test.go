@@ -14,8 +14,14 @@ import (
 // Coming back from another post office to an address left here (PROTOCOL.md,
 // section 6.8), with the Go client.
 
+// findIn finds the offices of a world; a.test serves testHostedName.
 func findIn(w *world) func(context.Context, string) (string, error) {
-	return func(_ context.Context, domain string) (string, error) { return w.offices[domain].base, nil }
+	return func(_ context.Context, domain string) (string, error) {
+		if domain == testHostedName {
+			domain = "a.test"
+		}
+		return w.offices[domain].base, nil
+	}
 }
 
 // moveTo takes a person to an address at another post office and returns the

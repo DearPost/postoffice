@@ -47,7 +47,7 @@ func memFor(size int64) int64 { return 2*size + 4096 }
 // skipped and counted; they leave the cache when they expire.
 func handsOut(kind string) bool {
 	switch kind {
-	case store.KindEnvelope, store.KindReturn, store.KindRebind, store.KindDomain, store.KindAddress:
+	case store.KindEnvelope, store.KindReturn, store.KindRebind, store.KindDomain, store.KindAddress, store.KindDevice:
 		return true
 	}
 	return false
@@ -101,6 +101,10 @@ func (o *Office) loadItem(ctx context.Context, s *store.Item) (dearpost.InboxIte
 		var da dearpost.DomainAlert
 		err = dearpost.Unmarshal(s.Data, &da)
 		it.Domain = &da
+	case store.KindDevice:
+		var da dearpost.DeviceAlert
+		err = dearpost.Unmarshal(s.Data, &da)
+		it.Device = &da
 	case store.KindAddress:
 		var n dearpost.AddressNotice
 		if err = dearpost.Unmarshal(s.Data, &n); err == nil {

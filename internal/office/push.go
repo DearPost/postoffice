@@ -34,11 +34,18 @@ import (
 // acknowledged after the grace period, the connection is probably dead (a
 // phone that went to sleep with its socket half open) and the device is
 // woken anyway.
+//
+// A signal is empty, except for the two notices of section 11.5, for an app
+// that is closed and gets no empty ones on iOS: letters that waited a day
+// and that no device fetched, and a warning a device has not fetched
+// (store/notices.go). raiseNotices queues them on the same outbox; whether
+// one is still true is read again right before each attempt to send it.
 
 const (
 	pushRound           = 500
 	pushMaxRounds       = 20
-	pushParallel        = 6 // signal requests at once; the reference gateway takes 8 per office, and registrations apart
+	noticeRound         = 100 // items per writer transaction of raiseNotices
+	pushParallel        = 6   // signal requests at once; the reference gateway takes 8 per office, and registrations apart
 	pushStreamGrace     = time.Minute
 	pushMaxAge          = 24 * time.Hour
 	pushBackoffBase     = 15 * time.Second
@@ -185,6 +192,12 @@ func (o *Office) sendPushes(ctx context.Context) error {
 		o.push.limit.cleanup(now)
 		o.push.lastPrune = now
 	}
+	// A notice that cannot be raised holds up no ordinary signal.
+	return errors.Join(o.raiseNotices(ctx), o.sendDue(ctx))
+}
+
+// sendDue sends the signals of the outbox that are due.
+func (o *Office) sendDue(ctx context.Context) error {
 	for range pushMaxRounds {
 		now := o.cfg.Now() // a round can take a while
 		rows, err := o.store.DuePushes(ctx, now, lowPrekeys, o.push.roundSize)
@@ -198,6 +211,40 @@ func (o *Office) sendPushes(ctx context.Context) error {
 			return err
 		}
 		if len(rows) < o.push.roundSize {
+			return nil
+		}
+	}
+	return nil
+}
+
+// raiseNotices queues the notices that are due. One call takes at most
+// pushMaxRounds times noticeRound items, in short writer transactions; what
+// is left after an outage waits for the next call, within pushPoll.
+func (o *Office) raiseNotices(ctx context.Context) error {
+	if len(o.push.gateways) == 0 {
+		return nil
+	}
+	for range pushMaxRounds {
+		now := o.cfg.Now()
+		due, err := o.store.DueNotices(ctx, now, noticeRound)
+		if err != nil {
+			return err
+		}
+		for i := range due {
+			d := &due[i]
+			if d.Sender == "" {
+				continue
+			}
+			// Blocked after the letter was accepted: those that come
+			// later are not stored at all.
+			if d.Blocked, err = o.blocks(ctx, d.Address, envelopeSender{address: d.Sender}); err != nil {
+				return err
+			}
+		}
+		if err := o.store.RaiseNotices(ctx, due, now); err != nil {
+			return err
+		}
+		if len(due) < noticeRound {
 			return nil
 		}
 	}
@@ -231,7 +278,7 @@ func laterDelay(retryAfter time.Duration, attempts int) time.Duration {
 
 // pushRound decides what to do with due rows and signals the gateways.
 func (o *Office) pushRound(ctx context.Context, rows []store.PushTarget, now time.Time) []store.PushUpdate {
-	type batchKey struct{ gateway, domain string }
+	type batchKey struct{ gateway, domain, notice string }
 	var updates []store.PushUpdate
 	batches := map[batchKey][]store.PushTarget{}
 	var keys []batchKey
@@ -249,7 +296,7 @@ func (o *Office) pushRound(ctx context.Context, rows []store.PushTarget, now tim
 			// The gateway takes signals for a handle only from the domain
 			// it was issued to, also after the person changed to an
 			// address on another one (sections 6.8 and 11.4).
-			k := batchKey{r.Gateway, r.Domain}
+			k := batchKey{r.Gateway, r.Domain, r.Notice}
 			if _, ok := batches[k]; !ok {
 				keys = append(keys, k)
 			}
@@ -275,7 +322,7 @@ func (o *Office) pushRound(ctx context.Context, rows []store.PushTarget, now tim
 	for range min(pushParallel, len(jobs)) {
 		wg.Go(func() {
 			for j := range next {
-				u := o.signalBatch(ctx, j.k.gateway, j.k.domain, j.rows, now)
+				u := o.signalBatch(ctx, j.k.gateway, j.k.domain, j.k.notice, j.rows, now)
 				mu.Lock()
 				updates = append(updates, u...)
 				mu.Unlock()
@@ -290,9 +337,10 @@ func (o *Office) pushRound(ctx context.Context, rows []store.PushTarget, now tim
 	return updates
 }
 
-// signalBatch sends one signal request and turns the answer into updates.
-func (o *Office) signalBatch(ctx context.Context, gateway, domain string, rows []store.PushTarget, now time.Time) []store.PushUpdate {
-	req := dearpost.SignalRequest{Handles: make([][]byte, len(rows))}
+// signalBatch sends one signal request, for devices that get the same
+// notice or none, and turns the answer into updates.
+func (o *Office) signalBatch(ctx context.Context, gateway, domain, notice string, rows []store.PushTarget, now time.Time) []store.PushUpdate {
+	req := dearpost.SignalRequest{Handles: make([][]byte, len(rows)), Notice: notice}
 	for i, r := range rows {
 		req.Handles[i] = r.Handle
 	}
@@ -315,7 +363,7 @@ func (o *Office) signalBatch(ctx context.Context, gateway, domain string, rows [
 		r := rows[i]
 		switch res.Status {
 		case dearpost.SignalSent:
-			updates = append(updates, store.PushUpdate{DeviceID: r.DeviceID, Gen: r.Gen, Action: store.PushDone})
+			updates = append(updates, store.PushUpdate{DeviceID: r.DeviceID, Gen: r.Gen, Action: store.PushDone, Rest: r.Rest})
 		case dearpost.SignalGone:
 			updates = append(updates, store.PushUpdate{DeviceID: r.DeviceID, Gen: r.Gen, Action: store.PushGone, Handle: r.Handle})
 		case dearpost.SignalLater:

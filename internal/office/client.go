@@ -462,7 +462,8 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	// stores it, or neither happens (16.6); its index is computed before.
 	o.kt.indexOf(rec.Address)
 	anchor(r) // checking the record took as long as its devices
-	err = o.store.UpdateRecord(r.Context(), rec.Address, old.Version, rec.Version, dearpost.MustMarshal(rec), ids, now)
+	news := deviceNews(old, rec, now)
+	err = o.store.UpdateRecordTelling(r.Context(), rec.Address, old.Version, rec.Version, dearpost.MustMarshal(rec), ids, news, now)
 	if errors.Is(err, store.ErrDeviceInUse) {
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "device id in use")
 		return
@@ -486,6 +487,9 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	}
 	o.hub.dropDevices(rec.Address, gone) // revoked devices lose their stream
 	o.hub.wakeAddress(rec.Address)       // other devices learn about the change
+	if len(news.Added) > 0 {
+		o.pokePush() // also those that hold no stream
+	}
 	o.hub.recordChanged(rec.Address, rec.Version)
 	// The answer carries the pending binding of the new version (16.6),
 	// with the steps from the version the device knows.
@@ -494,6 +498,40 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		since = s
 	}
 	o.writeOwnProof(w, r.Context(), rec.Address, since)
+}
+
+// deviceNews is what the next version of a record tells the person's
+// devices (section 6.5): one alert for each device it adds that waits its
+// 24 hours, to every device that was active before; and which alerts have
+// served their purpose, since another device confirmed or revoked the one
+// they tell of. A device another one confirms while adding it waits for
+// nothing, and there is no alert.
+func deviceNews(old, rec dearpost.AddressRecord, now time.Time) store.DeviceNews {
+	var n store.DeviceNews
+	var active [][]byte
+	for _, d := range old.ActiveDevices(now) {
+		active = append(active, d.DeviceID)
+	}
+	for _, d := range rec.Devices {
+		if _, known := old.Device(d.DeviceID); known || rec.IsRevoked(d.DeviceID) || !notActive(d, now) || len(active) == 0 {
+			continue
+		}
+		n.Added = append(n.Added, store.Alert{
+			Item: store.Item{ID: d.DeviceID, Expires: now.Add(dearpost.EnvelopeTTL).Unix(),
+				Data: dearpost.MustMarshal(dearpost.DeviceAlert{ID: d.DeviceID, Version: rec.Version})},
+			Devices: active,
+		})
+	}
+	for _, d := range old.Devices {
+		if old.IsRevoked(d.DeviceID) {
+			continue
+		}
+		next, in := rec.Device(d.DeviceID)
+		if !in || rec.IsRevoked(d.DeviceID) || next.ActiveFrom < d.ActiveFrom && !notActive(next, now) {
+			n.Settled = append(n.Settled, d.DeviceID)
+		}
+	}
+	return n
 }
 
 func (o *Office) handleUploadPrekeys(w http.ResponseWriter, r *http.Request) {

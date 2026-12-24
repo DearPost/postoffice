@@ -1209,7 +1209,11 @@ func (o *Office) domainAlert(ctx context.Context, person string, alert dearpost.
 		return nil, err
 	}
 	return []store.Alert{{
-		Item:    store.Item{ID: alert.ID, Address: rec.Address, Expires: now.Add(dearpost.EnvelopeTTL).Unix(), Data: dearpost.MustMarshal(alert)},
+		Item: store.Item{ID: alert.ID, Address: rec.Address, Expires: now.Add(dearpost.EnvelopeTTL).Unix(), Data: dearpost.MustMarshal(alert),
+			// Only a claim of somebody else's is a warning that must
+			// reach an app that is closed (section 11.5): it is what the
+			// owner has days to stop.
+			Warns: alert.Event == dearpost.DomainEventTakeover},
 		Devices: devices,
 	}}, nil
 }

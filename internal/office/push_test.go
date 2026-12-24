@@ -485,10 +485,41 @@ func TestPushGatewayDown(t *testing.T) {
 		t.Fatalf("cached descriptor: %d %v", len(gws), err)
 	}
 	// Undeliverable for a day: given up.
-	pw.clk.Advance(pushMaxAge + pushPruneEvery)
+	send(t, alice, "bob@a.test", "Hello again.")
+	pw.clk.Advance(pushMaxAge - time.Hour)
+	pw.flush("a.test")
+	if n := openAll(t, bob); len(n) != 2 {
+		t.Fatalf("%d letters", len(n))
+	}
+	send(t, alice, "bob@a.test", "And again.")
+	pw.flush("a.test")
+	due := func() []store.PushTarget {
+		t.Helper()
+		r, err := pw.offices["a.test"].store.DuePushes(ctx, pw.clk.Now().Add(pushLaterCap), lowPrekeys, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	if r := due(); len(r) != 1 || r[0].Notice != "" {
+		t.Fatalf("%+v", r)
+	}
+	pw.clk.Advance(pushMaxAge - time.Minute)
+	pw.flush("a.test")
+	// But the notice that is due then waits for the gateway as long as the
+	// letter does: nothing else reaches an app that is closed.
+	for range 5 {
+		pw.clk.Advance(pushMaxAge + pushPruneEvery)
+		pw.flush("a.test")
+		if r := due(); len(r) != 1 || r[0].Notice != dearpost.NoticeLetters {
+			t.Fatalf("%+v", r)
+		}
+	}
+	pw.clk.Advance(2 * pushMaxAge)
+	pw.offices["a.test"].Sweep(ctx)
 	pw.flush("a.test")
 	if pw.outbox("a.test") != 0 {
-		t.Fatal("wake-up kept for more than a day")
+		t.Fatal("wake-up kept for a letter that went back")
 	}
 }
 

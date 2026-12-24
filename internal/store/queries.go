@@ -22,6 +22,8 @@ type writerStmts struct {
 	outboxDomainQueue, outboxNextOfDomain, uploadsDoneExpire  *sql.Stmt
 	uploadDoneInsert                                          *sql.Stmt
 	pendingInsert, pendingDelete, pendingAny, pendingDropItem *sql.Stmt
+	noticeMark, noticeTakeOver, noticeQueue, noticePassed     *sql.Stmt
+	noticeSettled, pendingSeqOf                               *sql.Stmt
 	pendingOfDevice, pendingDeviceDelete                      *sql.Stmt
 	expiredBatch, lostBatch, writingRefs, uploadsExpired      *sql.Stmt
 	chargeAdd, chargeSum, chargeWalk, chargeExpire            *sql.Stmt
@@ -41,6 +43,7 @@ type readerStmts struct {
 	itemByKeyR                                 *sql.Stmt
 	freeLargest                                *sql.Stmt
 	record, deviceAddress, isBlocked           *sql.Stmt
+	noticesDue                                 *sql.Stmt
 	personOf, homeOf, leftPointer              *sql.Stmt
 	oneTimeCount, oldEmailOf                   *sql.Stmt
 	chargeSum, heldSum                         *sql.Stmt
@@ -82,11 +85,11 @@ func (w *writerStmts) defs() []stmtDef {
 
 		{"itemByKey", &w.itemByKey, `SELECT ` + itemCols + ` FROM items WHERE kind = ? AND address = ? AND id = ?`},
 		{"itemByRef", &w.itemByRef, `SELECT ` + itemCols + ` FROM items WHERE ref = ?`},
-		{"itemInsert", &w.itemInsert, `INSERT INTO items(kind, id, address, sender, sender_domain, size, charge, expires, data, body_key, ref, seq, state, seal, remote, written)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`},
+		{"itemInsert", &w.itemInsert, `INSERT INTO items(kind, id, address, sender, sender_domain, size, charge, expires, data, body_key, ref, seq, state, seal, remote, written, notice)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`},
 		{"itemDelete", &w.itemDelete, `DELETE FROM items WHERE ref = ?`},
-		{"itemAcked", &w.itemAcked, `UPDATE items SET acked_any = 1 WHERE kind = ? AND address = ? AND id = ?`},
-		{"itemMarkLost", &w.itemMarkLost, `UPDATE items SET state = 2 WHERE ref = ?`},
+		{"itemAcked", &w.itemAcked, `UPDATE items SET acked_any = 1, notice = CASE kind WHEN 'envelope' THEN 0 ELSE notice END WHERE kind = ? AND address = ? AND id = ?`},
+		{"itemMarkLost", &w.itemMarkLost, `UPDATE items SET state = 2, notice = 0 WHERE ref = ?`},
 		{"itemDeleteKey", &w.itemDeleteKey, `DELETE FROM items WHERE kind = ? AND address = ? AND id = ?`},
 		{"devicesOfAddress", &w.devicesOfAddress, `SELECT d.device_id FROM addresses a LEFT JOIN devices d ON d.address = a.address WHERE a.address = ?`},
 		{"homeOf", &w.homeOf, homeSQL},
@@ -108,6 +111,19 @@ func (w *writerStmts) defs() []stmtDef {
 		{"pendingDropItem", &w.pendingDropItem, `DELETE FROM item_pending WHERE kind = ? AND address = ? AND id = ?`},
 		{"pendingOfDevice", &w.pendingOfDevice, `SELECT kind, address, id FROM item_pending WHERE device_id = ?`},
 		{"pendingDeviceDelete", &w.pendingDeviceDelete, `DELETE FROM item_pending WHERE device_id = ?`},
+
+		// Notices (notices.go). An address has at most one announced
+		// envelope and a few announced warnings.
+		{"noticeMark", &w.noticeMark, `UPDATE items SET notice = CASE WHEN state = 1 AND NOT ? AND expires > ? AND (kind != 'envelope' OR acked_any = 0) THEN -1 ELSE 0 END
+			WHERE kind = ? AND address = ? AND id = ? AND notice = ? RETURNING notice`},
+		{"noticeTakeOver", &w.noticeTakeOver, `UPDATE items SET notice = 0 WHERE address = ? AND notice < 0 AND +kind = 'envelope' AND id != ?`},
+		{"noticeQueue", &w.noticeQueue, `INSERT INTO push_outbox(device_id, due, gen, notice)
+			SELECT p.device_id, 0, 1, ? FROM item_pending p JOIN push_handles h ON h.device_id = p.device_id WHERE p.kind = ? AND p.address = ? AND p.id = ?
+			ON CONFLICT(device_id) DO UPDATE SET gen = gen + 1, notice = notice | excluded.notice, since = 0`},
+		{"noticePassed", &w.noticePassed, `UPDATE items SET notice = 0 WHERE notice != 0 AND (kind, address, id) IN
+			(SELECT kind, address, id FROM item_pending WHERE device_id = ? AND seq < ? AND kind = 'envelope')`},
+		{"noticeSettled", &w.noticeSettled, `UPDATE items SET notice = 0 WHERE kind = ? AND address = ? AND notice != 0`},
+		{"pendingSeqOf", &w.pendingSeqOf, `SELECT seq FROM item_pending WHERE device_id = ? AND kind = ? AND id = ?`},
 
 		{"expiredBatch", &w.expiredBatch, `SELECT ` + itemCols + ` FROM items WHERE expires <= ? AND state = 1 ORDER BY expires LIMIT ?`},
 		{"writingRefs", &w.writingRefs, `SELECT ref FROM items WHERE state <> 1 AND state = 0`},
@@ -176,6 +192,7 @@ func (r *readerStmts) defs() []stmtDef {
 		{"leftPointer", &r.leftPointer, `SELECT pointer, show FROM address_left WHERE address = ?`},
 		{"deviceAddress", &r.deviceAddress, `SELECT address FROM devices WHERE device_id = ?`},
 		{"isBlocked", &r.isBlocked, `SELECT 1 FROM blocks WHERE address = ? AND sender_hash = ?`},
+		{"noticesDue", &r.noticesDue, `SELECT kind, address, id, sender, notice FROM items WHERE notice > 0 AND notice <= ? ORDER BY notice LIMIT ?`},
 		{"oldEmailOf", &r.oldEmailOf, `SELECT COALESCE(SUM(size), 0) FROM items WHERE kind = 'envelope' AND address = ? AND sender = '' AND state = 1`},
 		{"oneTimeCount", &r.oneTimeCount, `SELECT COUNT(*) FROM prekeys WHERE device_id = ? AND kind = 'one-time'`},
 		{"chargeSumR", &r.chargeSum, `SELECT COALESCE(SUM(bytes), 0), COALESCE(SUM(items), 0) FROM cache_charges WHERE party = ? AND until > ?`},

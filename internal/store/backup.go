@@ -19,10 +19,10 @@ import (
 // there first, then here.
 var backupTables = map[string]string{
 	// Letters and their traces: only alerts to the owner of an address or
-	// a domain, and what the devices of a person learn of a change or a
+	// a domain, those of an added device too, and what the devices of a person learn of a change or a
 	// deletion of the address, go along.
-	"items":                `kind IN ('` + KindRebind + `', '` + KindDomain + `', '` + KindAddress + `')`,
-	"item_pending":         `kind IN ('` + KindRebind + `', '` + KindDomain + `', '` + KindAddress + `')`,
+	"items":                `kind IN ('` + KindRebind + `', '` + KindDomain + `', '` + KindAddress + `', '` + KindDevice + `')`,
+	"item_pending":         `kind IN ('` + KindRebind + `', '` + KindDomain + `', '` + KindAddress + `', '` + KindDevice + `')`,
 	"outbox_returns":       "0",
 	"outbox_domains":       "0",
 	"outbox_reports":       "0",

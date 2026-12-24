@@ -374,7 +374,7 @@ func (w *wtx) dropUploads(sender string) error {
 // itemKinds are the kinds of items that wait for the devices of an
 // address. Every query names them, so that it uses the key (kind, address,
 // id) of items and item_pending.
-const itemKinds = `('envelope', 'return', 'rebind', 'domain', 'address')`
+const itemKinds = `('envelope', 'return', 'rebind', 'domain', 'address', 'device')`
 
 // ChangeAddress gives a person another address at this post office, in one
 // transaction (see the top of this file). It fails with ErrConflict as

@@ -585,9 +585,9 @@ func (u *Upload) Commit(ctx context.Context, c Commit) error {
 		if meta == nil {
 			meta = []byte{}
 		}
-		res, err := w.tx.ExecContext(w.ctx, `UPDATE items SET kind = ?, id = ?, address = ?, expires = ?, data = x'', written = 0, state = 1, seq = ?, meta = ?,
+		res, err := w.tx.ExecContext(w.ctx, `UPDATE items SET kind = ?, id = ?, address = ?, expires = ?, data = x'', written = 0, state = 1, seq = ?, meta = ?, notice = ?,
 			sender = CASE WHEN ? THEN '' ELSE sender END WHERE ref = ? AND state IN (0, 3)`,
-			c.Kind, c.ID, address, c.Expires, seq, meta, c.NoReturn, u.ref)
+			c.Kind, c.ID, address, c.Expires, seq, meta, s.lettersDue(c.Kind), c.NoReturn, u.ref)
 		if err != nil {
 			return err
 		}

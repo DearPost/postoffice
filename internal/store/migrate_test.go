@@ -42,7 +42,7 @@ func TestMigrationChecksums(t *testing.T) {
 // since, also those that sort before the ones it has, and keeps its data.
 func TestLaterMigrations(t *testing.T) {
 	dir := t.TempDir()
-	later := map[string]bool{"0301_registration_meta": true, "0508_cache_marks": true, "0800_domain_key_waits": true, "0801_domain_key_day": true, "0900_address_change": true, "0901_own_domain_changes": true, "0902_limits_come_back": true}
+	later := map[string]bool{"0301_registration_meta": true, "0508_cache_marks": true, "0800_domain_key_waits": true, "0801_domain_key_day": true, "0900_address_change": true, "0901_own_domain_changes": true, "0902_limits_come_back": true, "1000_push_notices": true}
 	all := migrations
 	migrations = slices.DeleteFunc(slices.Clone(all), func(m migration) bool { return later[m.name] })
 	defer func() { migrations = all }()

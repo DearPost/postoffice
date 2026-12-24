@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strconv"
 	"time"
+
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 // ----- Push handles and the push outbox (migrate_push.go) -----
@@ -90,6 +92,11 @@ type PushTarget struct {
 	// Refill: the device was asked to upload prekeys and still has fewer
 	// one-time prekeys than the threshold given to DuePushes.
 	Refill bool
+	// Notice is what the signal shows the person (dearpost.NoticeLetters
+	// or NoticeSecurity), or "": still true as this was read. Rest is for
+	// the PushDone of this signal: the notices that remain to be given.
+	Notice string
+	Rest   int
 }
 
 // DuePushes returns up to limit devices whose wake-up is due. lowPrekeys is
@@ -98,7 +105,11 @@ func (s *Store) DuePushes(ctx context.Context, now time.Time, lowPrekeys, limit 
 	rows, err := s.rdb.QueryContext(ctx, `SELECT o.device_id, d.address, h.domain, h.gateway, h.handle, h.expires,
 			o.gen, o.attempts, o.since,
 			EXISTS (SELECT 1 FROM item_pending p WHERE p.device_id = o.device_id),
-			o.refill = 1 AND (SELECT COUNT(*) FROM prekeys k WHERE k.device_id = o.device_id AND k.kind = 'one-time') < ?
+			o.refill = 1 AND (SELECT COUNT(*) FROM prekeys k WHERE k.device_id = o.device_id AND k.kind = 'one-time') < ?,
+			CASE WHEN o.notice = 0 THEN 0 ELSE o.notice & (
+				SELECT COALESCE(MAX(i.kind = 'envelope'), 0) * `+strconv.Itoa(noticeLetters)+` + COALESCE(MAX(i.kind != 'envelope'), 0) * `+strconv.Itoa(noticeSecurity)+`
+				FROM items i JOIN item_pending p ON p.kind = i.kind AND p.address = i.address AND p.id = i.id AND p.device_id = o.device_id
+				WHERE i.address = d.address AND i.notice < 0) END
 		FROM push_outbox o
 		JOIN push_handles h ON h.device_id = o.device_id
 		JOIN devices d ON d.device_id = o.device_id
@@ -112,9 +123,11 @@ func (s *Store) DuePushes(ctx context.Context, now time.Time, lowPrekeys, limit 
 	for rows.Next() {
 		var t PushTarget
 		var exp, since int64
-		if err := rows.Scan(&t.DeviceID, &t.Address, &t.Domain, &t.Gateway, &t.Handle, &exp, &t.Gen, &t.Attempts, &since, &t.Pending, &t.Refill); err != nil {
+		var notices int
+		if err := rows.Scan(&t.DeviceID, &t.Address, &t.Domain, &t.Gateway, &t.Handle, &exp, &t.Gen, &t.Attempts, &since, &t.Pending, &t.Refill, &notices); err != nil {
 			return nil, err
 		}
+		t.Notice, t.Rest = noticeName(notices)
 		t.Expires = time.Unix(exp, 0)
 		if t.Domain == "" {
 			t.Domain = domainOf(t.Address)
@@ -147,8 +160,9 @@ type PushAction int
 
 const (
 	// PushDone: the device was woken, or there is nothing to wake it for.
-	// The row goes unless a new reason arrived meanwhile (gen changed);
-	// then it is due again at once, as a new row.
+	// The row goes unless a new reason arrived meanwhile (gen changed) or
+	// a notice remains to be given (Rest); then it is due again at once, as
+	// a new row.
 	PushDone PushAction = iota
 	// PushGone: the gateway reported the handle dead. The handle goes, with
 	// the row. If the device registered a new handle meanwhile, the row is
@@ -170,6 +184,10 @@ type PushUpdate struct {
 	// (a failure or a "later"); counted for backoff. Otherwise the count
 	// resets.
 	Attempt bool
+	// Rest (PushDone): the notices that remain, from PushTarget. Only
+	// RaiseNotices adds any, and it does not run between DuePushes and
+	// UpdatePushes.
+	Rest int
 }
 
 // UpdatePushes applies the outcomes of one round in one transaction.
@@ -181,12 +199,12 @@ func (s *Store) UpdatePushes(ctx context.Context, updates []PushUpdate) error {
 		for _, u := range updates {
 			switch u.Action {
 			case PushDone:
-				res, err := tx.ExecContext(ctx, `DELETE FROM push_outbox WHERE device_id = ? AND gen = ?`, u.DeviceID, u.Gen)
+				res, err := tx.ExecContext(ctx, `DELETE FROM push_outbox WHERE device_id = ? AND gen = ? AND ? = 0`, u.DeviceID, u.Gen, u.Rest)
 				if err != nil {
 					return err
 				}
 				if n, _ := res.RowsAffected(); n == 0 {
-					if _, err := tx.ExecContext(ctx, `UPDATE push_outbox SET due = 0, attempts = 0, since = 0 WHERE device_id = ?`, u.DeviceID); err != nil {
+					if _, err := tx.ExecContext(ctx, `UPDATE push_outbox SET due = 0, attempts = 0, since = 0, notice = ? WHERE device_id = ?`, u.Rest, u.DeviceID); err != nil {
 						return err
 					}
 				}
@@ -243,8 +261,13 @@ const (
 // gateways renew theirs within days.
 const pushTicketAge = 90 * 24 * time.Hour
 
+// noticePushAge is how long a wake-up with a notice is tried: as long as
+// the item can wait. Nothing else reaches an app that is closed.
+const noticePushAge = dearpost.EnvelopeTTL
+
 // PrunePush drops expired handles, with their wake-ups, wake-ups that
-// could not be delivered for longer than maxAge, and old gateway tickets. A device's handle goes with
+// could not be delivered for longer than maxAge (those with a notice for
+// longer than an item waits at all), and old gateway tickets. A device's handle goes with
 // the device (migration 0401), so there are no orphans to look for.
 func (s *Store) PrunePush(ctx context.Context, now time.Time, maxAge time.Duration) error {
 	for _, q := range []struct {
@@ -254,7 +277,9 @@ func (s *Store) PrunePush(ctx context.Context, now time.Time, maxAge time.Durati
 		{`DELETE FROM push_handles WHERE device_id IN
 			(SELECT device_id FROM push_handles WHERE expires <= ? LIMIT ` + strconv.Itoa(pruneBatch) + `)`, now.Unix()},
 		{`DELETE FROM push_outbox WHERE device_id IN
-			(SELECT device_id FROM push_outbox WHERE since > 0 AND since < ? LIMIT ` + strconv.Itoa(pruneBatch) + `)`, now.Add(-maxAge).Unix()},
+			(SELECT device_id FROM push_outbox WHERE since > 0 AND since < ? AND notice = 0 LIMIT ` + strconv.Itoa(pruneBatch) + `)`, now.Add(-maxAge).Unix()},
+		{`DELETE FROM push_outbox WHERE device_id IN
+			(SELECT device_id FROM push_outbox WHERE since > 0 AND since < ? LIMIT ` + strconv.Itoa(pruneBatch) + `)`, now.Add(-max(maxAge, noticePushAge)).Unix()},
 		// Tickets of gateways or domains no longer used.
 		{`DELETE FROM push_tickets WHERE updated < ?`, now.Add(-pushTicketAge).Unix()},
 	} {

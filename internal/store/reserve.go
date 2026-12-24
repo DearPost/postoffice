@@ -335,7 +335,7 @@ func (w *wtx) persist(res *memRes) error {
 			return err
 		}
 	}
-	if _, err := w.exec(s.ws.itemInsert, res.kind, res.id, res.sender, res.sender, res.domain, res.size, res.charge, res.expires, res.meta, res.key, res.ref, 0, res.state, sealV2, res.remote, 0); err != nil {
+	if _, err := w.exec(s.ws.itemInsert, res.kind, res.id, res.sender, res.sender, res.domain, res.size, res.charge, res.expires, res.meta, res.key, res.ref, 0, res.state, sealV2, res.remote, 0, 0); err != nil {
 		if isConstraint(err) {
 			return errors.New("store: upload id taken")
 		}

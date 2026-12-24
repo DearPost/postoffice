@@ -110,6 +110,9 @@ type Item struct {
 	// Discard drops the item once it is charged, as for a letter to a
 	// recipient who blocked its sender (Commit.Discard): PutItem only.
 	Discard bool
+	// Warns marks an inline item that warns the person (notices.go): each
+	// device that has not fetched it after a while gets a visible notice.
+	Warns bool
 
 	ref int64
 }
@@ -498,7 +501,7 @@ func (w *wtx) putInline(it Item, devices [][]byte, q InlineQuota) error {
 	if data == nil {
 		data = []byte{}
 	}
-	if _, err := w.exec(s.ws.itemInsert, it.Kind, it.ID, it.Address, it.Sender, q.Domain, int64(len(it.Data)), charge, it.Expires, data, nil, ref, seq, stateReady, sealV2, false, 0); err != nil {
+	if _, err := w.exec(s.ws.itemInsert, it.Kind, it.ID, it.Address, it.Sender, q.Domain, int64(len(it.Data)), charge, it.Expires, data, nil, ref, seq, stateReady, sealV2, false, 0, warningDue(it, s.now())); err != nil {
 		return err
 	}
 	if err := w.addUsage(occupancyKeys(true, false), charge); err != nil {
@@ -909,6 +912,9 @@ func (s *Store) AckMany(ctx context.Context, acks []AckRef) error {
 		return nil
 	}
 	return s.wtx(ctx, func(w *wtx) error {
+		if err := w.ackedPast(acks); err != nil {
+			return err
+		}
 		for _, a := range acks {
 			if err := w.ack(a.Kind, a.ID, a.Device); err != nil {
 				return err

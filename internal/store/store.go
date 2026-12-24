@@ -443,6 +443,24 @@ func (s *Store) NameIssued(ctx context.Context, nameHash []byte) (bool, error) {
 // removed devices lose their prekeys and pending items. A device id that
 // belongs to another address gives ErrDeviceInUse.
 func (s *Store) UpdateRecord(ctx context.Context, address string, prevVersion, newVersion uint64, record []byte, devices [][]byte, now time.Time) error {
+	return s.UpdateRecordTelling(ctx, address, prevVersion, newVersion, record, devices, DeviceNews{}, now)
+}
+
+// DeviceNews is what an update of a record tells the devices of the
+// address about others (PROTOCOL.md, section 6.5).
+type DeviceNews struct {
+	// Added are the alerts of devices added that wait their 24 hours,
+	// each under the id of the added device, for the devices that were
+	// active before.
+	Added []Alert
+	// Settled are devices that another one confirmed or revoked: the
+	// alerts that tell of them have served their purpose, and go.
+	Settled [][]byte
+}
+
+// UpdateRecordTelling is UpdateRecord with what it tells the devices, in
+// the same transaction.
+func (s *Store) UpdateRecordTelling(ctx context.Context, address string, prevVersion, newVersion uint64, record []byte, devices [][]byte, news DeviceNews, now time.Time) error {
 	return s.wtx(ctx, func(w *wtx) error {
 		tx := w.tx
 		res, err := tx.ExecContext(ctx, `UPDATE addresses SET version = ?, record = ? WHERE address = ? AND version = ? AND left_at = 0`, newVersion, record, address, prevVersion)
@@ -492,6 +510,18 @@ func (s *Store) UpdateRecord(ctx context.Context, address string, prevVersion, n
 				}
 			}
 			if err := w.dropDevice(id); err != nil {
+				return err
+			}
+		}
+		for _, id := range news.Settled {
+			if err := w.dropItem(KindDevice, address, id); err != nil {
+				return err
+			}
+		}
+		for _, a := range news.Added {
+			it := a.Item
+			it.Kind, it.Address, it.Sender, it.Size, it.Warns = KindDevice, address, "", int64(len(it.Data)), true
+			if err := w.putAlert(it, a.Devices); err != nil {
 				return err
 			}
 		}

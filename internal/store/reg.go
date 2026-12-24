@@ -30,11 +30,13 @@ var (
 	ErrMoveWindow     = errors.New("store: the address was closed too long ago")
 )
 
-// Alert item kinds: a rebind for the old devices of an address, and a
-// change of a hosted domain for the devices of its owner.
+// Alert item kinds: a rebind for the old devices of an address, a change
+// of a hosted domain for the devices of its owner, and a device added to
+// an address for its other devices.
 const (
 	KindRebind = "rebind"
 	KindDomain = "domain"
+	KindDevice = "device"
 )
 
 // Alert is an alert item for the devices of an address, stored in the
@@ -64,6 +66,7 @@ func (w *wtx) putAlert(it Item, devices [][]byte) error {
 func rebindAlertItem(r RebindStart) Item {
 	a := r.Alert
 	a.Kind, a.Address, a.Sender, a.Size = KindRebind, r.Address, "", int64(len(a.Data))
+	a.Warns = true
 	return a
 }
 
@@ -616,8 +619,10 @@ func (s *Store) CancelRebind(ctx context.Context, address string, prevVersion, v
 		if err := w.removeDevices(remove); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE reg_rebinds SET state = ?, cancelled_at = ? WHERE address = ?`, RebindCancelled, now.Unix(), address)
-		return err
+		if _, err = tx.ExecContext(ctx, `UPDATE reg_rebinds SET state = ?, cancelled_at = ? WHERE address = ?`, RebindCancelled, now.Unix(), address); err != nil {
+			return err
+		}
+		return w.warnedInTime(KindRebind, address)
 	})
 }
 
@@ -1342,8 +1347,8 @@ func (s *Store) AddAppAttestKey(ctx context.Context, keyID, publicKey []byte, no
 // return with the reason closed for each envelope no device picked up.
 func (w *wtx) closeItems(address string, now time.Time) error {
 	// Every kind is named, so the lookup uses the key (kind, address, id).
-	rows, err := w.tx.QueryContext(w.ctx, `SELECT `+itemCols+` FROM items WHERE kind IN (?, ?, ?, ?, ?, ?) AND address = ?`,
-		KindEnvelope, KindReturn, KindRebind, KindDomain, KindAddress, KindUpload, address)
+	rows, err := w.tx.QueryContext(w.ctx, `SELECT `+itemCols+` FROM items WHERE kind IN (?, ?, ?, ?, ?, ?, ?) AND address = ?`,
+		KindEnvelope, KindReturn, KindRebind, KindDomain, KindAddress, KindDevice, KindUpload, address)
 	if err != nil {
 		return err
 	}

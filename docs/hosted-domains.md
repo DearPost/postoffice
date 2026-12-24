@@ -43,9 +43,11 @@ The previous owner's addresses are then closed:
 - senders get `410 address-closed` (never "ordinary email");
 - letters waiting for them come back as `closed`;
 - their devices may leave a signed move pointer for 30 days, which senders get until 90 days after the closure;
-- their devices may change to another address of the office at any time, which leaves such a pointer too and uses up no change and no place, or delete the address.
+- their devices may change to another address of the office at any time, which leaves such a pointer too, or delete the address. The change uses up no place, and no change either, once for each address.
 
-If the domain comes back to its previous owner, their addresses are served again.
+If the domain comes back to its previous owner, by a claim or by a hand-over, their addresses are served again.
+
+A rebind of an address on the domain ([Rebinding an address](addresses.md#rebinding-an-address)) stays on hold while the domain is suspended and after it passed on, and the person can look their own address up and cancel it all that time.
 
 Only answers validated by DNSSEC through the office's own resolver, and shown to be what the zone's own name servers serve at that moment, count toward a suspension or a takeover ([The counting resolver](#the-counting-resolver)). So a domain whose zone is not signed is never suspended or passed to another owner, but for one without an owner ([above](#another-owner-without-closing-addresses)).
 

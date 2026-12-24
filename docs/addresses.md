@@ -42,7 +42,7 @@ A rebind tells nothing about an address to anyone but its account. A missing add
 
 ## Coming back with the recovery code
 
-A person who lost every device but kept the identity key looks the address up with a request signed by that key (`DearPost-Identity`), then joins as a new device that waits 24 hours like any other. During a rebind the same key sees the rebind and cancels it.
+A person who lost every device but kept the identity key looks the address up with a request signed by that key (`DearPost-Identity`), then joins as a new device that waits 24 hours like any other. During a rebind the same key sees the rebind and cancels it, also while the address's hosted domain is suspended or belongs to another owner by now.
 
 A request that does not verify, or names an address that does not exist, gets the answer of an unsigned request after the same work. Failures are limited per network and successes per address, in memory only.
 

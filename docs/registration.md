@@ -56,6 +56,8 @@ A closed office takes a registration only with such a code, once, before it expi
 
 With `-beyond-limits` the registration also passes the limits of the account and the device, and uses neither: for a person whose case the limits did not foresee, who wrote to you. The sign-in and the app check stay, and the address never holds a place.
 
+An address that was issued before is not granted again, with one exception: the address of a person who left it for another post office and has none here now. The grant lets that person come back to it at a closed office, or beyond the limits. Nobody else can use it, as the registration must be signed by the identity key the address was left with.
+
 ```bash
 postoffice grant-name -beyond-limits anna@example.org -for 24h
 ```

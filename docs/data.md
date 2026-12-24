@@ -35,6 +35,7 @@ The limits of an account ([Limits](limits.md#what-a-person-has-and-when-more-com
 | `address_deletions` | For a deletion that waits: when it was asked for, when it happens and when the place comes back. | Until it happens or is cancelled. |
 | `address_changes` | For each change to a new name: when, whether to a name on a domain the person hosted, and when the next ones come. Not the names. For a person without an account, under their first address here. | 365 days. |
 | `reg_name_grants` | For an open grant of a name: whether it passes the limits. | Until it is used or expires. |
+| `reg_hosted_addresses` | For each address on a hosted domain: which owner gave it out, when it was closed, and whether a change of it, once closed, did not count. | Until the address is deleted. When the owner deletes their own address, a random name takes its place here. |
 
 Backups hold these tables, so a restored office goes on counting.
 

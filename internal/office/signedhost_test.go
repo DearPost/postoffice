@@ -111,6 +111,7 @@ func TestOldPostOfficeCannotPassRequestsOn(t *testing.T) {
 	ctx := context.Background()
 	x, y := w.offices["x.test"], w.offices["y.test"]
 	alice := w.user("alice@x.test")
+	alice.Discover = func(_ context.Context, domain string) (string, error) { return w.offices[domain].base, nil }
 	here, err := alice.RegisterElsewhere(ctx, "alice@y.test", client.RegisterOptions{Prekeys: 5})
 	if err != nil {
 		t.Fatal(err)

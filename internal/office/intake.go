@@ -357,11 +357,16 @@ func (o *Office) readOpen(w http.ResponseWriter, r *http.Request, rate int64) ([
 // headers into budget b, within the cap of its sender there, and checks
 // it against the signed hash.
 func (o *Office) readSigned(w http.ResponseWriter, r *http.Request, p *dearpost.ParsedRequestAuth, b *budget, sender string, limit, rate int64) ([]byte, bool) {
+	return o.readSignedWithin(w, r, p, b, limit, rate, capKey{&b.small, sender, smallCap(b)})
+}
+
+// readSignedWithin is readSigned within the given caps.
+func (o *Office) readSignedWithin(w http.ResponseWriter, r *http.Request, p *dearpost.ParsedRequestAuth, b *budget, limit, rate int64, caps ...capKey) ([]byte, bool) {
 	n, ok := bodySize(w, r, limit)
 	if !ok {
 		return nil, false
 	}
-	body, ok := o.readCharged(w, r, n, rate, b, capKey{&b.small, sender, smallCap(b)})
+	body, ok := o.readCharged(w, r, n, rate, b, caps...)
 	if !ok {
 		return nil, false
 	}
@@ -461,7 +466,7 @@ func (o *Office) officeHead(w http.ResponseWriter, r *http.Request) (*dearpost.P
 		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
 		return nil, "", false
 	}
-	if ok, wait := o.fedLimit.allow(registrable(domain), now); !ok {
+	if ok, wait := o.fedLimit.allow(domain, now); !ok {
 		retryAfter(w, wait)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return nil, "", false
@@ -484,7 +489,8 @@ func (o *Office) readOffice(w http.ResponseWriter, r *http.Request, limit int64)
 func (o *Office) readOfficeBody(w http.ResponseWriter, r *http.Request, p *dearpost.ParsedRequestAuth, limit int64) (string, []byte, bool) {
 	if p.BodyHashed() {
 		domain, _ := officeDomain(p) // verified by officeHead
-		body, ok := o.readSigned(w, r, p, o.sendMem, "office:"+registrable(domain), limit, minOfficeRate)
+		caps := domCaps(&o.sendMem.small, "office:", domOf(domain), max(0, r.ContentLength), smallCap(o.sendMem))
+		body, ok := o.readSignedWithin(w, r, p, o.sendMem, limit, minOfficeRate, caps...)
 		return domain, body, ok
 	}
 	body, ok := o.readOpen(w, r, minOfficeRate)

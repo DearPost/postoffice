@@ -173,6 +173,8 @@ type backgroundState struct {
 	pinMu       sync.Mutex
 	pins        map[string]pendingPin // keys pinned in memory, not written yet
 	pinsWaiting atomic.Int32          // len(pins)
+	seenDays    map[string]int64      // the first day of each domain (DomainFirstSeen)
+	seenLoaded  bool                  // seenDays has what the database holds
 
 	lostMu sync.Mutex
 	lost   map[int64]struct{} // items found damaged, not marked lost yet

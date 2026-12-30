@@ -529,7 +529,7 @@ func (o *Office) handleFedKTCosign(w http.ResponseWriter, r *http.Request) {
 		}
 		o.kt.cosignFailures.refund(client)
 	}
-	if ok, wait := o.fedLimit.allow(registrable(domain), o.cfg.Now()); !ok {
+	if ok, wait := o.fedLimit.allow(domain, o.cfg.Now()); !ok {
 		retryAfter(w, wait)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return

@@ -245,6 +245,17 @@ func (l *leakyCounts) takeN(key string, n float64, limit int, now time.Time) (bo
 	if limit <= 0 {
 		return false, l.window
 	}
+	b := l.bucketLocked(key, float64(limit), now)
+	if wait := l.waitLocked(b, n, float64(limit)); wait > 0 {
+		return false, wait
+	}
+	b.level += n
+	return true, 0
+}
+
+// bucketLocked returns the bucket of key, drained up to now at limit per
+// window; it makes one if there is none. The caller holds l.mu.
+func (l *leakyCounts) bucketLocked(key string, limit float64, now time.Time) *leaky {
 	b := l.m[key]
 	if b == nil {
 		if len(l.m) >= maxTrackedKeys {
@@ -258,14 +269,17 @@ func (l *leakyCounts) takeN(key string, n float64, limit int, now time.Time) (bo
 		b = &leaky{last: now}
 		l.m[key] = b
 	}
-	rate := float64(limit) / l.window.Seconds()
-	b.level = max(0, b.level-now.Sub(b.last).Seconds()*rate)
+	b.level = max(0, b.level-now.Sub(b.last).Seconds()*limit/l.window.Seconds())
 	b.last = now
-	if b.level+n > float64(limit) {
-		return false, time.Duration((b.level + n - float64(limit)) / rate * float64(time.Second))
+	return b
+}
+
+// waitLocked returns how long until n more events fit into b, 0 if they do.
+func (l *leakyCounts) waitLocked(b *leaky, n, limit float64) time.Duration {
+	if b.level+n <= limit {
+		return 0
 	}
-	b.level += n
-	return true, 0
+	return max(1, time.Duration((b.level+n-limit)/limit*float64(l.window)))
 }
 
 // give returns n events taken in vain, such as a first letter refused by

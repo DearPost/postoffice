@@ -260,6 +260,7 @@ func Open(path string, opts ...Options) (*Store, error) {
 	s := &Store{db: db, rdb: rdb, lock: lock, opt: opt, now: opt.Now, area: a}
 	s.res.init()
 	s.pins = map[string]pendingPin{}
+	s.seenDays = map[string]int64{}
 	s.lost = map[int64]struct{}{}
 	s.initJobs()
 	if err := prepareAll(ctx, db, s.ws.defs()); err != nil {

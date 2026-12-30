@@ -6,6 +6,8 @@ import (
 	"errors"
 	"math"
 	"time"
+
+	"github.com/DearPost/postoffice/internal/regdomain"
 )
 
 // ----- Address settings (PROTOCOL.md, section 12.2) -----
@@ -150,25 +152,53 @@ func (s *Store) AddDomainStanding(ctx context.Context, domain string, d Standing
 }
 
 // DomainFirstSeen returns the start of the day (UTC) on which this post
-// office first verified a request from the domain, or the zero time if
-// never: a pin still waiting for the writer (PinDomainKey) counts. Nothing
-// finer is kept.
+// office first verified a request from the registrable domain of domain or
+// its name under a private suffix (regdomain.Unit), under any subdomain, or
+// the zero time if never. Nothing finer is kept.
+//
+// It is asked for every first letter of another post office, so the days
+// are kept in memory: the first call reads them, and PinDomainKey adds the
+// domains seen from then on, also before the writer has them.
 func (s *Store) DomainFirstSeen(ctx context.Context, domain string) (time.Time, error) {
+	unit := regdomain.Unit(domain)
 	s.pinMu.Lock()
-	p, ok := s.pins[domain]
-	s.pinMu.Unlock()
-	if ok {
-		return time.Unix(p.firstSeen, 0), nil
+	defer s.pinMu.Unlock()
+	if !s.seenLoaded {
+		if err := s.loadSeenDays(ctx); err != nil {
+			return time.Time{}, err
+		}
+		s.seenLoaded = true
 	}
-	var t int64
-	err := s.rdb.QueryRowContext(ctx, `SELECT first_seen FROM domain_keys WHERE domain = ?`, domain).Scan(&t)
-	if errors.Is(err, sql.ErrNoRows) {
+	first, ok := s.seenDays[unit]
+	if !ok {
 		return time.Time{}, nil
 	}
+	return time.Unix(first, 0), nil
+}
+
+func (s *Store) loadSeenDays(ctx context.Context) error {
+	rows, err := s.rdb.QueryContext(ctx, `SELECT domain, first_seen FROM domain_keys`)
 	if err != nil {
-		return time.Time{}, err
+		return err
 	}
-	return time.Unix(t, 0), nil
+	defer rows.Close()
+	for rows.Next() {
+		var domain string
+		var day int64
+		if err := rows.Scan(&domain, &day); err != nil {
+			return err
+		}
+		s.seenOn(domain, day)
+	}
+	return rows.Err()
+}
+
+// seenOn notes that domain was first seen on a day. The caller holds pinMu.
+func (s *Store) seenOn(domain string, day int64) {
+	unit := regdomain.Unit(domain)
+	if first, ok := s.seenDays[unit]; !ok || day < first {
+		s.seenDays[unit] = day
+	}
 }
 
 // ----- Reports (section 13.3) -----

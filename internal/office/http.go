@@ -225,7 +225,7 @@ func (o *Office) requestCaps(r *http.Request) ([]capKey, *headAuth, string) {
 			return []capKey{{&o.requests, "d:" + id, deviceRequests}, {&o.requests, "a:" + ha.device.person, addressRequests}},
 				ha, "too many requests from your device at once"
 		case ha != nil:
-			return []capKey{{&o.requests, "o:" + registrable(ha.domain), 4 * n}},
+			return domCaps(&o.requests, "o:", domOf(ha.domain), 1, 4*n),
 				ha, "too many requests from your post office at once"
 		}
 	}
@@ -772,7 +772,7 @@ func (o *Office) requireOffice(w http.ResponseWriter, r *http.Request) (string, 
 			return "", false
 		}
 	}
-	if ok, wait := o.fedLimit.allow(registrable(domain), o.cfg.Now()); !ok {
+	if ok, wait := o.fedLimit.allow(domain, o.cfg.Now()); !ok {
 		retryAfter(w, wait)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return "", false

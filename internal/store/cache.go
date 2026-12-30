@@ -151,6 +151,9 @@ type InlineQuota struct {
 	// over their expiry, and so its repeat tags; 0 = no limit.
 	DomainItems int64
 	Domain      string // the other post office's domain; "" for items this office makes
+	// Name is the other post office's name if Domain is a private suffix,
+	// else "": it gets a part of DomainItems (names.go).
+	Name string
 }
 
 // MaxInline is the largest inline item.
@@ -528,6 +531,11 @@ func (w *wtx) chargeNotice(q InlineQuota, charge, expires int64) error {
 	if q.Domain == "" {
 		return nil
 	}
+	if q.Name != "" {
+		if err := w.chargeNoticeOf(q.Name, charge, expires); err != nil {
+			return err
+		}
+	}
 	return w.chargeNoticeOf(q.Domain, charge, expires)
 }
 
@@ -569,6 +577,19 @@ func (w *wtx) checkInline(q InlineQuota, charge int64, now time.Time) error {
 		}
 		if n >= q.DomainItems {
 			return &FullError{Scope: ScopeDomain, RetryAfter: inlineRetry}
+		}
+		if q.Name != "" {
+			p, err := w.s.chargedParty(w, partyNotices, q.Name, true)
+			if err != nil {
+				return err
+			}
+			_, own, err := w.chargeSum(p, now.Unix())
+			if err != nil {
+				return err
+			}
+			if own > 0 && float64(own+1) > nameLimit(q.DomainItems, n-own, 1) {
+				return &FullError{Scope: ScopeDomain, RetryAfter: inlineRetry}
+			}
 		}
 	}
 	return nil
@@ -743,6 +764,11 @@ func (s *Store) checkQuota(db quotaDB, q Quota, sender, domain string, charge in
 		}
 		if err := checkShare(db, ScopeDomain, party, "d:"+domain, q.DomainShare, charge, now); err != nil {
 			return err
+		}
+		if name := suffixName(sender, domain); q.Remote && name != "" {
+			if err := s.checkName(db, name, domain, party, q.DomainShare, charge, now); err != nil {
+				return err
+			}
 		}
 	}
 	if err := checkTotal(db, ScopeTotal, "*", total, charge, now); err != nil {

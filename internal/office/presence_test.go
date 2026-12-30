@@ -296,7 +296,7 @@ func TestFederationLookupsLimitedPerRegistrableDomain(t *testing.T) {
 	ctx := context.Background()
 	a := w.offices["a.test"]
 	w.user("bob@a.test")
-	a.fedLimit = newLimiter(1, 2)
+	a.fedLimit = newOfficeRate(1, 2)
 	lookup := func(from string) int {
 		f := w.offices[from]
 		req := dearpost.MustMarshal(dearpost.LookupRequest{From: "carol@" + from})
@@ -484,7 +484,7 @@ func newStepProbeWith(t *testing.T, hold time.Duration, opts probeOpts) *stepPro
 	a := w.offices["a.test"]
 	// The probes claim, look up and deliver far more often than a device.
 	a.lookupLimit = newLimiter(1e6, 10000)
-	a.fedLimit = newLimiter(1e6, 10000)
+	a.fedLimit = newOfficeRate(1e6, 10000)
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(a.cfg.DataDir, "postoffice.db")+"?_pragma=busy_timeout(10000)")
 	if err != nil {
 		t.Fatal(err)

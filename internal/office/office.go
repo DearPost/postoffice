@@ -333,7 +333,7 @@ type Office struct {
 	replaceLimit   *limiter // prekey stock replaces per device
 	sendLimit      *limiter
 	lookupLimit    *limiter
-	fedLimit       *limiter
+	fedLimit       *officeRate
 	domainLimit    *limiter
 	changeLimit    *limiter // changes, moves and deletions of an address, per device (change.go)
 	registerLimit  *netLimiter
@@ -508,7 +508,7 @@ func New(cfg Config) (*Office, error) {
 		// Limits are far above what a person does; they stop scripts.
 		sendLimit:   newLimiter(sendPerHour, sendBurst),
 		lookupLimit: newLimiter(300, 100),
-		fedLimit:    newLimiter(20000, 2000),
+		fedLimit:    newOfficeRate(20000, 2000),
 		domainLimit: newLimiter(30, 10),
 		changeLimit: newLimiter(changesPerHour, changesBurst),
 		// Per network: many people share one IPv4 address behind carrier
@@ -755,10 +755,12 @@ type shareKey struct {
 }
 
 // shareOf is the share of a device's one-time prekeys a claimant without
-// history draws from: its post office's, or its own for a local writer.
+// history draws from: its registrable domain's, or its own for a local
+// writer. All names under a private suffix draw from one share: a claim
+// past it gets the last-resort prekey, so no letter waits for it.
 func (o *Office) shareOf(c claimant, device string) []shareKey {
 	if c.domain != "" {
-		return []shareKey{{o.ab.domainShares, keyedName(o.sec.memory, "domain-share", device, c.domain)}}
+		return []shareKey{{o.ab.domainShares, keyedName(o.sec.memory, "domain-share", device, domOf(c.domain).group)}}
 	}
 	return []shareKey{{o.ab.writerShares, keyedName(o.sec.memory, "writer-share", device, c.writer)}}
 }

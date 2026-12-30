@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DearPost/postoffice/internal/regdomain"
 	"github.com/DearPost/postoffice/internal/store"
 	"github.com/DearPost/protocol/go/dearpost"
 )
@@ -138,7 +139,7 @@ const (
 type abuse struct {
 	firstLetters   *distinctTargets // per sender: new recipients today
 	lookups        *distinctTargets // per local address: addresses looked up today
-	domains        *leakyCounts     // per remote domain: first letters received
+	domains        *leakyCounts     // per remote dom: first letters received
 	claims         *claimGuard      // per (writer, recipient)
 	historyClaims  *limiter         // per device: one-time prekeys for claims with an acceptance
 	strangerClaims *limiter         // per device: one-time prekeys for other claims
@@ -152,10 +153,10 @@ type abuse struct {
 	ownWaiting     *flightCounts    // per local writer: requests to other post offices waiting for their turn
 	ownFlights     *flightCounts    // per local writer: requests to other post offices in flight
 	ownTurns       *flightCounts    // per (local writer, other post office): the same
-	domainMisses   *leakyCounts     // per remote domain: lookups of missing addresses
-	floorMisses    *leakyCounts     // per remote domain: misses of writers below the floor once domainMisses is spent
-	domainHits     *decayingCounts  // per remote domain: distinct existing addresses looked up
-	hitSeen        *seenSet         // (remote domain, address) looked up today
+	domainMisses   *leakyCounts     // per remote dom: lookups of missing addresses
+	floorMisses    *leakyCounts     // per remote dom: misses of writers below the floor once domainMisses is spent
+	domainHits     *decayingCounts  // per group and name of a remote dom: distinct existing addresses looked up
+	hitSeen        *seenSet         // (group or name of a remote dom, address) looked up today
 	pushLow        *limiter         // per device: push wake for low prekey stock
 }
 
@@ -237,6 +238,12 @@ func domainFirstLetterLimit(age time.Duration, st store.Standing) int {
 	l := domainBaseLetters + domainLettersPerDay*days + min(domainMaxReplyBonus, int(st.Accepted/2)) - int(math.Round(domainReportCost*st.Reports))
 	return max(domainMinLetters, l)
 }
+
+// suffixFirstLetters is the number of first letters this post office takes
+// in a day from all names under one private suffix together: what a domain
+// of full age gets without replies. Each name has its own age and standing,
+// and so its own limit within it.
+var suffixFirstLetters = domainFirstLetterLimit(30*dayWindow, store.Standing{})
 
 func (o *Office) tooMany(w http.ResponseWriter, code string, wait time.Duration, msg string) {
 	retryAfter(w, wait)
@@ -364,7 +371,7 @@ func (o *Office) countReply(ctx context.Context, sender, correspondent, remoteDo
 		Now:        now,
 	}
 	if !o.isLocal(cDomain) {
-		office := registrable(cDomain)
+		office := domOf(cDomain).group
 		for i := range remoteReplySlots {
 			e.SenderSlots = append(e.SenderSlots, mac(o.sec.reportSeen, []byte("reply-office"), []byte(office), []byte(sender), []byte{byte(i)})[:16])
 		}
@@ -373,8 +380,8 @@ func (o *Office) countReply(ctx context.Context, sender, correspondent, remoteDo
 		}
 	}
 	if remoteDomain != "" {
-		e.Domain = remoteDomain
-		e.DomainOnce = mac(o.sec.reportSeen, []byte("reply-domain"), []byte(person), []byte(remoteDomain))[:16]
+		e.Domain = domOf(remoteDomain).unit()
+		e.DomainOnce = mac(o.sec.reportSeen, []byte("reply-domain"), []byte(person), []byte(e.Domain))[:16]
 	}
 	if _, _, err := o.store.CountReply(ctx, e); err != nil {
 		o.log.Warn("standing", "err", err)
@@ -431,12 +438,13 @@ func (o *Office) admitRemoteLetter(w http.ResponseWriter, ctx context.Context, f
 		o.tooMany(w, dearpost.ErrCodeFirstLetterLimit, dayWindow, "people here reported first letters from this sender")
 		return false, nil, false
 	}
-	ds, err := o.store.DomainStanding(ctx, domain, now)
+	d := domOf(domain)
+	ds, err := o.store.DomainStanding(ctx, d.unit(), now)
 	if err != nil {
 		o.internal(w, err)
 		return false, nil, false
 	}
-	firstSeen, err := o.store.DomainFirstSeen(ctx, domain)
+	firstSeen, err := o.store.DomainFirstSeen(ctx, d.unit())
 	if err != nil {
 		o.internal(w, err)
 		return false, nil, false
@@ -449,20 +457,20 @@ func (o *Office) admitRemoteLetter(w http.ResponseWriter, ctx context.Context, f
 	// The domain's share is taken first and given back if the sender's
 	// budget is spent, so concurrent letters never take more than the
 	// limit.
-	limit := domainFirstLetterLimit(age, ds)
-	if ok, wait := o.ab.domains.take(domain, limit, now); !ok {
+	if ok, wait := o.ab.domains.takeDom(d, domainFirstLetterLimit(age, ds), suffixFirstLetters, now); !ok {
+		o.metrics.hitLimit("domain-letters")
 		o.tooMany(w, dearpost.ErrCodeFirstLetterLimit, wait, "too many first letters from this domain today")
 		return false, nil, false
 	}
 	key, target := keyedName(o.sec.memory, "remote-first", from), keyedHash64(o.sec.memory, o.person(ctx, to))
 	if ok, wait := o.ab.firstLetters.begin(key, target, remoteFirstLetters, now); !ok {
-		o.ab.domains.give(domain, 1)
+		o.ab.domains.giveDom(d)
 		o.tooMany(w, dearpost.ErrCodeFirstLetterLimit, wait, "too many first letters from this sender today")
 		return false, nil, false
 	}
 	return true, func(taken bool) {
 		if !taken {
-			o.ab.domains.give(domain, 1)
+			o.ab.domains.giveDom(d)
 		}
 		o.ab.firstLetters.end(key, target, taken)
 	}, true
@@ -532,7 +540,7 @@ func (o *Office) letterArrived(writer, to string, keys sealedTo) {
 // tells nothing new.
 type fedMiss struct {
 	o       *Office
-	domain  string
+	dom     dom
 	key     string // per (domain, writer)
 	history bool
 	day     bool // counted in writerMissDay
@@ -548,7 +556,8 @@ type fedMiss struct {
 // that has missed less than writerMissFloor times today is still served
 // from a second budget of the same size.
 func (o *Office) takeFedMiss(w http.ResponseWriter, domain, writer string, history bool) (*fedMiss, bool) {
-	m := &fedMiss{o: o, domain: domain, key: keyedName(o.sec.memory, "miss", domain, writer), history: history}
+	d := domOf(domain)
+	m := &fedMiss{o: o, dom: d, key: keyedName(o.sec.memory, "miss", domain, writer), history: history}
 	if history {
 		return m, true
 	}
@@ -557,14 +566,14 @@ func (o *Office) takeFedMiss(w http.ResponseWriter, domain, writer string, histo
 		o.tooMany(w, dearpost.ErrCodeRateLimited, wait, "")
 		return nil, false
 	}
-	limit := o.domainMissLimit(domain, now)
-	if ok, wait := o.ab.domainMisses.take(domain, limit, now); ok {
+	own, limit := o.domainMissLimit(d, now)
+	if ok, wait := o.ab.domainMisses.takeDom(d, own, limit, now); ok {
 		m.budget = true
 	} else if _, used := o.ab.writerMissDay.blocked(m.key, writerMissFloor, now); used {
 		o.ab.writerMisses.refund(m.key)
 		o.tooMany(w, dearpost.ErrCodeRateLimited, wait, "")
 		return nil, false
-	} else if ok, _ := o.ab.floorMisses.take(domain, limit, now); ok {
+	} else if ok, _ := o.ab.floorMisses.takeDom(d, own, limit, now); ok {
 		m.floor = true
 	} else {
 		o.ab.writerMisses.refund(m.key)
@@ -586,10 +595,10 @@ func (m *fedMiss) giveBack() {
 		ab.writerMissDay.give(m.key, 1)
 	}
 	if m.budget {
-		ab.domainMisses.give(m.domain, 1)
+		ab.domainMisses.giveDom(m.dom)
 	}
 	if m.floor {
-		ab.floorMisses.give(m.domain, 1)
+		ab.floorMisses.giveDom(m.dom)
 	}
 }
 
@@ -598,13 +607,26 @@ func (m *fedMiss) giveBack() {
 func (m *fedMiss) found(address string) {
 	m.giveBack()
 	now := m.o.cfg.Now()
-	if m.o.ab.hitSeen.first(keyedName(m.o.sec.memory, "hit", m.domain, address), now) {
-		m.o.ab.domainHits.add(m.domain, 1, now)
+	for _, unit := range []string{m.dom.group, m.dom.name} {
+		if unit != "" && m.o.ab.hitSeen.first(keyedName(m.o.sec.memory, "hit", unit, address), now) {
+			m.o.ab.domainHits.add(unit, 1, now)
+		}
 	}
 }
 
-func (o *Office) domainMissLimit(domain string, now time.Time) int {
-	return domainMissesPerDay + min(domainMissesMaxPlus, int(o.ab.domainHits.get(domain, now)/5))
+// domainMissLimit returns the budget of missing addresses of a post office,
+// and the one of its registrable domain. They are the same, but under a
+// private suffix the names share one: with no more than regdomain.NamePart
+// times the base of a domain, so that a name alone gets the full base.
+func (o *Office) domainMissLimit(d dom, now time.Time) (own, limit int) {
+	bonus := func(unit string) int {
+		return min(domainMissesMaxPlus, int(o.ab.domainHits.get(unit, now)/5))
+	}
+	own = domainMissesPerDay + bonus(d.unit())
+	if d.name == "" {
+		return own, own
+	}
+	return own, regdomain.NamePart*domainMissesPerDay + bonus(d.group)
 }
 
 // ownMiss is a request of a person here for an address at another post
@@ -868,8 +890,8 @@ func (o *Office) handleReport(w http.ResponseWriter, r *http.Request) {
 	// letter went to.
 	_, signer := dearpost.SplitAddress(name)
 	if domain := senderDomain; !o.isLocal(domain) {
-		e.Domain = domain
-		e.DomainOnce = mac(o.sec.reportSeen, []byte("reporter-domain"), []byte(a.person), []byte(domain))[:16]
+		e.Domain = domOf(domain).unit()
+		e.DomainOnce = mac(o.sec.reportSeen, []byte("reporter-domain"), []byte(a.person), []byte(e.Domain))[:16]
 		if len(remote) > 0 {
 			next := now.Add(reportDelay())
 			fr := dearpost.FederatedReport{Sender: rep.Sender, EnvelopeID: rep.EnvelopeID, Reason: rep.Reason, ReportTag: remote}
@@ -922,7 +944,7 @@ func (o *Office) handleFedReport(w http.ResponseWriter, r *http.Request) {
 	sender := o.personKey(r.Context(), fr.Sender)
 	once := make([][]byte, fedReportSlots)
 	for i := range once {
-		once[i] = mac(o.sec.reportSeen, []byte("office-sender"), []byte(domain), []byte(sender), []byte{byte(i)})[:16]
+		once[i] = mac(o.sec.reportSeen, []byte("office-sender"), []byte(domOf(domain).group), []byte(sender), []byte{byte(i)})[:16]
 	}
 	// The envelope counts once per reporting post office: the delivery tag
 	// names that post office's domain, and another post office's report of

@@ -341,7 +341,7 @@ func TestKTCosignLimitPerRegistrableDomain(t *testing.T) {
 	w.userAt("log.a.test", "alice@log.a.test", nil)
 	lim := w.offices["w.test"].fedLimit
 	lim.mu.Lock()
-	clear(lim.buckets)
+	clear(lim.m)
 	lim.mu.Unlock()
 	body := []byte{0xa0}
 	r := httptest.NewRequest(http.MethodPost, "/v0/federation/kt/cosign/w.test", bytes.NewReader(body))
@@ -350,8 +350,8 @@ func TestKTCosignLimitPerRegistrableDomain(t *testing.T) {
 	}
 	w.offices["w.test"].Handler().ServeHTTP(httptest.NewRecorder(), r)
 	lim.mu.Lock()
-	_, sub := lim.buckets["log.a.test"]
-	_, reg := lim.buckets["a.test"]
+	_, sub := lim.m["log.a.test"]
+	_, reg := lim.m["a.test"]
 	lim.mu.Unlock()
 	if sub || !reg {
 		t.Fatalf("a cosign request of log.a.test counted under the subdomain %v, under a.test %v", sub, reg)

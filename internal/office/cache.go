@@ -24,8 +24,10 @@ const shareFloor = dearpost.MaxEnvelopeSize + maxSmallBody
 // domain. The shares count what a sender or domain had accepted over its
 // letters' 7 days, picked up or not (store/charges.go). The share of
 // another post office is keyed by its registrable domain, so subdomains do
-// not multiply it, and all other post offices together hold at most
-// RemoteShare of the cache, so local senders always keep room.
+// not multiply it; under a private suffix, whose names cost nothing, by
+// the suffix, of which the store gives each name a part (store/names.go).
+// All other post offices together hold at most RemoteShare of the cache,
+// so local senders always keep room.
 //
 // The quota also says how many repeat tags the envelope's party keeps
 // (store/repeats.go), so that a party within its share never loses one:
@@ -39,7 +41,7 @@ func (o *Office) quota(fromDomain string) store.Quota {
 	q := store.Quota{SenderShare: min(c, max(shareFloor, int64(float64(c)*o.cfg.SenderShare)))}
 	if fromDomain != "" && !o.isLocal(fromDomain) {
 		q.DomainShare = min(c, max(shareFloor, int64(float64(c)*o.cfg.DomainShare)))
-		q.SenderDomain = registrable(fromDomain)
+		q.SenderDomain = domOf(fromDomain).group
 		q.Remote = true
 		q.RemoteShare = min(c, max(shareFloor, int64(float64(c)*o.cfg.RemoteShare)))
 		q.Tags = q.DomainShare / store.ChargeOf(0)
@@ -88,11 +90,12 @@ func (o *Office) inlineReserve() int64 {
 // together within the reservation, and from one post office its domain
 // share of what the reservation holds.
 func (o *Office) returnQuota(fromDomain string) store.InlineQuota {
-	r := o.inlineReserve()
+	r, d := o.inlineReserve(), domOf(fromDomain)
 	return store.InlineQuota{
 		Bytes:       r,
 		DomainItems: max(1000, int64(float64(r/returnCharge)*o.cfg.DomainShare)),
-		Domain:      registrable(fromDomain),
+		Domain:      d.group,
+		Name:        d.name,
 	}
 }
 
@@ -499,7 +502,7 @@ func (o *Office) housekeeping(ctx context.Context) {
 	o.om.cleanup(now)
 	o.acceptKeys.cleanup(now)
 	o.adjustStep(ctx, now)
-	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.changeLimit, o.partLimit, o.replaceLimit, o.ownLookups} {
+	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.domainLimit, o.changeLimit, o.partLimit, o.replaceLimit, o.ownLookups} {
 		l.cleanup(now)
 	}
 	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit, o.identityFailures} {

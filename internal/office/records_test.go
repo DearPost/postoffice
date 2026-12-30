@@ -334,6 +334,25 @@ func TestRecordAboveTheMaximaInOffice(t *testing.T) {
 	}
 }
 
+// TestNumbersOfAnUploadedRecord checks that a record with a number no
+// honest app writes stays out: everybody who writes to the address gets it.
+func TestNumbersOfAnUploadedRecord(t *testing.T) {
+	w := newWorld(t, 64<<20, "a.test")
+	p := newOwner(t, w, "alice@a.test")
+	with := func(n uint64) error {
+		cur := p.record()
+		return p.put(p.phone, append(cur.Devices, certAs(t, p.identity, nil, cur.Devices[0], func(d *dearpost.DeviceCertificate) {
+			d.DeviceID, d.Created = dearpost.RandomBytes(dearpost.DeviceIDSize), n
+		})), nil)
+	}
+	if err := with(maxPassedNumber + 1); !client.IsCode(err, dearpost.ErrCodeBadRequest) || !strings.Contains(err.Error(), errNumber.Error()) {
+		t.Fatalf("a number above the bound: %v", err)
+	}
+	if err := with(uint64(w.clk.Now().Unix())); err != nil {
+		t.Fatalf("the same record with the time of today: %v", err)
+	}
+}
+
 // putRecord sends a record as somebody no address knows, by the clock at.
 func putRecord(t *testing.T, base string, d *dearpost.Device, rec dearpost.AddressRecord, at time.Time) *http.Response {
 	t.Helper()

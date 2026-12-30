@@ -466,6 +466,10 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	// names. Its devices are checked once it is known to be the next record
 	// of the address, and then only what the address does not have yet
 	// (VerifyDevices below).
+	if !numbersPass(&rec) {
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, errNumber.Error())
+		return
+	}
 	if err := rec.VerifySignature(); err != nil {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
 		return
@@ -646,6 +650,18 @@ func recordChange(old, rec dearpost.AddressRecord, now time.Time) (adds, secures
 	}
 	return adds, secures
 }
+
+// verifyUploaded checks a record that a device of this post office sent.
+// Everybody who writes to the address gets it, so its numbers have the same
+// bound as in an answer of another post office (relay.go).
+func (o *Office) verifyUploaded(rec *dearpost.AddressRecord) error {
+	if !numbersPass(rec) {
+		return errNumber
+	}
+	return o.recordError(rec.Verify())
+}
+
+var errNumber = errors.New("a number is larger than 2^53 - 1")
 
 // recordError passes on the error of a record that does not verify, and
 // counts one that holds more than a record may (PROTOCOL.md 6.4).

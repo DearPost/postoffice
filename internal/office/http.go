@@ -3,7 +3,6 @@ package office
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DearPost/postoffice/internal/panics"
 	"github.com/DearPost/postoffice/internal/store"
 	"github.com/DearPost/protocol/go/dearpost"
 )
@@ -75,10 +75,11 @@ func (o *Office) Handler() http.Handler {
 	return o.logPanics(o.officeTime(o.guardConn(o.stepAnswers(o.securityHeaders(o.withRequestMem(o.countRequests(mux))), mux))), mux)
 }
 
-// logPanics logs a handler's panic with its route and stack, never the
-// client's address or the path, which may name an address, and aborts the
-// answer. The HTTP server's own error log, which would name the client
-// ("http: panic serving 203.0.113.5:4711"), drops everything.
+// logPanics logs a handler's panic with its route, kind and stack, never
+// the client's address, the path, which may name an address, or the value
+// of the panic, which may quote anything, and aborts the answer. The HTTP
+// server's own error log, which would name the client ("http: panic serving
+// 203.0.113.5:4711"), drops everything.
 func (o *Office) logPanics(h http.Handler, mux *http.ServeMux) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
@@ -90,7 +91,7 @@ func (o *Office) logPanics(h http.Handler, mux *http.ServeMux) http.Handler {
 				return
 			}
 			_, route := mux.Handler(r)
-			o.log.Error("request handler panicked", "method", r.Method, "route", route, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+			o.log.Error("request handler panicked", "method", r.Method, "route", route, "panic", panics.Kind(v), "stack", string(debug.Stack()))
 			panic(http.ErrAbortHandler) // the server closes the connection and logs nothing
 		}()
 		h.ServeHTTP(w, r)

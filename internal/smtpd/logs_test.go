@@ -72,10 +72,10 @@ func TestSessionsLogNoAddress(t *testing.T) {
 	}
 
 	got := buf.String()
-	if !strings.Contains(got, "connection handler failed") {
+	if !strings.Contains(got, "connection handler failed") || !strings.Contains(got, "panic=string") {
 		t.Fatalf("the panic was not logged: %q", got)
 	}
-	if strings.Contains(got, "127.0.0.1") {
-		t.Fatalf("a client address was logged: %q", got)
+	if strings.Contains(got, "127.0.0.1") || strings.Contains(got, "backend bug") {
+		t.Fatalf("a client address or the value of the panic was logged: %q", got)
 	}
 }

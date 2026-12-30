@@ -9,6 +9,8 @@ import (
 	"runtime/debug"
 	"sync"
 	"time"
+
+	"github.com/DearPost/postoffice/internal/panics"
 )
 
 // Budget is a limit on the bytes that all sessions together may hold in
@@ -240,11 +242,12 @@ func (l *listener) serve(ln net.Listener, handle func(c net.Conn, ip netip.Addr,
 				l.mu.Unlock()
 			}()
 			// A failure in one connection, such as a backend panic, must not
-			// take the whole post office down. The client address is not
+			// take the whole post office down. Neither the client address
+			// nor the value of the panic, which may quote the message, is
 			// logged.
 			defer func() {
 				if v := recover(); v != nil {
-					slog.Error("smtpd: connection handler failed", "panic", v, "stack", string(debug.Stack()))
+					slog.Error("smtpd: connection handler failed", "panic", panics.Kind(v), "stack", string(debug.Stack()))
 				}
 			}()
 			handle(c, ip, func(interrupt func()) {

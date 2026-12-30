@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"runtime/debug"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/DearPost/postoffice/internal/panics"
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
@@ -162,10 +162,11 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 
 // endStreamPanic, deferred, keeps a panic in a goroutine of a stream from
 // taking the whole office down: it logs it, as logPanics does for requests
-// and as silent about whose stream it was, and only the stream ends.
+// and as silent about whose stream it was and what was in it, and only the
+// stream ends.
 func (o *Office) endStreamPanic() {
 	if v := recover(); v != nil {
-		o.log.Error("stream panicked", "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+		o.log.Error("stream panicked", "panic", panics.Kind(v), "stack", string(debug.Stack()))
 	}
 }
 

@@ -35,7 +35,7 @@ Two other pages explain the metrics of their topics:
 
 ## Logs
 
-The office logs no client IP addresses, and keeps none. Its HTTP servers drop the lines the standard library would write with a client's address (TLS handshake errors, handler panics), and the office logs a panic itself with its route and stack only. Keep the reverse proxy's logs free of them too ([Behind a reverse proxy](deploy.md#behind-a-reverse-proxy)).
+The office logs no client IP addresses, and keeps none. Its HTTP servers drop the lines the standard library would write with a client's address (TLS handshake errors, handler panics), and the office logs a panic itself: the method and route of the request, the kind of the panic and the stack, never an address or content. The kind is the message of an error of the Go runtime, such as an index out of range, and of any other panic only the type of its value. Panics of open streams and of old email's connections are logged the same way, without a route. Keep the reverse proxy's logs free of them too ([Behind a reverse proxy](deploy.md#behind-a-reverse-proxy)).
 
 ## Shutdown
 

@@ -18,7 +18,9 @@ No limit is a dead end. A refusal says when the same request passes (`until`), o
 | Its addresses on domains it hosts here | 10 in use | the first 10: 7 days | the next 10: 30 days | 365 days |
 | Changes to a new name | 3 (`-address-changes`) | 3 more, 7 days after the last | 3 more, 30 days after the last | 365 days |
 | Changes to a new name on domains the person hosts here | 10 (`-own-domain-changes`) | 10 more, 7 days | 10 more, 30 days | 365 days |
-| Registrations of one device (`-device-limit`) | up to 3 | when the month of the last one is over, at most 31 days (`-device-window`) | | |
+| Registrations of one device, only where `-device-limit` is set | up to 3, as set | when the month of the last one is over, at most 31 days (`-device-window`) | | |
+
+The numbers are the defaults, but for the last row: `-device-limit` is off unless the operator sets it, since it needs a key of DeviceCheck or of Play Integrity ([Registration](registration.md)). Without it nothing counts the devices, and only the places of the account hold.
 
 - **Places.** An address in use holds a place, and so does one that waits for its deletion. A deleted one holds it until the time in the table, counted from the request, so the first step ends with the deletion itself (`-deletion-days`, if that is longer). The answer to the deletion says when (`place_at`). An address left for another post office gives its place back by the same steps, counted from the day the person left. If reports about the person still count, the place comes back 30 days after the request at the earliest.
 - **Own domains.** An address on a domain hosted here for a person of the same account holds one of the 10 places for those, and does not count for the device. An address keeps the kind of place it was registered with through every change.
@@ -29,9 +31,9 @@ No limit is a dead end. A refusal says when the same request passes (`until`), o
 
 ### Why it does not pay to abuse
 
-- **Taking names.** A deleted name is given out to nobody again, so each one costs a place. An account that deletes and registers without a pause gets 3 names at once, 3 more in the second week and 3 more a month later, then no more for a year: 9 more with every change used. Each needs a device that has registrations left, 3 a month.
+- **Taking names.** A deleted name is given out to nobody again, so each one costs a place. An account that deletes and registers without a pause gets 3 names at once, 3 more in the second week and 3 more a month later, then no more for a year: 9 more with every change used. With `-device-limit 3` each also needs a device that has registrations left, 3 a month.
 - **Shedding reports.** A change of address sheds none. Deleting a reported address gives the place back after 30 days, by when a report of an unwanted letter has faded, and its sender starts with the budget of a new address.
-- **Many accounts on one phone.** The device limit counts the phone, whatever account signs in: 3 a month in place of 3 a year. It is a bound on a farm of accounts, not the main one: each account also has to be an Apple or Google account of its own, and a new address starts with the smallest budget of first letters.
+- **Many accounts on one phone.** With `-device-limit 3` the phone is counted, whatever account signs in: 3 a month in place of 3 a year. Without the flag nothing counts the phone. It is a bound on a farm of accounts, not the main one: each account also has to be an Apple or Google account of its own, and a new address starts with the smallest budget of first letters.
 - **Addresses on an own domain.** Names there are the owner's own and nobody else could take them. The owner's account holds 10 at a time, and those of other accounts use a place of theirs and count for their device. So of 1000 grants to oneself 10 register at a time, whatever room the domain has (`-max-hosted-addresses`).
 - **Passing a domain on and back.** An owner who hands a domain over keeps the addresses they have there, and what holds a place goes on holding it. However often a domain passes to and fro, an address on it changes for free once.
 
@@ -44,6 +46,8 @@ Senders, devices picking up letters and the workers that send returns to other p
 - the return workers get 1 MiB;
 - of what is left after them and the pool for unchecked bodies, pickups get a quarter;
 - senders get the rest.
+
+An envelope on its way in counts 160 KiB against the senders' budget, whatever its size, more than the buffer alone, since the office also checks it. So 100 MiB of that budget take 640 uploads at once. Other bodies are held in memory as a whole and take room as they arrive: 4 KiB first, then twice as much each time that is full, up to the declared length.
 
 Uploads in flight are limited per sender and per other post office. Only those whose headers cannot be checked first are also limited per client network, by count and by size, so a sender behind a carrier's NAT is not crowded out by others on its address.
 

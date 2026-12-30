@@ -65,6 +65,7 @@ type Store struct {
 	size     int64 // area file size; above target while a shrink drains
 	lastSeq  int64
 	limbo    []limboEntry
+	passed   map[string]int64   // per device, the letters before which seq have no notice (ackedPast)
 	writing  map[int64]struct{} // reservations whose bodies this process is writing
 	testHook func(stage string) bool
 
@@ -257,7 +258,7 @@ func Open(path string, opts ...Options) (*Store, error) {
 	}
 	rdb.SetMaxOpenConns(opt.ReadConns)
 	rdb.SetMaxIdleConns(opt.ReadConns)
-	s := &Store{db: db, rdb: rdb, lock: lock, opt: opt, now: opt.Now, area: a}
+	s := &Store{db: db, rdb: rdb, lock: lock, opt: opt, now: opt.Now, area: a, passed: map[string]int64{}}
 	s.res.init()
 	s.pins = map[string]pendingPin{}
 	s.lost = map[int64]struct{}{}

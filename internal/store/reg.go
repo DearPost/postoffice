@@ -363,7 +363,7 @@ func GrantNameAt(ctx context.Context, path, address string, g NameGrant, expires
 	var taken bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM issued_names WHERE hash = ?) AND NOT EXISTS (
 			SELECT 1 FROM addresses a WHERE a.address = ? AND a.left_at != 0
-				AND NOT EXISTS (SELECT 1 FROM addresses b WHERE b.person = a.person AND b.left_at = 0))`,
+				AND NOT EXISTS (SELECT 1 FROM addresses b WHERE b.person = a.person AND b.person != '' AND b.left_at = 0))`,
 		dearpost.AddressHash(address), address).Scan(&taken); err != nil {
 		return err
 	}

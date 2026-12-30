@@ -124,7 +124,10 @@ func (s *Store) RaiseNotices(ctx context.Context, due []DueNotice, now time.Time
 // acknowledges a newer one, so it was here and left them, such as one it
 // cannot open. A notice about them would be false on a phone in daily use.
 // It runs before the acknowledgements, once per device however many it
-// sends.
+// sends, and looks at each letter that waits for the device once: letters
+// are stored in the order of seq, and a notice taken away never comes back,
+// so what was passed over before needs no second look. Of a long backlog it
+// takes maxPassedOver at a time, and the next acknowledgement goes on.
 func (w *wtx) ackedPast(acks []AckRef) error {
 	newest := map[string]int64{}
 	for _, a := range acks {
@@ -144,12 +147,37 @@ func (w *wtx) ackedPast(acks []AckRef) error {
 		}
 	}
 	for d, seq := range newest {
-		if _, err := w.exec(w.s.ws.noticePassed, []byte(d), seq); err != nil {
+		from := w.s.passed[d]
+		if seq <= from {
+			continue
+		}
+		var last int64
+		if err := w.row(w.s.ws.pendingSkip, []byte(d), from, maxPassedOver).Scan(&last); err == nil {
+			seq = min(seq, last)
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		if _, err := w.exec(w.s.ws.noticePassed, []byte(d), from, seq); err != nil {
+			return err
+		}
+		w.afterCommit(func() {
+			if len(w.s.passed) >= maxPassed {
+				clear(w.s.passed)
+			}
+			w.s.passed[d] = max(seq, w.s.passed[d])
+		})
 	}
 	return nil
 }
+
+// maxPassedOver bounds the letters one acknowledgement passes over in a
+// transaction: a few milliseconds.
+const maxPassedOver = 500
+
+// maxPassed bounds the devices whose last acknowledged letter is kept in
+// memory (Store.passed), about 1 MB. Forgetting them costs one more look at
+// what waits for each.
+const maxPassed = 8192
 
 // warnedInTime takes the notice from the warnings of a kind for an address:
 // what they warn of is settled, so no late alarm follows.

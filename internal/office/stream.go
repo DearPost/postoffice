@@ -66,6 +66,9 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		return
 	}
+	// A stream stays open for hours: it keeps the names of its device, not
+	// the whole address record they were checked against (about 34 KB).
+	a = &deviceAuth{address: a.address, person: a.person, deviceID: a.deviceID}
 	// The WebSocket library matches a subprotocol in any case and answers
 	// with the device's spelling. Only the exact name counts, and the
 	// answer names it as the protocol spells it.

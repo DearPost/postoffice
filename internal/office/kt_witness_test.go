@@ -12,6 +12,7 @@ import (
 
 	"github.com/DearPost/postoffice/internal/store"
 	"github.com/DearPost/protocol/go/dearpost"
+	"github.com/DearPost/protocol/go/kt"
 )
 
 // A report gives the heads of a stall only if they lie around it: heads
@@ -268,5 +269,50 @@ func TestKTReportsShareOneSignature(t *testing.T) {
 	w.clk.Advance(ktReportFor)
 	if rep, err := wit.report(context.Background(), "a.test"); err != nil || rep.Time != uint64(w.clk.Now().Unix()) {
 		t.Fatalf("%v, made at %d", err, rep.Time)
+	}
+}
+
+// The first head of a new generation, which has no update, is cosigned too,
+// within the first rounds after the start: people whose apps ask for a
+// quorum on this log do not wait for the epoch after it (section 16.12).
+func TestKTFirstHeadOfGenerationCosigned(t *testing.T) {
+	w := newKTWorld(t,
+		ktSpec{name: "w.test", domain: "w.test", witnessFor: []string{"a.test"}},
+		ktSpec{name: "a.test", domain: "a.test", witnesses: []string{"w.test"}},
+		ktSpec{name: "b.test", domain: "b.test"},
+	)
+	ctx := context.Background()
+	w.userAt("a.test", "alice@a.test", nil)
+	bob := w.userAt("b.test", "bob@b.test", func(domain string) kt.Policy {
+		if domain != "a.test" {
+			return kt.Policy{}
+		}
+		return kt.Policy{Witnesses: kt.WitnessPolicy{Keys: map[string]dearpost.HybridPublicKey{"w.test": w.offices["w.test"].DomainKey()}, Quorum: 1}}
+	})
+	w.epoch()
+	w.epoch()
+	w.clk.Advance(time.Minute)
+	if err := w.restart("a.test", "", func(c *Config) { c.KTNewGeneration = 1 }); err != nil {
+		t.Fatal(err)
+	}
+	e := w.offices["a.test"].kt
+	for range 12 { // a minute of rounds
+		e.sweep(ctx)
+		w.clk.Advance(ktCosignBackoff[0])
+	}
+	if m := w.meta("a.test"); m.Generation != 1 || m.Published != 0 {
+		t.Fatalf("meta %+v", m)
+	}
+	if _, err := bob.Lookup(ctx, "alice@a.test"); err != nil {
+		t.Fatalf("on the first head of the generation: %v", err)
+	}
+	// The witness audits the next epoch from it.
+	w.epoch("a.test")
+	st, err := w.offices["w.test"].kt.witness.state(ctx, "a.test")
+	if err != nil || st.head.Head.Gen != 1 || st.head.Head.Epoch != 1 {
+		t.Fatalf("%+v %v", st.head.Head, err)
+	}
+	if h, err := w.offices["w.test"].store.KTWitnessChain(ctx, "a.test", 0); err != nil || !h.Audited {
+		t.Fatalf("epoch 0 at the witness: %+v %v", h, err)
 	}
 }

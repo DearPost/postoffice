@@ -167,7 +167,8 @@ type ktEngine struct {
 	// that authenticates (section 16.8).
 	historyFailures *netLimiter
 	historyDevices  *limiter
-	// Witness reports per network source, and in all.
+	// Witness reports per network source, never in all: one network must
+	// not make the witness refuse devices on the others.
 	reportLimit *netLimiter
 	// Cosign requests that fail to authenticate, per network.
 	cosignFailures *netLimiter
@@ -201,7 +202,7 @@ func newKTEngine(o *Office) (*ktEngine, error) {
 		// times. A report is made at most once a minute per log, so
 		// serving one is cheap: there is no wider limit per /24 or /48,
 		// which another host near a device could use up to keep the
-		// device from its report (section 16.8), only a cap on all.
+		// device from its report (section 16.8), and none on all.
 		reportLimit: newNarrowLimiter(60, 20, ktHistoryNetworks),
 		// A log's office signs every cosign request it sends; only a
 		// changed domain key makes honest ones fail.
@@ -1383,7 +1384,9 @@ func (e *ktEngine) retryCosigs(ctx context.Context) {
 		return
 	}
 	m, sh, err := e.latestHead(ctx)
-	if err != nil || m.Published == 0 {
+	// The first head of a generation went out without a round of
+	// closeEpoch: this is its first, once the start check allows one.
+	if err != nil || m.Published == 0 && !e.startChecked(ctx) {
 		return
 	}
 	now := e.o.cfg.Now()
@@ -1402,17 +1405,20 @@ func (e *ktEngine) retryCosigs(ctx context.Context) {
 	if len(only) == 0 {
 		return
 	}
-	var data []byte
-	if err := e.o.store.KTRead(ctx, func(r store.KTReader) error {
-		var err error
-		data, err = r.Update(ctx, m.Published)
-		return err
-	}); err != nil {
-		return
-	}
-	var u dearpost.KTUpdate
-	if dearpost.Unmarshal(data, &u) != nil {
-		return
+	// Epoch 0 has no update: it is sent as one without changes.
+	u := dearpost.KTUpdate{Changes: []dearpost.KTChange{}, Path: dearpost.KTPath{Bitmap: []byte{}, Siblings: []byte{}}}
+	if m.Published > 0 {
+		var data []byte
+		if err := e.o.store.KTRead(ctx, func(r store.KTReader) error {
+			var err error
+			data, err = r.Update(ctx, m.Published)
+			return err
+		}); err != nil {
+			return
+		}
+		if dearpost.Unmarshal(data, &u) != nil {
+			return
+		}
 	}
 	u.Head = sh
 	cosigs := e.collectCosigs(ctx, u, only)

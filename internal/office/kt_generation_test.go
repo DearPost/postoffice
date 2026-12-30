@@ -115,6 +115,9 @@ func TestKTNewVRFKeyGeneration(t *testing.T) {
 	if _, err := bob.Lookup(ctx, "alice@a.test"); !errors.Is(err, client.ErrRelinked) {
 		t.Fatalf("lookup in the generation with the new key: %v", err)
 	}
+	if err := bob.ConfirmAddress("alice@a.test"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := bob.Lookup(ctx, "alice@a.test"); err != nil {
 		t.Fatalf("lookup after confirming: %v", err)
 	}

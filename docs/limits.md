@@ -4,6 +4,7 @@ How the post office bounds memory and requests in flight, and the limits that ho
 
 - [What a person has, and when more comes back](#what-a-person-has-and-when-more-comes-back)
   - [Why it does not pay to abuse](#why-it-does-not-pay-to-abuse)
+- [Push tokens](#push-tokens)
 - [Memory](#memory)
 - [Requests in flight](#requests-in-flight)
 - [Abuse resistance](#abuse-resistance)
@@ -34,6 +35,12 @@ No limit is a dead end. A refusal says when the same request passes (`until`), o
 - **Many accounts on one phone.** The device limit counts the phone, whatever account signs in: 3 a month in place of 3 a year. It is a bound on a farm of accounts, not the main one: each account also has to be an Apple or Google account of its own, and a new address starts with the smallest budget of first letters.
 - **Addresses on an own domain.** Names there are the owner's own and nobody else could take them. The owner's account holds 10 at a time, and those of other accounts use a place of theirs and count for their device. So of 1000 grants to oneself 10 register at a time, whatever room the domain has (`-max-hosted-addresses`).
 - **Passing a domain on and back.** An owner who hands a domain over keeps the addresses they have there, and what holds a place goes on holding it. However often a domain passes to and fro, an address on it changes for free once.
+
+## Push tokens
+
+A device registers its push token with the push gateway through the office, sealed, so the office cannot see whether the token is real. The gateway tells it later: `gone` means that Apple or Google call the token invalid. Many of those count against the gateway, which then slows pushes to the new devices of the whole office ([Push gateway limits](push-gateway-limits.md#pushes-to-tokens-never-accepted)).
+
+So a device with 3 `gone` answers in a day, or a person with 4 on all devices together, waits before the next registration: 429 with `Retry-After`, 8 hours or less for one more and at most a day and a half. An honest device has one such answer in months, when its app is removed. Meanwhile the app fetches letters without pushes, as it does without a gateway, and nothing is lost. A handle that ran out does not count, nor does a failure of the gateway or the push service. The counts are in memory only, for those who had such an answer. Refusals are counted as `push-tokens` in `dearpost_limit_refused_total`.
 
 ## Memory
 

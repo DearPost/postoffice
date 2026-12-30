@@ -237,12 +237,15 @@ func newKTEngine(o *Office) (*ktEngine, error) {
 		}
 	}
 	o.store.KTSetAdmission(store.KTAdmission{
-		Index:       func(address string) kt.Index { idx, _ := e.indexOf(address); return idx },
-		PerEpoch:    dearpost.MaxKTChanges,
-		NewPerEpoch: o.cfg.KTNewPerEpoch,
-		MaxWaiting:  kt.MaxPendingVersions,
-		Ahead:       kt.AssignAhead,
-		FormerFor:   kt.HistoryWindow,
+		Index:        func(address string) kt.Index { idx, _ := e.indexOf(address); return idx },
+		PerEpoch:     dearpost.MaxKTChanges,
+		NewPerEpoch:  o.cfg.KTNewPerEpoch,
+		MaxWaiting:   kt.MaxPendingVersions,
+		MaxChanges:   kt.MaxPendingChanges,
+		MaxSelfAdds:  kt.MaxPendingSelfAdds,
+		Ahead:        kt.AssignAhead,
+		FormerFor:    kt.HistoryWindow,
+		HistoryBytes: maxRecordHistory,
 	})
 	e.start.since = o.cfg.Now()
 	e.witness = newKTWitness(o)
@@ -654,7 +657,15 @@ func (e *ktEngine) writeRefused(w http.ResponseWriter, err error) bool {
 // is not such a refusal.
 func (e *ktEngine) refusal(err error) *apiError {
 	switch {
+	case errors.Is(err, store.ErrRecordRoom):
+		e.o.metrics.hitLimit("record-versions")
+		until := e.o.cfg.Now().Add(kt.HistoryWindow)
+		if l := (*store.LimitError)(nil); errors.As(err, &l) && !l.Until.IsZero() {
+			until = l.Until
+		}
+		return &apiError{status: http.StatusTooManyRequests, code: dearpost.ErrCodeRateLimited, msg: "the address changed too often in the last 30 days; devices can still be revoked and confirmed", retry: until.Sub(e.o.cfg.Now()), until: until}
 	case errors.Is(err, store.ErrKTBusy):
+		e.o.metrics.hitLimit("log-places")
 		return &apiError{status: http.StatusTooManyRequests, code: dearpost.ErrCodeRateLimited, msg: "too many versions wait for the key transparency log", retry: e.untilClose(context.Background())}
 	case errors.Is(err, store.ErrKTFull):
 		e.metrics.logFull.Add(1)
@@ -762,7 +773,7 @@ func (e *ktEngine) proof(ctx context.Context, address string, since uint64) (*de
 }
 
 // history answers GET /v0/kt/history for the owner (section 16.8).
-func (e *ktEngine) history(ctx context.Context, address string, since uint64) (dearpost.KTHistoryResponse, error) {
+func (e *ktEngine) history(ctx context.Context, address string, since uint64) (ktHistory, error) {
 	for attempt := 0; ; attempt++ {
 		rec, p, h, err := e.assemble(ctx, address, since, true)
 		if errors.Is(err, errKTRetry) && attempt < 2 {
@@ -774,13 +785,13 @@ func (e *ktEngine) history(ctx context.Context, address string, since uint64) (d
 		if rec == nil {
 			return h, store.ErrNotFound
 		}
-		h.Lookup = dearpost.LookupResponse{Record: *rec, KTProof: p}
+		h.address, h.answer.Lookup = address, dearpost.LookupResponse{Record: *rec, KTProof: p}
 		return h, nil
 	}
 }
 
-func (e *ktEngine) assemble(ctx context.Context, address string, since uint64, withHistory bool) (*dearpost.AddressRecord, *dearpost.KTProof, dearpost.KTHistoryResponse, error) {
-	var hist dearpost.KTHistoryResponse
+func (e *ktEngine) assemble(ctx context.Context, address string, since uint64, withHistory bool) (*dearpost.AddressRecord, *dearpost.KTProof, ktHistory, error) {
+	var hist ktHistory
 	if err := e.admitAddress(ctx, address); err != nil && !errors.Is(err, store.ErrKTBusy) && !errors.Is(err, store.ErrKTFull) {
 		return nil, nil, hist, err
 	}
@@ -881,45 +892,6 @@ func (e *ktEngine) assemble(ctx context.Context, address string, since uint64, w
 		}
 	}
 	return &rec, p, hist, nil
-}
-
-// historyOf builds the versions part of a history answer: the longest run
-// of versions ending at the record whose leaf data and records are kept.
-func historyOf(d store.KTProofData, since, l, r uint64) (dearpost.KTHistoryResponse, error) {
-	h := dearpost.KTHistoryResponse{Versions: []dearpost.KTVersion{}}
-	start := len(d.Versions)
-	for i := len(d.Versions) - 1; i >= 0; i-- {
-		v := d.Versions[i]
-		if v.Version <= since || d.Records[i] == nil || v.Version != r-uint64(len(d.Versions)-1-i) {
-			break
-		}
-		start = i
-	}
-	run := d.Versions[start:]
-	if len(run) == 0 {
-		h.From = r
-		switch {
-		case r == l && d.Leaf != nil:
-			base := d.Leaf.History()
-			h.Base = base[:]
-		case len(d.Versions) > 0 && d.Versions[len(d.Versions)-1].Version == r:
-			base := d.Versions[len(d.Versions)-1].Leaf().History()
-			h.Base = base[:]
-		default:
-			return h, errors.New("kt: no history for the current version")
-		}
-		return h, nil
-	}
-	h.From = run[0].Version - 1
-	h.Base = append([]byte(nil), run[0].Prev...)
-	for i, v := range run {
-		var rec dearpost.AddressRecord
-		if err := dearpost.Unmarshal(d.Records[start+i], &rec); err != nil {
-			return h, err
-		}
-		h.Versions = append(h.Versions, dearpost.KTVersion{Epoch: v.Epoch, Record: rec})
-	}
-	return h, nil
 }
 
 // ----- epochs -----

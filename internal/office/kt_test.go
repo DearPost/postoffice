@@ -1522,6 +1522,8 @@ func TestKTLogLimits(t *testing.T) {
 		PerEpoch:    2,
 		NewPerEpoch: 1,
 		MaxWaiting:  kt.MaxPendingVersions,
+		MaxChanges:  kt.MaxPendingChanges,
+		MaxSelfAdds: kt.MaxPendingSelfAdds,
 		Ahead:       2,
 		FormerFor:   kt.HistoryWindow,
 	})

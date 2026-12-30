@@ -298,7 +298,7 @@ func (o *Office) change(r *http.Request, a *addressOwner, c *dearpost.AddressCha
 		if o.isLocal(domain) {
 			return bad("a change to an address of this post office needs its record")
 		}
-		if err := c.Check(a.record, a.deviceID, 0); err != nil {
+		if err := o.recordError(c.Check(a.record, a.deviceID, 0)); err != nil {
 			return bad(err.Error())
 		}
 		anchor(r)
@@ -365,7 +365,7 @@ func (o *Office) change(r *http.Request, a *addressOwner, c *dearpost.AddressCha
 			return refuse(http.StatusConflict, dearpost.ErrCodeConflict, "the address was left under another identity key")
 		}
 	}
-	if err := c.Check(a.record, a.deviceID, version); err != nil {
+	if err := o.recordError(c.Check(a.record, a.deviceID, version)); err != nil {
 		return bad(err.Error())
 	}
 	if mine {

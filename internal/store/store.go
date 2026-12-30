@@ -397,7 +397,7 @@ func (s *Store) CreateAddress(ctx context.Context, address string, nameHash, rec
 		if _, err := tx.ExecContext(ctx, `INSERT INTO record_history(address, version, record, stored) VALUES (?, 1, ?, ?)`, address, record, now.Unix()); err != nil {
 			return err
 		}
-		if err := s.ktRecordAdded(ctx, tx, address, 1, record, now); err != nil {
+		if err := s.ktRecordAdded(ctx, tx, address, 1, record, RecordChanged, now); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO devices(device_id, address) VALUES (?, ?)`, deviceID, address)
@@ -446,9 +446,10 @@ func (s *Store) UpdateRecord(ctx context.Context, address string, prevVersion, n
 	return s.UpdateRecordTelling(ctx, address, prevVersion, newVersion, record, devices, DeviceNews{}, now)
 }
 
-// DeviceNews is what an update of a record tells the devices of the
-// address about others (PROTOCOL.md, section 6.5).
+// DeviceNews is what an update of a record does, and tells the devices of
+// the address about others (PROTOCOL.md, section 6.5).
 type DeviceNews struct {
+	Change RecordChange
 	// Added are the alerts of devices added that wait their 24 hours,
 	// each under the id of the added device, for the devices that were
 	// active before.
@@ -473,7 +474,7 @@ func (s *Store) UpdateRecordTelling(ctx context.Context, address string, prevVer
 		if _, err := tx.ExecContext(ctx, `INSERT INTO record_history(address, version, record, stored) VALUES (?, ?, ?, ?)`, address, newVersion, record, now.Unix()); err != nil {
 			return err
 		}
-		if err := s.ktRecordAdded(ctx, tx, address, newVersion, record, now); err != nil {
+		if err := s.ktRecordAdded(ctx, tx, address, newVersion, record, news.Change, now); err != nil {
 			return err
 		}
 		keep := map[string]bool{}
@@ -625,16 +626,38 @@ func (s *Store) OneTimeCount(ctx context.Context, deviceID []byte) (int, error) 
 
 // ----- Blocks -----
 
+// MaxBlocks is the most senders a person blocks: ten new ones a day for
+// almost three years. A block takes about 130 bytes, so a full list takes
+// 1.3 MB.
+const MaxBlocks = 10_000
+
+// ErrBlocksFull means a person blocks MaxBlocks senders already.
+var ErrBlocksFull = errors.New("store: the person blocks as many senders as one may")
+
 // Block adds a sender hash to the block list of a person (PersonOf). One
 // that comes while the person's address is being deleted is dropped: it
-// would be left behind.
+// would be left behind. One that is there already is never refused: every
+// device of the person sends the same block.
 func (s *Store) Block(ctx context.Context, person string, senderHash []byte) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		if known, err := knownTx(ctx, tx, person); err != nil || !known {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blocks(address, sender_hash) VALUES (?, ?)`, person, senderHash)
-		return err
+		res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blocks(address, sender_hash) VALUES (?, ?)`, person, senderHash)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		var blocks int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM blocks WHERE address = ?`, person).Scan(&blocks); err != nil {
+			return err
+		}
+		if blocks > MaxBlocks {
+			return ErrBlocksFull
+		}
+		return nil
 	})
 }
 

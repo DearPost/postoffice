@@ -94,7 +94,7 @@ type job struct {
 func New(cfg *Config, log *slog.Logger) (*Watcher, error) {
 	w := &Watcher{
 		cfg: cfg, log: log, now: time.Now, usage: diskUsage, mx: net.DefaultResolver.LookupMX, srv: net.DefaultResolver, smtpPort: "25",
-		http: watchHTTP(), near: &http.Client{Timeout: requestTime}, proc: "/proc",
+		http: watchHTTP(), near: outgoing.Client(requestTime), proc: "/proc",
 	}
 	st, err := loadState(filepath.Join(cfg.StateDir, stateFile))
 	if err != nil {

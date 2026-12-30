@@ -105,7 +105,7 @@ func TestAcknowledgementsWaitingPerDevice(t *testing.T) {
 		go func() {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base+"/v0/inbox/ack", bytes.NewReader(body))
 			if err == nil {
-				req.Header = signedRequest(t, http.MethodPost, "/v0/inbox/ack", body, alice.Device.ID, alice.Device.Key, w.clk.Now())
+				req.Header = signedRequest(t, http.MethodPost, alice.Base+"/v0/inbox/ack", body, alice.Device.ID, alice.Device.Key, w.clk.Now())
 				_, err = http.DefaultClient.Do(req)
 			}
 			left <- err

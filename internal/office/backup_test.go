@@ -90,6 +90,9 @@ func TestBackupBringsAnOfficeBack(t *testing.T) {
 		if _, err := boris.Send(ctx, "alice@a.test", "asks", client.SendOptions{}); err != client.ErrRelinked {
 			t.Fatalf("boris first wrote to alice less than a week before the log started anew: %v", err)
 		}
+		if err := boris.ConfirmAddress("alice@a.test"); err != nil {
+			t.Fatal(err)
+		}
 		say(boris, alice, "again")
 		w.clk.Advance(2 * time.Hour)
 		a.kt.closeEpoch(ctx)

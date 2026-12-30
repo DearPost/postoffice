@@ -320,6 +320,11 @@ func exchange(ctx context.Context, from, to *box) error {
 			if env.To != "" && !refusedForGood(err) {
 				from.sent = &env
 			}
+			if errors.Is(err, client.ErrRelinked) || errors.Is(err, client.ErrDevicesChanged) {
+				// Reported once: nobody else confirms the address, and it
+				// would fail for good.
+				err = errors.Join(err, from.c.ConfirmAddress(to.Address))
+			}
 			return err
 		}
 	}

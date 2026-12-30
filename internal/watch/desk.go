@@ -107,10 +107,11 @@ const (
 	// going wrong, so that one cause gives one letter.
 	maxWait = 2
 	// lettersPerHour is how many letters about problems the owner gets in
-	// an hour, and newsPerHour how many more when there is a problem that
-	// none of them named. What comes after that goes into the next one.
-	lettersPerHour = 3
-	newsPerHour    = 3
+	// an hour, enough for two from their start to their end, and
+	// newsPerHour how many more when there is a problem that none of them
+	// named. What comes after that goes into the next one.
+	lettersPerHour = 4
+	newsPerHour    = 2
 	// warmUp is how many rounds a watcher does after a start before it
 	// writes the weekly letter, so that the letter knows what is wrong.
 	warmUp = 3

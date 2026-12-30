@@ -56,7 +56,7 @@ One cause is one problem. While a server does not answer, nothing is said about 
 - Everything that is wrong goes into **one email**: what, on which server, since when, what was seen, who saw it, and what to look at first.
 - **Reminders** come after 1, 6 and 24 hours and then once a day.
 - **One email when all is well again**, with what was wrong and for how long. A check of every minute has to succeed three times for that, and a problem that comes and goes stays one problem.
-- At most **three emails an hour** about problems, and three more for a problem that none of them named. Whatever happens beyond that is in the next one, also what began and ended meanwhile. The weekly letter is apart.
+- At most **four emails an hour** about problems, and two more for a problem that none of them named. Whatever happens beyond that is in the next one, also what began and ended meanwhile. The weekly letter is apart.
 - `dearpost-watch pause` keeps it quiet for a restart that is meant. A pause lasts 15 minutes at most and ends by itself.
 - An email that cannot be sent is kept, over restarts too, and tried again after 1, 2, 4, 8 and then every 15 minutes. It then says when it was written. All that waited goes in one email, the newest first; only the weekly letter goes by itself.
 

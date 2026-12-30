@@ -322,6 +322,9 @@ func (w *writer) late(now time.Time, over []Problem, by string, putOff bool) Let
 // the others in the order they were written.
 func (w *writer) together(ls []Letter) Letter {
 	l := ls[len(ls)-1]
+	if n := len(ls) - 1; n > 0 {
+		l.Subject += " (и ещё " + count(n, "письмо", "письма", "писем") + ")"
+	}
 	for _, o := range ls[:len(ls)-1] {
 		l.Body += "\n————————\nНаписано " + w.at(o.At) + ": " + strings.TrimPrefix(o.Subject, subjectName) + "\n\n" + o.Body
 	}

@@ -3,6 +3,7 @@ package watch
 import (
 	"context"
 	"fmt"
+	"mime"
 	"os"
 	"path/filepath"
 	"strings"
@@ -156,6 +157,9 @@ func TestWaitingLettersGoTogether(t *testing.T) {
 		if s := string(data); !strings.Contains(s, "of the week") {
 			together = s
 		}
+	}
+	if !strings.Contains(together, "\nSubject: "+mime.BEncoding.Encode("utf-8", subjectName+"alarm (и ещё 2 письма)")+"\n") {
+		t.Errorf("the subject does not say that there is more:\n%s", together)
 	}
 	newest, first, second := strings.Index(together, "newest"), strings.Index(together, "first"), strings.Index(together, "second")
 	if newest < 0 || first < newest || second < first {

@@ -226,7 +226,16 @@ func TestTwoOffices(t *testing.T) {
 `)
 	x.one.full = 40
 	x.minutes(4)
-	x.one.mails()
+	x.want("the fifth letter of the hour waits")
+	x.rounds(15, 4*time.Minute)
+	x.want("and comes within the hour", `DearPost: снова всё работает
+
+Сбоев больше нет.
+
+Что было:
+- На one кончалось место на диске: TIME, LONG.
+  Что было видно: /: занято 96%
+`)
 
 	// The server that writes goes away with its watcher.
 	x.off("one.test", true)
@@ -357,21 +366,23 @@ func TestPostOfficesOfOthers(t *testing.T) {
 	x.rounds(1, 24*time.Hour)
 	x.minutes(1)
 	got := about()
-	if len(got) != 2 {
+	if len(got) != 1 {
 		t.Fatalf("on the third day %d letters:\n%s", len(got), strings.Join(got, "\n"))
 	}
-	same(t, got[0], `DearPost: отделение breaks.test 3 дня подряд не проходит проверку
+	// Both in one email.
+	gone, breaks, both := strings.Cut(got[0], "\n————————\n")
+	if !both || !strings.HasPrefix(gone, "DearPost: отделение gone.test 3 дня подряд не проходит проверку (и ещё 1 письмо)\n") {
+		t.Fatal(got[0])
+	}
+	same(t, plain(breaks), `Написано TIME: отделение breaks.test LONG подряд не проходит проверку
 
-Отделение breaks.test из справочника 3 дня подряд не проходит одну и ту же проверку:
+Отделение breaks.test из справочника LONG подряд не проходит одну и ту же проверку:
 - discovery.descriptor: https://breaks.test/.well-known/dearpost?domain=breaks.test: Content-Type "text/html; charset=utf-8", not application/cbor
 
 Посмотреть самому: dearpost-conformance -domain breaks.test
 
 Я только смотрю. Справочник не меняется, люди ничего не видят: что делать, решаете вы. Сначала стоит написать тому, кто ведёт отделение.
 `)
-	if !strings.HasPrefix(got[1], "DearPost: отделение gone.test 3 дня подряд не проходит проверку\n") {
-		t.Error(got[1])
-	}
 	// Ours fail the same way: that is an outage, never a judgement.
 	o := x.offices["two.test"]
 	o.set(func() { o.extra["/.well-known/dearpost"] = b.extra["/.well-known/dearpost"] })

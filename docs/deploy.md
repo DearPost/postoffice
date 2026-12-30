@@ -10,6 +10,7 @@ This page takes an operator from a first start to a post office that people can 
   - [Apache](#apache)
   - [Other proxies](#other-proxies)
 - [How many open apps](#how-many-open-apps)
+- [What runs out first](#what-runs-out-first)
 - [Docker](#docker)
 
 ## Steps
@@ -154,6 +155,42 @@ An app holds one stream to the office while it is open: on a phone for minutes, 
 - Apache gives a thread or a process to every stream. With its usual limits, 150 with `mpm_event` and fewer with `mpm_prefork`, it stops answering anybody once that many apps are open.
 
 `dearpost_streams_open` in the [metrics](operations.md#metrics) says how many are open now. Put the number your server is meant to carry into `limits.streams` of the [watcher](watch.md), and it writes at 70 %.
+
+## What runs out first
+
+A server that gets more than it carries should answer "later", which apps take well: a letter waits on the device and goes out by itself. It should never come to the kernel ending a process for lack of memory. So give everything in front of the memory a limit, and see that the memory carries all of them together.
+
+**The office.** `-memory` bounds the bodies of requests and answers, and the office refuses more with 503. The Go runtime keeps the whole process near a soft limit, which follows from `-memory` alone. It does not know of `-oldmail-memory`, of open apps or of a container's `--memory`, so on a small server set it yourself with `GOMEMLIMIT`. Leave a third of the container's memory above it for SQLite and for what the kernel counts to the container. An example that held in a test with 4,800 open apps and 900 letters arriving at once, at 487 MB:
+
+```bash
+docker run --memory 576m --pids-limit 2500 -e GOMEMLIMIT=352MiB ... dearpost/postoffice ... -memory 128MiB
+```
+
+A request that waits for the disk holds a thread, and Go ends the program when it gets no more of them. So allow more threads (`--pids-limit`) than the proxy lets requests in at once.
+
+**nginx.** In the `http` block of the example above:
+
+```nginx
+    limit_conn_status 503;
+    limit_req_status 503;
+    # Open apps, and all other requests at once: two numbers for the server.
+    map $uri $open_app     { default ""; /v0/stream 1; }
+    map $uri $other_request { default 1; /v0/stream ""; }
+    limit_conn_zone $open_app zone=streams:64k;
+    limit_conn_zone $other_request zone=requests:64k;
+    limit_conn streams 4000;
+    limit_conn requests 2000;
+    # Plain files are sent from small buffers.
+    output_buffers 1 16k;
+```
+
+- An answer that a client asks for and does not take stays in nginx's memory until `send_timeout`, and with HTTP/2 one connection can ask for more than a hundred. In a test each took 50 to 150 KB, and with Brotli 1.3 to 2.5 MB, so that ten connections could use up a small server. Do not compress with Brotli on the fly.
+- Take the number of open apps a little above `limits.streams` of the watcher, so that it writes first.
+- `listen 443 ssl backlog=4096;` holds the connections of everybody who comes back at once after a restart; the default is 511.
+- `multi_accept on;` in the `events` block lets a busy worker take everybody who waits. By default it takes one connection a round, and somebody new waited 6 seconds beside a client that asked for 200 pages at once, instead of one.
+- Limits for one client address must be wide: a mobile operator or a university puts thousands of people behind one. An open app is one connection, and a person makes about five requests in a busy minute.
+
+**The kernel.** With a firewall that tracks connections (ufw, Docker), a full table of them drops everything new, SSH and email too. The [watcher](watch.md) writes at 70 % of it, as it does for nginx's connections and the memory of the containers.
 
 ## Docker
 

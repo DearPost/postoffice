@@ -207,15 +207,10 @@ const (
 func (o *Office) requestCaps(r *http.Request) ([]capKey, *headAuth, string) {
 	narrow, wide := networkKeys(o.clientAddr(r), false)
 	n := int64(o.cfg.NetworkRequests)
-	busy := "too many requests from your network at once"
 	if kind := headAuthKind(r); kind != "" {
-		// Checking the headers holds a slot of its own kind, for the
-		// moments it takes, so neither unauthenticated bodies nor the
-		// other kind (other post offices' keys may need fetching) can
-		// keep it from running.
-		check := []capKey{{&o.requests, kind + narrow, n}, {&o.requests, kind + "w:" + wide, 4 * n}}
+		check := o.checkCaps(r, kind)
 		if !takeAll(1, check...) {
-			return check, nil, busy
+			return check, nil, busyNetwork
 		}
 		ha := o.authHead(r, kind)
 		giveAll(1, check...)
@@ -229,7 +224,19 @@ func (o *Office) requestCaps(r *http.Request) ([]capKey, *headAuth, string) {
 				ha, "too many requests from your post office at once"
 		}
 	}
-	return []capKey{{&o.requests, narrow, n}, {&o.requests, "w:" + wide, 4 * n}}, nil, busy
+	return []capKey{{&o.requests, narrow, n}, {&o.requests, "w:" + wide, 4 * n}}, nil, busyNetwork
+}
+
+const busyNetwork = "too many requests from your network at once"
+
+// checkCaps are the caps that checking a request's headers counts against,
+// for the moments it takes. They are of their own kind, so neither
+// unauthenticated bodies nor the other kind (other post offices' keys may
+// need fetching) can keep it from running.
+func (o *Office) checkCaps(r *http.Request, kind string) []capKey {
+	narrow, wide := networkKeys(o.clientAddr(r), false)
+	n := int64(o.cfg.NetworkRequests)
+	return []capKey{{&o.requests, kind + narrow, n}, {&o.requests, kind + "w:" + wide, 4 * n}}
 }
 
 // headAuth is a request authenticated from its headers by guardConn: a

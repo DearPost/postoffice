@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -32,7 +33,10 @@ import (
 // A resumable upload (UploadSpec.Resumable) is persisted at once and kept
 // across requests and restarts in state "uploading" until it completes or
 // expires; Sync records how much of it is durable, and ResumeUpload
-// continues from there.
+// continues from there. It holds room only for what arrived: Reserve takes
+// the room of a part before the part is read, and Sync gives back what the
+// part did not fill. So an upload its sender has left takes no room from
+// anyone, and may wait a day for the rest.
 
 // Errors of uploads.
 var (
@@ -41,6 +45,8 @@ var (
 	// ErrIncomplete means a body was committed before all of it arrived,
 	// or more arrived than was declared.
 	ErrIncomplete = errors.New("store: body does not have the declared size")
+	// ErrUploads means the sender has UploadSpec.Open unfinished uploads.
+	ErrUploads = errors.New("store: too many unfinished uploads")
 )
 
 // UploadSpec describes a body about to stream into the cache.
@@ -54,6 +60,7 @@ type UploadSpec struct {
 	ID        []byte
 	Expires   time.Time
 	Meta      []byte
+	Open      int // most unfinished resumable uploads of the sender, this one included; 0: any number
 	// Reserved, if set, is called once the room is reserved in memory,
 	// before anything is written to the database: what took as long as
 	// the size is done, and the database writer comes next.
@@ -64,7 +71,7 @@ type UploadSpec struct {
 // goroutine at a time.
 type Upload struct {
 	s       *Store
-	res     *memRes // the reservation while it is only in memory
+	res     *memRes // the reservation, or that of the part being written, while it is only in memory
 	ref     int64
 	size    int64
 	exts    []extent
@@ -74,6 +81,8 @@ type Upload struct {
 	written int64  // durable bytes of a resumable upload, as recorded
 	synced  int64  // bytes made durable in the area (MakeDurable)
 	sender  string
+	domain  string
+	remote  bool
 	meta    []byte
 	expires int64
 	resum   bool
@@ -84,15 +93,34 @@ type Upload struct {
 // charged to its shares: its sealed size in whole blocks.
 func ChargeOf(size int64) int64 { return roundUp(sealedLen(int(size)), blockSize) }
 
+// roomFor is what the first end bytes of a body of size bytes take: the
+// whole body, or the whole chunks in them, which alone are written.
+func roomFor(end, size int64) int64 {
+	if end >= size {
+		return ChargeOf(size)
+	}
+	return roundUp(end/ChunkSize*(ChunkSize+sealTag), blockSize)
+}
+
+func extentsLen(exts []extent) (n int64) {
+	for _, e := range exts {
+		n += e.len
+	}
+	return n
+}
+
 // BeginUpload reserves room for a body of spec.Size bytes and charges it to
-// the sender at once. It returns a *FullError when the cache or a share
+// the sender at once; for a resumable upload it only checks that there is
+// room now and takes one block, and Reserve takes the room of each part. It
+// returns a *FullError when the cache or a share
 // cannot take it now, ErrTooLarge when it never can, and ErrAreaBroken when
 // the area cannot store safely. The caller must end the upload with Commit,
 // Discard or, for a resumable upload, Close.
 //
 // A one-request upload is reserved in memory, without the database
 // writer, so a request may begin it before its body is read. A resumable
-// upload is also written to the database before BeginUpload returns.
+// upload is also written to the database before BeginUpload returns, or
+// ErrUploads if the sender has spec.Open of them.
 func (s *Store) BeginUpload(ctx context.Context, spec UploadSpec) (*Upload, error) {
 	if err := s.area.sync.Broken(); err != nil {
 		return nil, err
@@ -115,7 +143,10 @@ func (s *Store) BeginUpload(ctx context.Context, spec UploadSpec) (*Upload, erro
 	if _, err := rand.Read(res.key); err != nil {
 		return nil, err
 	}
-	if !spec.Resumable {
+	need := res.charge
+	if spec.Resumable {
+		res.charge = blockSize
+	} else {
 		// A one-request upload gets its kind and id at Commit; until then
 		// it is named by a random id no reader looks for.
 		res.id, res.state = make([]byte, 16), stateWriting
@@ -132,15 +163,24 @@ func (s *Store) BeginUpload(ctx context.Context, spec UploadSpec) (*Upload, erro
 	}
 	res.keys = append(occupancyKeys(false, q.Remote), s.reservationKeys(spec.Sender, res.domain, q.Remote)...)
 	res.ref = s.newRef()
-	if err := s.reserve(ctx, res, q, s.now()); err != nil {
+	if err := s.reserve(ctx, res, q, need, s.now()); err != nil {
 		return nil, err
 	}
-	u := &Upload{s: s, res: res, ref: res.ref, size: spec.Size, exts: res.exts, sender: spec.Sender, meta: spec.Meta, expires: res.expires, resum: spec.Resumable}
+	u := &Upload{s: s, res: res, ref: res.ref, size: spec.Size, exts: res.exts, sender: spec.Sender, domain: res.domain, remote: res.remote, meta: spec.Meta, expires: res.expires, resum: spec.Resumable}
 	if spec.Reserved != nil {
 		spec.Reserved()
 	}
 	if spec.Resumable {
-		if err := s.wtx(ctx, func(w *wtx) error { return w.persist(res) }); err != nil {
+		err := s.wtx(ctx, func(w *wtx) error {
+			if spec.Open > 0 {
+				// Counted by the writer, so requests at once count each other.
+				if n, err := countUploads(ctx, w.tx, spec.Sender); err != nil || n >= spec.Open {
+					return cmp.Or(err, ErrUploads)
+				}
+			}
+			return w.persist(res)
+		})
+		if err != nil {
 			s.releaseMem(res)
 			return nil, err
 		}
@@ -158,6 +198,51 @@ func (s *Store) BeginUpload(ctx context.Context, spec UploadSpec) (*Upload, erro
 		}
 	}
 	return u, nil
+}
+
+// Reserve takes the room for the next n bytes of a resumable upload, in
+// memory, before they are read. It returns a *FullError if the cache or a
+// share cannot take them now; what arrived before stays. Sync or Commit
+// persists what the bytes fill, and Close gives back the rest.
+func (u *Upload) Reserve(ctx context.Context, n int64, q Quota) error {
+	if u.closed || !u.resum || u.res != nil {
+		return errors.New("store: no upload to reserve a part of")
+	}
+	// An upload begun by an earlier version has all of its room.
+	need := roomFor(u.off+n, u.size) - extentsLen(u.exts)
+	if need <= 0 {
+		return nil
+	}
+	res := &memRes{ref: u.ref, part: true, first: len(u.exts), sender: u.sender, domain: u.domain, remote: u.remote, charge: need}
+	res.keys = append(occupancyKeys(false, u.remote), u.s.reservationKeys(u.sender, u.domain, u.remote)...)
+	if err := u.s.reserve(ctx, res, q, need, u.s.now()); err != nil {
+		return err
+	}
+	u.res = res
+	u.exts = append(u.exts[:res.first:res.first], res.exts...)
+	return nil
+}
+
+// fit gives back what the part being written does not fill.
+func (u *Upload) fit() {
+	if u.res == nil || !u.res.part {
+		return
+	}
+	keep := roomFor(u.off, u.size) - extentsLen(u.exts[:u.res.first])
+	u.s.trimMem(u.res, max(keep, 0))
+	u.exts = append(u.exts[:u.res.first:u.res.first], u.res.exts...)
+	if len(u.res.exts) == 0 {
+		u.res = nil
+	}
+}
+
+// dropPart gives back the room of a part that was not persisted.
+func (u *Upload) dropPart() {
+	if u.res != nil && u.res.part {
+		u.exts = u.exts[:u.res.first]
+		u.s.trimMem(u.res, 0)
+		u.res = nil
+	}
 }
 
 // ResumeUpload continues a resumable upload of the sender from what Sync
@@ -202,7 +287,7 @@ func (s *Store) openUpload(ctx context.Context, ref int64, id []byte, sender str
 	var state int
 	u := &Upload{s: s, ref: ref, resum: true}
 	err = tx.StmtContext(ctx, s.rs.uploadOf).QueryRowContext(ctx, ref).
-		Scan(&kind, &address, &gotID, &state, &who, &u.size, &u.written, &u.expires, &key, &meta)
+		Scan(&kind, &address, &gotID, &state, &who, &u.domain, &u.remote, &u.size, &u.written, &u.expires, &key, &meta)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && (kind != KindUpload || address != sender || who != sender ||
 		state != stateUploading || !bytes.Equal(gotID, id))) {
 		return nil, ErrNotFound
@@ -281,10 +366,9 @@ func (s *Store) DropUpload(ctx context.Context, id []byte, sender string) error 
 	})
 }
 
-// UploadsOf counts the resumable uploads a sender holds.
-func (s *Store) UploadsOf(ctx context.Context, sender string) (int, error) {
-	var n int
-	err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE sender = ? AND state = 3`, sender).Scan(&n)
+// countUploads counts the resumable uploads a sender holds.
+func countUploads(ctx context.Context, q rowQuerier, sender string) (n int, err error) {
+	err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE kind = '`+KindUpload+`' AND address = ? AND state = 3`, sender).Scan(&n)
 	return n, err
 }
 
@@ -340,6 +424,9 @@ func (u *Upload) flushChunk() error {
 		return nil
 	}
 	c := u.off / ChunkSize
+	if roomFor(end, u.size) > extentsLen(u.exts) {
+		return errors.New("store: no room reserved for this part")
+	}
 	sealed := u.sl.seal(u.buf, c, end == u.size)
 	if err := writeAtExtents(u.s.area.f, u.exts, sealed, c*u.sl.stride()); err != nil {
 		return fmt.Errorf("store: write cache area: %w", err)
@@ -386,17 +473,25 @@ func (u *Upload) Sync(ctx context.Context) error {
 		return errors.New("store: only a resumable upload is synced")
 	}
 	if u.off == u.written {
+		u.dropPart()
 		return nil
 	}
 	if err := u.MakeDurable(ctx); err != nil {
 		return err
 	}
+	u.fit()
 	err := u.s.wtx(context.WithoutCancel(ctx), func(w *wtx) error {
+		if u.res != nil {
+			if err := w.persist(u.res); err != nil {
+				return err
+			}
+		}
 		_, err := w.tx.ExecContext(w.ctx, `UPDATE items SET written = ? WHERE ref = ? AND state = 3`, u.off, u.ref)
 		return err
 	})
 	if err == nil {
 		u.written = u.off
+		u.res = nil
 	}
 	return err
 }
@@ -413,6 +508,7 @@ func (u *Upload) Close() error {
 	}
 	u.closed = true
 	u.buf = nil
+	u.dropPart()
 	u.s.unclaim(u.ref)
 	return nil
 }
@@ -424,6 +520,7 @@ func (u *Upload) Discard(ctx context.Context) error {
 	}
 	u.closed = true
 	u.buf = nil
+	u.dropPart()
 	if u.res != nil {
 		u.s.releaseMem(u.res)
 		return nil
@@ -652,6 +749,7 @@ func (u *Upload) Finish(ctx context.Context, sum []byte, expires, tags int64) er
 		return u.fail(ctx, errBadSum)
 	}
 	s := u.s
+	u.dropPart()
 	tag := s.repeatTag(u.sender, sum)
 	err := s.wtx(context.WithoutCancel(ctx), func(w *wtx) error {
 		if err := w.uploadDone(u); err != nil {

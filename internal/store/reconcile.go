@@ -214,21 +214,26 @@ func (w *wtx) reconcile() error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	// Every area-backed item must have extents for its whole sealed body.
-	rows, err = w.tx.QueryContext(ctx, `SELECT i.ref, i.size, i.seal, COALESCE(SUM(e.len), 0) FROM items i
+	// Every area-backed item must have extents for its whole sealed body,
+	// an upload for what of it arrived.
+	rows, err = w.tx.QueryContext(ctx, `SELECT i.ref, i.size, i.written, i.state, i.seal, COALESCE(SUM(e.len), 0) FROM items i
 		LEFT JOIN cache_extents e ON e.ref = i.ref
 		WHERE i.state IN (1, 3) AND i.body_key IS NOT NULL GROUP BY i.ref`)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
-		var ref, size, have int64
-		var seal int
-		if err := rows.Scan(&ref, &size, &seal, &have); err != nil {
+		var ref, size, written, have int64
+		var state, seal int
+		if err := rows.Scan(&ref, &size, &written, &state, &seal, &have); err != nil {
 			rows.Close()
 			return err
 		}
-		if (seal != sealV1 && seal != sealV2) || have < sealedLenV(seal, size) {
+		need := sealedLenV(seal, size)
+		if state == stateUploading {
+			need = roomFor(written, size)
+		}
+		if (seal != sealV1 && seal != sealV2) || have < need {
 			bad[ref] = true
 		}
 	}

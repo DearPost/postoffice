@@ -218,7 +218,7 @@ func (r *readerStmts) defs() []stmtDef {
 		// than the blocks it needs (reserve.go).
 		{"freeFitR", &r.freeFit, `SELECT off, len FROM cache_free WHERE len >= ? ORDER BY len, off`},
 		{"freeRunsR", &r.freeRuns, `SELECT off, len FROM cache_free ORDER BY len DESC, off DESC LIMIT ?`},
-		{"uploadOfR", &r.uploadOf, `SELECT kind, address, id, state, sender, size, written, expires, body_key, data FROM items WHERE ref = ?`},
+		{"uploadOfR", &r.uploadOf, `SELECT kind, address, id, state, sender, sender_domain, remote, size, written, expires, body_key, data FROM items WHERE ref = ?`},
 	}
 }
 

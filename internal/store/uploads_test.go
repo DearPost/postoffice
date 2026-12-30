@@ -200,6 +200,7 @@ func TestResumableUpload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mustReserve(t, u, ChunkSize+100)
 	u.Write(it.Data[:ChunkSize+100])
 	if err := u.Sync(ctx); err != nil {
 		t.Fatal(err)
@@ -214,7 +215,7 @@ func TestResumableUpload(t *testing.T) {
 	if _, err := s.ResumeUpload(ctx, id, "mallory@a.test"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("another sender: %v", err)
 	}
-	if n, _ := s.UploadsOf(ctx, it.Sender); n != 1 {
+	if n, _ := countUploads(ctx, s.rdb, it.Sender); n != 1 {
 		t.Fatalf("%d uploads", n)
 	}
 
@@ -229,6 +230,7 @@ func TestResumableUpload(t *testing.T) {
 		t.Fatalf("resumed at %d with %q", u.Offset(), u.Meta())
 	}
 	// A request whose body did not check out is rolled back.
+	mustReserve(t, u, int64(len(it.Data)-ChunkSize))
 	u.Write(it.Data[ChunkSize : 2*ChunkSize])
 	u.Rewind()
 	if u.Offset() != ChunkSize {
@@ -425,6 +427,7 @@ func TestFinishedUploadsRemembered(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		mustReserve(t, u, size)
 		u.Write(randBytes(int(size)))
 		return u, id
 	}

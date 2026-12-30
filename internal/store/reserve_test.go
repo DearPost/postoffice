@@ -66,6 +66,9 @@ func TestPreBodyWorkSkipsWriter(t *testing.T) {
 			if err != nil {
 				return fmt.Errorf("resume: %w", err)
 			}
+			if err := r.Reserve(ctx, ChunkSize, Quota{SenderShare: 1 << 20}); err != nil {
+				return fmt.Errorf("reserve a part: %w", err)
+			}
 			if _, err := r.Write(randBytes(ChunkSize)); err != nil {
 				return err
 			}

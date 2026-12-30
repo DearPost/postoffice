@@ -238,7 +238,6 @@ func TestAckWriterBatches(t *testing.T) {
 // the request's arrival, and a request without a body one step after its
 // headers.
 func TestStepCountsFromBodyEnd(t *testing.T) {
-	timingProbe(t)
 	const step = 150 * time.Millisecond
 	w := newWorldCfg(t, func(c *Config) { c.answerStep = step }, "a.test")
 	a := w.offices["a.test"]
@@ -254,8 +253,11 @@ func TestStepCountsFromBodyEnd(t *testing.T) {
 	conn.Write(body[100:])
 	status, code := answerOn(t, conn)
 	took := time.Since(sent)
-	if status != http.StatusAccepted || took < step || took > step+step/2 {
-		t.Fatalf("answered %d %s %v after the body's end, want one step", status, code, took)
+	if status != http.StatusAccepted {
+		t.Fatalf("answered %d %s", status, code)
+	}
+	if judgeTimes && (took < step || took > step+step/2) {
+		t.Fatalf("answered %v after the body's end, want one step", took)
 	}
 }
 

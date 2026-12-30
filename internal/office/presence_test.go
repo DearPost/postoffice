@@ -3,6 +3,7 @@ package office
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -150,8 +151,7 @@ func TestPickupsInvisibleToSenders(t *testing.T) {
 // Answered at once, the sender sees the device; answered on the step, it
 // does not (section 8.2).
 func TestAnswerTimeHidesPickups(t *testing.T) {
-	timingProbe(t)
-	const hold = 40 * time.Millisecond
+	hold := probeHolds[0]
 	measure := func(step time.Duration) (off, on time.Duration) {
 		w := newWorldCfg(t, func(c *Config) { c.CacheBytes = 256 << 20; c.answerStep = step }, "a.test")
 		ctx := context.Background()
@@ -224,6 +224,9 @@ func TestAnswerTimeHidesPickups(t *testing.T) {
 		return median(offline), median(online)
 	}
 	off, on := measure(-1)
+	if !judgeTimes {
+		return // every letter was taken
+	}
 	t.Logf("answered at once: offline %v, online %v", off, on)
 	// The control: answered at once, the device shows. Under the race
 	// detector the office's own work is slowed so much and so unevenly
@@ -317,7 +320,6 @@ func TestFederationLookupsLimitedPerRegistrableDomain(t *testing.T) {
 // the answer does not wait for the sender's devices to be woken, so that
 // office cannot tell whether the sender is online.
 func TestReturnAnswerHidesSender(t *testing.T) {
-	timingProbe(t)
 	const step = 150 * time.Millisecond
 	w := newWorldCfg(t, func(c *Config) { c.answerStep = step }, "a.test", "b.test")
 	ctx := context.Background()
@@ -389,6 +391,9 @@ func TestReturnAnswerHidesSender(t *testing.T) {
 	if err := <-pushed; err != nil {
 		t.Fatal(err)
 	}
+	if !judgeTimes {
+		return // every notice was taken and reached the device
+	}
 	t.Logf("answered on a step of %v: offline %v, online %v", step, offline, online)
 	if offline < step || online < step || max(online-offline, offline-online) > 15*time.Millisecond {
 		t.Fatalf("answers off the step: offline %v, online %v", offline, online)
@@ -421,18 +426,41 @@ type stepProbe struct {
 
 // probeOpts are the variations of a stepProbe world.
 type probeOpts struct {
-	fed       bool          // b.test as well
-	readDelay time.Duration // a.test reads each chunk of the cache this slowly
+	fed   bool // b.test as well
+	large bool // envelopes of 1 MiB, each chunk read back in probeReadDelay
 }
 
-// probeStep is the step of the probes. Under the race detector every
-// write of the office takes several times longer, so the step is longer
-// too, as the adaptive step makes it on slower storage (section 8.2).
+// judgeTimes says whether the timing probes judge answers by when they come:
+// only with DEARPOST_TIMING set. On a shared machine the scheduler decides
+// such times as much as the office does, and the suites must give the same
+// result however busy the machine is, so the probes are judged on a quiet
+// machine (docs/testing.md, "Timing probes"). Without it they run as many
+// rounds of the same requests, answered at once, and check that every one
+// succeeds: a probe whose requests are refused compares refusals, and
+// says nothing about the recipient.
+var judgeTimes = os.Getenv("DEARPOST_TIMING") != ""
+
+// probeStep is the step of the probes, zero for none unless times are
+// judged. Under the race detector every write of the office takes several
+// times longer, so the step is longer too, as the adaptive step makes it
+// on slower storage (section 8.2).
 var probeStep = func() time.Duration {
-	if raceDetector {
+	switch {
+	case !judgeTimes:
+		return 0
+	case raceDetector:
 		return 500 * time.Millisecond
 	}
 	return 200 * time.Millisecond
+}()
+
+// probeHolds are how long bob's device holds the writer: more and less
+// than an answer may differ by (probeSlack).
+var probeHolds = func() []time.Duration {
+	if !judgeTimes {
+		return []time.Duration{0}
+	}
+	return []time.Duration{40 * time.Millisecond, 5 * time.Millisecond}
 }()
 
 // probeSlack is how far the median of a condition may be from that of the
@@ -447,18 +475,6 @@ var probeSlack = func() time.Duration {
 	return 15 * time.Millisecond
 }()
 
-// timingProbe skips a test that judges answers by when they come, unless
-// DEARPOST_TIMING is set. On a shared machine the scheduler decides such
-// times as much as the office does, and the suites must give the same
-// result however busy the machine is; the probes run on a quiet machine
-// with DEARPOST_TIMING=1 (docs/testing.md, "Timing probes").
-func timingProbe(t *testing.T) {
-	t.Helper()
-	if os.Getenv("DEARPOST_TIMING") == "" {
-		t.Skip("a timing probe: run with DEARPOST_TIMING=1 on a quiet machine")
-	}
-}
-
 func newStepProbe(t *testing.T, hold time.Duration) *stepProbe {
 	return newStepProbeWith(t, hold, probeOpts{})
 }
@@ -470,14 +486,16 @@ func newStepProbeWith(t *testing.T, hold time.Duration, opts probeOpts) *stepPro
 	}
 	w := newWorldCfg(t, func(c *Config) {
 		c.CacheBytes = 256 << 20
-		if opts.readDelay > 0 {
+		if opts.large {
 			// Up to three times the rounds of four conditions, of
 			// envelopes of 1 MiB that stay (align_test.go).
 			c.CacheBytes = 512 << 20
 		}
 		if c.Domains[0] == "a.test" {
-			c.answerStep = probeStep
-			c.chunkDelay = opts.readDelay
+			c.answerStep = cmp.Or(probeStep, -1)
+			if opts.large {
+				c.chunkDelay = probeReadDelay
+			}
 			c.SenderShare, c.DomainShare = 1, 1 // large envelopes, many rounds
 		}
 	}, domains...)
@@ -490,11 +508,27 @@ func newStepProbeWith(t *testing.T, hold time.Duration, opts probeOpts) *stepPro
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	p := &stepProbe{t: t, w: w, a: a, mallory: w.user("mallory@a.test"), bob: w.user("bob@a.test"), db: db, hold: hold, hc: &http.Client{}, canary: startCanary(t)}
+	liftClaimLimits(a.Office)
+	p := &stepProbe{t: t, w: w, a: a, mallory: w.user("mallory@a.test"), bob: w.user("bob@a.test"), db: db, hold: hold, hc: &http.Client{}}
+	if judgeTimes {
+		p.canary = startCanary(t)
+	}
 	if opts.fed {
 		p.fedWorld()
 	}
 	return p
+}
+
+// liftClaimLimits lets the probes claim prekeys in every round: without
+// the wait after claims that no letter follows, and with a one-time prekey
+// asked for each time (section 13.5). Past its share of those a claim gets
+// the last-resort prekey, which is read without the writer, and the time
+// of such a claim would show nothing.
+func liftClaimLimits(o *Office) {
+	o.ab.claims = newClaimGuard(1 << 20)
+	o.ab.strangerClaims = newLimiter(1e6, 10000)
+	o.ab.domainShares = newLimiter(1e6, 10000)
+	o.ab.writerShares = newLimiter(1e6, 10000)
 }
 
 // canaryCalm is the longest a canary write may take for a round to count.
@@ -638,18 +672,39 @@ func (p *stepProbe) signed(method, path string, in any) *http.Request {
 	return req
 }
 
-// timed sends a request and returns how long its answer took and its
-// status.
-func (p *stepProbe) timed(req *http.Request) (time.Duration, int) {
+// timed sends a request, checks the status of its answer and returns how
+// long it took.
+func (p *stepProbe) timed(req *http.Request, want int) time.Duration {
 	start := time.Now()
 	resp, err := p.hc.Do(req)
 	if err != nil {
 		p.t.Error(err)
-		return 0, 0
+		return 0
 	}
-	io.Copy(io.Discard, resp.Body)
+	data, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	return time.Since(start), resp.StatusCode
+	took := time.Since(start)
+	if resp.StatusCode != want {
+		var e dearpost.ErrorResponse
+		dearpost.Unmarshal(data, &e)
+		p.t.Errorf("%s %s answered %d %s, want %d", req.Method, req.URL.Path, resp.StatusCode, e.Error, want)
+	}
+	return took
+}
+
+// pause waits for d where only the times of a round depend on it.
+func (p *stepProbe) pause(d time.Duration) {
+	if judgeTimes {
+		time.Sleep(d)
+	}
+}
+
+// settle waits for a letter to bob and for bob's device to take it.
+func (p *stepProbe) settle(letter <-chan error) {
+	if err := <-letter; err != nil {
+		p.t.Fatal(err)
+	}
+	p.pause(150 * time.Millisecond)
 }
 
 // probeConditions runs rounds of a probe while bob's device is offline
@@ -658,7 +713,9 @@ func (p *stepProbe) timed(req *http.Request) (time.Duration, int) {
 // after the time a round measures from (the end of a body, or of a wait
 // the sender chose), none a step later than the median of the first
 // condition, and the medians agree. A round during which the disk canary
-// stalled is run again, up to three times as many rounds as count.
+// stalled is run again, up to three times as many rounds as count. A round
+// fails the test itself if a request of it did not succeed. Without
+// judgeTimes that is all that is checked.
 //
 // Under the race detector, answers a step late are logged but allowed:
 // the detector slows the office's code many times over and unevenly, and
@@ -671,6 +728,12 @@ func (p *stepProbe) probeConditions(name string, rounds int, round func() []time
 	round() // warm up
 	results := map[string][]time.Duration{}
 	run := func(cond string) {
+		if !judgeTimes {
+			for range rounds {
+				round()
+			}
+			return
+		}
 		stalled := 0
 		for done := 0; done < rounds; {
 			p.canary.take()
@@ -699,6 +762,9 @@ func (p *stepProbe) probeConditions(name string, rounds int, round func() []time
 	off = p.online()
 	run("online, blocked")
 	off()
+	if !judgeTimes {
+		return
+	}
 	median := func(ds []time.Duration) time.Duration {
 		s := slices.Clone(ds)
 		slices.Sort(s)
@@ -733,8 +799,7 @@ func (p *stepProbe) probeConditions(name string, rounds int, round func() []time
 // counts from the end of the body, so the answer comes one step after it
 // in every case (section 8.2).
 func TestStepPhaseHidesRecipient(t *testing.T) {
-	timingProbe(t)
-	for _, hold := range []time.Duration{40 * time.Millisecond, 5 * time.Millisecond} {
+	for _, hold := range probeHolds {
 		t.Run(hold.String(), func(t *testing.T) {
 			p := newStepProbe(t, hold)
 			ctx := context.Background()
@@ -763,13 +828,28 @@ func TestStepPhaseHidesRecipient(t *testing.T) {
 				if status != http.StatusAccepted {
 					t.Fatalf("envelope answered %d %s", status, code)
 				}
-				if err := <-aDone; err != nil {
-					t.Fatal(err)
-				}
-				time.Sleep(100 * time.Millisecond) // the device takes both
+				p.settle(aDone)
 				return []time.Duration{took}
 			})
 		})
+	}
+}
+
+// writerRequest is a request that takes the writer, and the status of its
+// answer when it succeeds.
+type writerRequest struct {
+	*http.Request
+	want int
+}
+
+// writerRequests are requests of mallory's device that take the writer.
+func (p *stepProbe) writerRequests() []writerRequest {
+	return []writerRequest{
+		{p.signed(http.MethodDelete, "/v0/uploads/"+dearpost.B64(dearpost.RandomBytes(16)), nil), http.StatusNotFound},
+		{p.signed(http.MethodPost, "/v0/inbox/ack", dearpost.AckRequest{Acks: []dearpost.Ack{{Kind: dearpost.ItemEnvelope, ID: dearpost.RandomBytes(16)}}}), http.StatusNoContent},
+		{p.signed(http.MethodPost, "/v0/blocks", dearpost.BlockRequest{Address: "spam@far.test"}), http.StatusNoContent},
+		{p.signed(http.MethodPost, "/v0/push/remove", nil), http.StatusNoContent},
+		{p.signed(http.MethodPost, "/v0/address/bob@a.test/prekeys", nil), http.StatusOK},
 	}
 }
 
@@ -779,33 +859,19 @@ func TestStepPhaseHidesRecipient(t *testing.T) {
 // prekeys) would otherwise show, in how long they take right after a
 // letter to bob, whether bob's device took it (section 8.2).
 func TestWriterRoutesHideRecipient(t *testing.T) {
-	timingProbe(t)
-	for _, hold := range []time.Duration{40 * time.Millisecond, 5 * time.Millisecond} {
+	for _, hold := range probeHolds {
 		t.Run(hold.String(), func(t *testing.T) {
 			p := newStepProbe(t, hold)
 			ctx := context.Background()
 			p.probeConditions("writer routes", 20, func() []time.Duration {
-				reqs := []*http.Request{
-					p.signed(http.MethodDelete, "/v0/uploads/"+dearpost.B64(dearpost.RandomBytes(16)), nil),
-					p.signed(http.MethodPost, "/v0/inbox/ack", dearpost.AckRequest{Acks: []dearpost.Ack{{Kind: dearpost.ItemEnvelope, ID: dearpost.RandomBytes(16)}}}),
-					p.signed(http.MethodPost, "/v0/blocks", dearpost.BlockRequest{Address: "spam@far.test"}),
-					p.signed(http.MethodPost, "/v0/push/remove", nil),
-					p.signed(http.MethodPost, "/v0/address/bob@a.test/prekeys", nil),
-				}
-				want := []int{http.StatusNotFound, http.StatusNoContent, http.StatusNoContent, http.StatusNoContent, http.StatusOK}
+				reqs := p.writerRequests()
 				posted := make(chan error, 1)
 				go func() { posted <- p.mallory.Post(ctx, fakeEnvelope("bob@a.test", 2000)) }()
-				time.Sleep(20 * time.Millisecond) // the letter is being stored
+				p.pause(20 * time.Millisecond) // the letter is being stored
 				ds := make([]time.Duration, len(reqs)+1)
 				var wg sync.WaitGroup
 				for i, req := range reqs {
-					wg.Go(func() {
-						d, status := p.timed(req)
-						if status != want[i] {
-							t.Errorf("%s %s answered %d", req.Method, req.URL.Path, status)
-						}
-						ds[i] = d
-					})
+					wg.Go(func() { ds[i] = p.timed(req.Request, req.want) })
 				}
 				wg.Go(func() {
 					start := time.Now()
@@ -815,12 +881,57 @@ func TestWriterRoutesHideRecipient(t *testing.T) {
 					ds[len(reqs)] = time.Since(start)
 				})
 				wg.Wait()
-				if err := <-posted; err != nil {
-					t.Fatal(err)
+				if t.Failed() {
+					t.FailNow() // a refusal says nothing about the recipient
 				}
-				time.Sleep(100 * time.Millisecond) // the device takes the letter
+				p.settle(posted)
 				return ds
 			})
 		})
+	}
+}
+
+// The requests of the probes do take the writer: while something else
+// holds it none of them is answered. A probe of a request that does not
+// would pass whatever the office did.
+func TestProbedRequestsTakeWriter(t *testing.T) {
+	p := newStepProbeWith(t, 0, probeOpts{fed: true})
+	ctx := context.Background()
+	// Past any share of bob's one-time prekeys.
+	for range 2 * (writerShareBurst + domainShareBurst + strangerBurst) {
+		p.timed(p.signed(http.MethodPost, "/v0/address/bob@a.test/prekeys", nil), http.StatusOK)
+		p.claimFromB(t)
+	}
+	reqs := map[string]func(){
+		"a claim of b.test": func() { p.claimFromB(t) },
+		"new prekeys": func() {
+			if _, err := p.mallory.UploadPrekeys(ctx, 1, false); err != nil {
+				t.Error(err)
+			}
+		},
+	}
+	for _, req := range p.writerRequests() {
+		reqs[req.Method+" "+req.URL.Path] = func() { p.timed(req.Request, req.want) }
+	}
+	conn, err := p.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for what, send := range reqs {
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); send() }()
+		select {
+		case <-done:
+			t.Errorf("%s was answered while the writer was held", what)
+		case <-time.After(probeStep + 50*time.Millisecond):
+		}
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			t.Fatal(err)
+		}
+		<-done
 	}
 }

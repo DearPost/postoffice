@@ -44,6 +44,12 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	dns, err := noNames()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "DNS for the tests:", err)
+		os.Exit(1)
+	}
+	net.DefaultResolver = dns
 	os.Exit(m.Run())
 }
 

@@ -6,6 +6,7 @@ This page takes an operator from a first start to a post office that people can 
 - [Pointing a domain at the office](#pointing-a-domain-at-the-office)
 - [Clock](#clock)
 - [Behind a reverse proxy](#behind-a-reverse-proxy)
+  - [A socket for the proxy](#a-socket-for-the-proxy)
   - [nginx](#nginx)
   - [Apache](#apache)
   - [Other proxies](#other-proxies)
@@ -48,9 +49,25 @@ With it, on connections from that address only, the client is the last `X-Forwar
 
 When the office runs in Docker with its port published on loopback (`-p 127.0.0.1:8080:8080`), it sees the proxy's connections coming from the gateway of its Docker network ([Docker](#docker)).
 
+### A socket for the proxy
+
+A proxy on the same host can reach the office on a unix socket instead of a port:
+
+```bash
+install -d -o OFFICE-USER -g www-data -m 2750 /var/lib/dearpost-proxy
+postoffice ... -listen 127.0.0.1:8080 -trusted-proxy 127.0.0.1 -proxy-listen unix:/var/lib/dearpost-proxy/office.sock
+```
+
+It saves the memory and the work of a network connection between the two for every open app, above all with Docker, whose published ports pass everything through one more program.
+
+- Whoever can open the socket is the trusted proxy: the client is the last `X-Forwarded-For` entry, as on a connection from `-trusted-proxy`. So give it a directory of its own that only the office's user and the proxy's group can enter. The office makes the socket for its user and the directory's group (mode 0660; the `2` in `2750` hands the group on).
+- Requests without a usable `X-Forwarded-For` all count as one network, so a proxy that does not send it makes all clients share one limit.
+- Keep the directory out of `/run`, which is empty after a restart of the host.
+- The office replaces a socket that a crash left behind and removes its own when it stops. If it cannot open the socket, it logs an error and serves on `-listen` only, so let the proxy know both, as the example below does, and keep `-trusted-proxy`.
+
 ### nginx
 
-nginx is the better choice: every open app holds a connection, and nginx needs far less for each than Apache ([How many open apps](#how-many-open-apps)). With the office listening on loopback (`-listen 127.0.0.1:8080 -trusted-proxy 127.0.0.1`), nginx 1.25.1 or later:
+nginx is the better choice: every open app holds a connection, and nginx needs far less for each than Apache ([How many open apps](#how-many-open-apps)). With the office listening on loopback and on a socket (`-listen 127.0.0.1:8080 -trusted-proxy 127.0.0.1 -proxy-listen unix:/var/lib/dearpost-proxy/office.sock`), nginx 1.25.1 or later:
 
 ```nginx
 worker_rlimit_nofile 65536;
@@ -68,13 +85,23 @@ http {
         ~*^websocket$ upgrade;
     }
 
+    # The office: its socket, and its port when the socket takes nothing.
+    # max_fails=0 because nginx would otherwise leave both alone for 10
+    # seconds after the office restarted.
+    upstream office {
+        server unix:/var/lib/dearpost-proxy/office.sock max_fails=0;
+        server 127.0.0.1:8080 backup max_fails=0;
+    }
+
     server {
         listen 443 ssl;
         listen [::]:443 ssl;
         http2 on;
         server_name post.example.org;
         # ssl_certificate and ssl_certificate_key as for any site
-        large_client_header_buffers 4 16k;
+        # The longest header line of the protocol is about 5.5 KB. An open app
+        # keeps these buffers for as long as its stream lasts.
+        large_client_header_buffers 4 8k;
 
         proxy_http_version 1.1;
         proxy_set_header Host $host;
@@ -86,15 +113,17 @@ http {
         proxy_request_buffering off;
         proxy_buffering off;
 
-        location /.well-known/dearpost { proxy_pass http://127.0.0.1:8080; }
+        location /.well-known/dearpost { proxy_pass http://office; }
         location /v0/ {
-            proxy_pass http://127.0.0.1:8080;
+            proxy_pass http://office;
             client_max_body_size 34m;   # envelopes up to 32 MiB with their framing
             proxy_read_timeout 300s;
         }
         location = /v0/stream {
-            proxy_pass http://127.0.0.1:8080;
-            proxy_buffer_size 8k;
+            proxy_pass http://office;
+            proxy_buffer_size 4k;       # two of these for every open app
+            proxy_buffers 2 4k;
+            proxy_busy_buffers_size 4k;
             proxy_read_timeout 120s;    # the office pings every 45 seconds
         }
     }
@@ -103,6 +132,7 @@ http {
 
 - `proxy_pass_header Date` keeps the time of the office, which apps correct their clocks by.
 - An open app takes two connections of nginx, one from the app and one to the office, so each worker carries half of `worker_connections`.
+- Without a socket, leave its line and the word `backup` out of `upstream office`.
 
 ### Apache
 
@@ -150,7 +180,7 @@ Any other proxy is set up the same way:
 
 An app holds one stream to the office while it is open: on a phone for minutes, on a computer all day. Around delivery hours many are open at once, so this number, and not the number of people, is what a small server runs out of first.
 
-- With nginx in front, count 160 KB of memory for each open app: about 100 KB in nginx and the kernel, about 55 KB in the office. 500 MB of free memory carry about 3,000.
+- With nginx in front, set up as above and on the office's socket, count 95 KB of memory for each open app: about 70 KB in nginx and the kernel, about 20 KB in the office. 500 MB of free memory carry about 5,000. Through a port that Docker publishes it is about 60 KB more.
 - Apache gives a thread or a process to every stream. With its usual limits, 150 with `mpm_event` and fewer with `mpm_prefork`, it stops answering anybody once that many apps are open.
 
 `dearpost_streams_open` in the [metrics](operations.md#metrics) says how many are open now. Put the number your server is meant to carry into `limits.streams` of the [watcher](watch.md), and it writes at 70 %.
@@ -175,6 +205,14 @@ docker run -v dearpost-push:/var/lib/dearpost-push -v ./secrets:/secrets:ro -v .
 ```
 
 Both ports are published on the loopback address only, for a reverse proxy on the same host; clients must not reach the office or the gateway around the proxy. A container sees the proxy's requests coming from the gateway address of its Docker network, 172.17.0.1 on the default bridge, which `-trusted-proxy` names; with `--network host` it is 127.0.0.1.
+
+For nginx on the same host, give the office a [socket](#a-socket-for-the-proxy) too, so that open apps do not go through the published port. The office runs as user 65532 in the image:
+
+```bash
+install -d -o 65532 -g www-data -m 2750 /var/lib/dearpost-proxy
+docker run -v dearpost:/var/lib/dearpost -v /var/lib/dearpost-proxy:/proxy -p 127.0.0.1:8080:8080 dearpost/postoffice \
+  -domains example.org -api https://post.example.org -trusted-proxy 172.17.0.1 -proxy-listen unix:/proxy/office.sock -registration closed
+```
 
 The office's data lives in the named volume `dearpost`; back up what [Data, backups, upgrades and restores](data.md#the-data-directory) lists. The gateway's secrets live in the named volume `dearpost-push`; back it up. The gateway image declares no anonymous volume, so a container started without the volume fails at once instead of running with keys that vanish with it.
 

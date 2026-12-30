@@ -61,6 +61,7 @@ The office resists abuse as PROTOCOL.md section 13 describes:
 - budgets per remote sender and domain;
 - reports proven by report tags and passed to the sender's office;
 - growing delays for prekey claims without a letter;
+- a share of each device's one-time prekeys for people its owner did not write to, so that nobody can empty its stock ([What a sender can still learn](envelopes.md#what-a-sender-can-still-learn));
 - limits on lookups of missing addresses;
 - blocks, rate limits that people never reach, reserved names and look-alikes of them ([Reserved names](reserved-names.md)), and names never reused.
 

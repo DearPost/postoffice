@@ -9,7 +9,7 @@ This repository also has the push gateway, a separate program that wakes devices
 ## What it does
 
 - Serves addresses on one or more domains, with signed address records and device certificates.
-- Keeps one-time prekeys for forward secrecy: each is handed out once and deleted; a device that has run out is reached through its last-resort prekey until it uploads new ones.
+- Keeps one-time prekeys for forward secrecy: each is handed out once and deleted; a device that has run out is asked for more and reached through its last-resort prekey until it uploads them.
 - Holds sealed envelopes in a cache of fixed size, with a share of it per sender and per other post office, and sends the sender a return notice for an envelope nobody picked up in 7 days.
 - Exchanges letters with other post offices, with requests signed by the domain key.
 - Puts every version of every address record into a public key transparency log, and can witness the logs of other post offices.

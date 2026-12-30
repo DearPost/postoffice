@@ -407,8 +407,9 @@ func TestKTLookups(t *testing.T) {
 		t.Fatalf("seen heads: %v", err)
 	}
 
-	// At most 4 versions of one address wait for the tree.
-	for i := 0; i < 4; i++ {
+	// So many versions of one address wait for the tree that one place is
+	// left, for a revocation.
+	for range kt.MaxPendingChanges {
 		addDevice(t, alice, w.clk.Now())
 	}
 	d, _ := dearpost.NewDevice(alice.Device.Address, alice.Device.Identity, w.clk.Now())
@@ -418,16 +419,21 @@ func TestKTLookups(t *testing.T) {
 	}
 	next, _ := dearpost.NewRecord(alice.Device.Identity, rec.Address, rec.Version+1, append(rec.Devices, d.Cert), nil)
 	if err := alice.UpdateRecord(ctx, next); !client.IsCode(err, dearpost.ErrCodeRateLimited) {
-		t.Fatalf("fifth waiting version: %v", err)
+		t.Fatalf("another device with %d versions waiting: %v", kt.MaxPendingChanges, err)
+	}
+	last := rec.Devices[len(rec.Devices)-1].DeviceID
+	next, _ = dearpost.NewRecord(alice.Device.Identity, rec.Address, rec.Version+1, rec.Devices, [][]byte{last})
+	if err := alice.UpdateRecord(ctx, next); err != nil {
+		t.Fatalf("a revocation with %d versions waiting: %v", kt.MaxPendingChanges, err)
 	}
 	// They enter one per epoch, and a lookup during that time verifies.
-	for i := 0; i < 4; i++ {
+	for i := range kt.MaxPendingVersions {
 		w.epoch("a.test")
 		if _, err := bob.Lookup(ctx, "alice@a.test"); err != nil {
 			t.Fatalf("draining epoch %d: %v", i, err)
 		}
 	}
-	if a, _ := bob.KT.Anchor("alice@a.test"); a.Promise != nil || a.Version != 8 {
+	if a, _ := bob.KT.Anchor("alice@a.test"); a.Promise != nil || a.Version != 4+kt.MaxPendingVersions {
 		t.Fatalf("anchor after draining %+v", a)
 	}
 }

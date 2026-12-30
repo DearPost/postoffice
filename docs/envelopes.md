@@ -71,25 +71,26 @@ Devices' acknowledgements are written in batches, so a device that is online tak
 What a sender can still learn about a recipient is coarse and known:
 
 - Several senders together that keep the whole cache, or the part for other post offices, exactly full see at each full hour whether letters left during the hour before, because the space letters leave counts as free again only then. On a small office with little other traffic, that tells them to the hour when a recipient they alone wrote to picked up, or that it blocks them. A larger cache makes this costlier ([Sizing the cache](#sizing-the-cache)).
+- A letter of a blocked sender never comes back, while others do when no device of the recipient connected for 7 days. Somebody with a second address can learn of a block that way, from a person who was away with all devices for that whole week.
 - A requester that claims a device's one-time prekeys faster than they last gets the device's last-resort prekey once they are spent, and one-time prekeys again once the device has connected and refilled them, so it learns when the device was online last. A device keeps about 10, and those its owner did not write to get 5 of them: together 3 an hour and 12 at once, one post office 1 an hour and 4 at once, one writer here 1 an hour and 2 at once. So another post office sees this about once in 5 hours, several together once in about 2.
 
-Both come from the protocol's design (fixed shares with hourly credit, and one-time prekeys for forward secrecy), not from timing. The answer step itself shows only the load of the whole office: it follows everyone's writes over an hour and changes at most once an hour.
+All three come from the protocol's design (fixed shares with hourly credit, blocks without a word, and one-time prekeys for forward secrecy), not from timing. The answer step itself shows only the load of the whole office: it follows everyone's writes over an hour and changes at most once an hour.
 
 ## Large letters and slow links
 
-Uploads can be resumed after a broken connection, and large envelopes are downloaded in ranges, so a 20 MiB letter gets through a 64 kbit/s link that breaks.
+Uploads can be resumed after a broken connection, and large envelopes are downloaded in ranges, so a 20 MiB letter gets through a 64 kbit/s link that breaks. An upload takes room in the cache part by part, as it arrives ([Letters, uploads and acknowledgements](limits.md#letters-uploads-and-acknowledgements)).
 
 Stream messages go out in fragments of 2 KiB to devices that offer the `dearpost.1` WebSocket subprotocol, so their pings are answered on a slow link; other devices get each message in one frame. Envelopes over 64 KiB are listed on the stream and fetched in ranges.
 
 ## Returns
 
-An envelope nobody picked up in 7 days is deleted, and the sender gets a notice with only the envelope id. The notice is queued in the same transaction that deletes the envelope and retried for 7 days, so a restart or an unreachable post office never loses it. Notices from other post offices are kept apart from the envelope cache, so a full cache still takes them.
+An envelope nobody picked up in 7 days is deleted, and the sender gets a notice with only the envelope id. The notice is queued in the same transaction that deletes the envelope and retried for 7 days, so a restart or an unreachable post office never loses it. Notices from other post offices are kept apart from the envelope cache, so a full cache still takes them. One other post office can leave 1000 of them for a person at once.
 
 ## Sizing the cache
 
 Make the cache (`-cache`) about 4 times what your busiest peer post office sends you in a week. A share counts every letter for its 7 days, even one picked up at once, so one other post office may send 1/4 of the cache per week; a smaller cache slows down a busy peer whose letters are read at once. The space letters leave counts as free again at the next full hour, so leave about an hour of all inbound traffic on top.
 
-The share flags (`-sender-share`, `-domain-share`, `-remote-share`) stay as they are unless you know your peers. A large cache also makes the one remaining signal costly: a group of senders that keeps a quiet office's cache full learns, to the hour, when letters leave it (PROTOCOL.md, section 13.4).
+The share flags (`-sender-share`, `-domain-share`, `-remote-share`) stay as they are unless you know your peers. A large cache also makes one of the remaining signals costly: a group of senders that keeps a quiet office's cache full learns, to the hour, when letters leave it (PROTOCOL.md, section 13.4).
 
 ### Metrics
 

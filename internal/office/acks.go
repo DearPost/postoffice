@@ -3,6 +3,7 @@ package office
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,11 +20,22 @@ import (
 // goroutine writes them: it takes what is waiting, waits up to ackLinger
 // for more, and writes up to maxAckBatch of them in one transaction. A
 // burst of acknowledgements takes the writer once.
+//
+// The devices take turns: a transaction takes ackShare of each request
+// before it takes more of any, and those it did not reach come first in the
+// next. A device has at most acksPerDevice requests waiting, besides those
+// of its stream. So however much one device sends, the others wait for one
+// or two transactions, not for all of it.
 
 const (
 	ackLinger   = 10 * time.Millisecond // how long a batch waits for more
 	maxAckBatch = 256                   // acknowledgements in one transaction
 	ackQueue    = 1024                  // requests waiting for the writer goroutine
+	ackShare    = 16                    // acknowledgements of one request before the next one's turn
+	// acksPerDevice is how many requests of a device wait at once. An app
+	// sends one after another; a second one waits if the first one's answer
+	// was lost on the way.
+	acksPerDevice = 2
 	// streamAcks bounds the acknowledgements of one stream waiting to be
 	// written; past it the stream reads no more until they are.
 	streamAcks = 64
@@ -72,18 +84,18 @@ func (a *ackWriter) submit(ctx context.Context, req *ackReq) error {
 	}
 }
 
-// write writes acknowledgements and waits until they are written.
+// write writes acknowledgements and waits until they are written, also if
+// the client left meanwhile: its request holds their memory and its place in
+// the queue until then.
 func (a *ackWriter) write(ctx context.Context, acks []store.AckRef) error {
+	if len(acks) == 0 {
+		return nil
+	}
 	done := make(chan error, 1)
 	if err := a.submit(ctx, &ackReq{acks: acks, done: func(err error) { done <- err }}); err != nil {
 		return err
 	}
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return <-done
 }
 
 // close writes what is queued and stops.
@@ -101,73 +113,100 @@ func (a *ackWriter) run() {
 	defer a.wg.Done()
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
+	var waiting []*ackReq
 	for {
-		first, ok := <-a.in
-		if !ok {
-			return
+		idle := len(waiting) == 0
+		if idle {
+			first, ok := <-a.in
+			if !ok {
+				return
+			}
+			waiting = append(waiting, first)
+			timer.Reset(a.linger)
 		}
-		batch, n := []*ackReq{first}, len(first.acks)
-		timer.Reset(a.linger)
 	gather:
-		for n < maxAckBatch {
+		for len(waiting) < maxAckBatch {
+			var r *ackReq
+			ok := true
 			select {
-			case r, ok := <-a.in:
-				if !ok {
+			case r, ok = <-a.in:
+			default:
+				if !idle || ackCount(waiting) >= maxAckBatch {
 					break gather
 				}
-				batch = append(batch, r)
-				n += len(r.acks)
-			case <-timer.C:
-				break gather
+				select {
+				case r, ok = <-a.in:
+				case <-timer.C:
+					break gather
+				}
 			}
+			if !ok {
+				break gather // closed; what waits is written first
+			}
+			waiting = append(waiting, r)
 		}
 		timer.Stop()
-		a.flush(batch)
+		waiting = a.flush(waiting)
 	}
 }
 
-// flush writes a batch, in transactions of at most maxAckBatch, and gives
-// every request its result.
-func (a *ackWriter) flush(batch []*ackReq) {
-	ctx := context.Background()
-	errs := make([]error, len(batch))
+func ackCount(reqs []*ackReq) (n int) {
+	for _, r := range reqs {
+		n += len(r.acks)
+	}
+	return n
+}
+
+// flush writes one transaction of at most maxAckBatch acknowledgements,
+// ackShare of each request in turn, and gives the requests that are done
+// their result. It returns the others: first those it did not reach.
+func (a *ackWriter) flush(reqs []*ackReq) []*ackReq {
 	var refs []store.AckRef
-	var in []int // the requests with acknowledgements in refs
-	commit := func() {
-		if len(refs) == 0 {
-			return
+	taken := make([]int, len(reqs))
+	for more := true; more && len(refs) < maxAckBatch; {
+		more = false
+		for i, r := range reqs {
+			k := min(len(r.acks)-taken[i], ackShare, maxAckBatch-len(refs))
+			refs = append(refs, r.acks[taken[i]:taken[i]+k]...)
+			taken[i] += k
+			more = more || taken[i] < len(r.acks)
 		}
-		err := a.st.AckMany(ctx, refs)
+	}
+	var err error
+	if len(refs) > 0 {
+		err = a.st.AckMany(context.Background(), refs)
 		a.batches.Add(1)
-		for _, i := range in {
-			errs[i] = errors.Join(errs[i], err)
-		}
-		refs, in = refs[:0], in[:0]
 	}
-	for i, r := range batch {
-		for acks := r.acks; len(acks) > 0; {
-			k := min(len(acks), maxAckBatch-len(refs))
-			refs = append(refs, acks[:k]...)
-			acks = acks[k:]
-			if len(in) == 0 || in[len(in)-1] != i {
-				in = append(in, i)
-			}
-			if len(refs) == maxAckBatch {
-				commit()
-			}
+	var rest, begun []*ackReq
+	for i, r := range reqs {
+		switch {
+		case taken[i] == len(r.acks):
+			r.done(err)
+		case taken[i] == 0:
+			rest = append(rest, r)
+		case err != nil:
+			r.done(err)
+		default:
+			r.acks = r.acks[taken[i]:]
+			begun = append(begun, r)
 		}
 	}
-	commit()
-	for i, r := range batch {
-		r.done(errs[i])
-	}
+	return append(rest, begun...)
 }
 
-// ackRefs turns a device's acknowledgements into the store's.
+// ackRefs turns a device's acknowledgements into the store's, without those
+// that can name no item: of a kind there is none of, or with an id of
+// another length than every item has.
 func ackRefs(deviceID []byte, acks []dearpost.Ack) []store.AckRef {
-	refs := make([]store.AckRef, len(acks))
-	for i, k := range acks {
-		refs[i] = store.AckRef{Kind: k.Kind, ID: k.ID, Device: deviceID}
+	var refs []store.AckRef
+	for _, k := range acks {
+		if len(k.ID) == dearpost.EnvelopeIDSize && slices.Contains(itemKinds, k.Kind) {
+			refs = append(refs, store.AckRef{Kind: k.Kind, ID: k.ID, Device: deviceID})
+		}
 	}
 	return refs
 }
+
+// itemKinds are the kinds of items an inbox holds (PROTOCOL.md, section
+// 9.6).
+var itemKinds = []string{store.KindEnvelope, store.KindReturn, store.KindRebind, store.KindDevice, store.KindDomain, store.KindAddress}

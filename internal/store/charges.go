@@ -189,6 +189,16 @@ func (w *wtx) addUsage(keys []string, n int64) error {
 	return nil
 }
 
+// growUsage adds bytes to an item that the counters hold already.
+func (w *wtx) growUsage(keys []string, n int64) error {
+	for _, k := range keys {
+		if _, err := w.tx.ExecContext(w.ctx, `UPDATE cache_usage SET bytes = bytes + ? WHERE key = ?`, n, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (w *wtx) subUsage(keys []string, n int64) error {
 	for _, k := range keys {
 		if _, err := w.exec(w.s.ws.usageSub, n, k); err != nil {

@@ -23,7 +23,8 @@ import (
 // database through the read pool and keeps its reservation in memory. The
 // writer transaction that commits the upload persists it first; a
 // resumable upload is persisted by its own transaction at once, after the
-// request that creates it has been read. ResumeUpload only reads.
+// request that creates it has been read, and each part of it with the
+// transaction that records the part. ResumeUpload and Reserve only read.
 //
 // A reservation in memory holds:
 //   - its extents, which the free index still lists as free: every
@@ -59,6 +60,10 @@ type memRes struct {
 	size, expires        int64
 	state                int
 	remote               bool
+	// part: more room for an upload that has a row, whose extents follow
+	// the first ones it has.
+	part  bool
+	first int
 }
 
 // reservations is what the uploads in memory hold.
@@ -120,6 +125,32 @@ func (r *reservations) take(res *memRes) {
 		r.use[k] += res.charge
 	}
 	r.writing[res.ref] = struct{}{}
+}
+
+// trimMem keeps the first keep bytes of the part of an upload that no
+// transaction has persisted, and frees the rest.
+func (s *Store) trimMem(res *memRes, keep int64) {
+	s.res.mu.Lock()
+	defer s.res.mu.Unlock()
+	s.res.drop(res)
+	if res.charge <= keep {
+		s.res.take(res)
+		return
+	}
+	res.charge = keep
+	var kept []extent
+	for _, e := range res.exts {
+		if keep == 0 {
+			break
+		}
+		e.len = min(e.len, keep)
+		kept = append(kept, e)
+		keep -= e.len
+	}
+	res.exts = kept
+	if len(kept) > 0 {
+		s.res.take(res)
+	}
 }
 
 // drop takes a reservation out of memory, but not out of writing. Under
@@ -198,12 +229,14 @@ func (s *Store) snapshot(ctx context.Context, fn func(q *rsnap) error) error {
 
 // ----- reserving -----
 
-// reserve checks res against the quota and takes its extents, in memory.
-// It returns a *FullError when the cache or a share cannot take it now.
-func (s *Store) reserve(ctx context.Context, res *memRes, q Quota, now time.Time) error {
+// reserve checks need bytes against the quota and takes the extents for
+// the charge of res, in memory: all of need, or the first block of a
+// resumable upload that begins. It returns a *FullError when the cache or a
+// share cannot take them now.
+func (s *Store) reserve(ctx context.Context, res *memRes, q Quota, need int64, now time.Time) error {
 	return s.snapshot(ctx, func(snap *rsnap) error {
 		if !q.Exempt {
-			if err := s.checkQuota(snap, q, res.sender, res.domain, res.charge, now); err != nil {
+			if err := s.checkQuota(snap, q, res.sender, res.domain, need, now); err != nil {
 				return err
 			}
 		}
@@ -327,7 +360,8 @@ func (s *Store) releaseMem(res *memRes) {
 // persist writes a reservation in memory into the database in w: its row
 // (state writing, or uploading for a resumable upload), its extents, cut
 // out of the free index, and its usage counters. It leaves memory once w
-// commits; if w does not commit, it stays in memory as it was.
+// commits; if w does not commit, it stays in memory as it was. A part adds
+// its extents and its charge to the row its upload has.
 func (w *wtx) persist(res *memRes) error {
 	s := w.s
 	for _, e := range res.exts {
@@ -335,18 +369,26 @@ func (w *wtx) persist(res *memRes) error {
 			return err
 		}
 	}
-	if _, err := w.exec(s.ws.itemInsert, res.kind, res.id, res.sender, res.sender, res.domain, res.size, res.charge, res.expires, res.meta, res.key, res.ref, 0, res.state, sealV2, res.remote, 0, 0); err != nil {
+	if res.part {
+		if _, err := w.tx.ExecContext(w.ctx, `UPDATE items SET charge = charge + ? WHERE ref = ? AND state = 3`, res.charge, res.ref); err != nil {
+			return err
+		}
+	} else if _, err := w.exec(s.ws.itemInsert, res.kind, res.id, res.sender, res.sender, res.domain, res.size, res.charge, res.expires, res.meta, res.key, res.ref, 0, res.state, sealV2, res.remote, 0, 0); err != nil {
 		if isConstraint(err) {
 			return errors.New("store: upload id taken")
 		}
 		return err
 	}
 	for i, e := range res.exts {
-		if _, err := w.exec(s.ws.extentInsert, e.off, e.len, res.ref, i); err != nil {
+		if _, err := w.exec(s.ws.extentInsert, e.off, e.len, res.ref, res.first+i); err != nil {
 			return err
 		}
 	}
-	if err := w.addUsage(res.keys, res.charge); err != nil {
+	add := w.addUsage
+	if res.part {
+		add = w.growUsage
+	}
+	if err := add(res.keys, res.charge); err != nil {
 		return err
 	}
 	if w.seq == 0 {

@@ -509,7 +509,7 @@ func TestJunkEnvelopeDoesNotSettleClaims(t *testing.T) {
 		}
 	}
 	junk := dearpost.Envelope{V: dearpost.Version, Kind: dearpost.EnvelopeKindLetter, EnvelopeID: dearpost.RandomBytes(16), To: "victim@a.test",
-		Keys:  []dearpost.SealedKey{{DeviceID: victim.Device.ID, PrekeyID: 999999, Enc: []byte{1}, SealedKey: []byte{1}}},
+		Keys:  []dearpost.SealedKey{{DeviceID: victim.Device.ID, PrekeyID: 999999, Enc: make([]byte, 1120), SealedKey: make([]byte, 48)}},
 		Nonce: make([]byte, 12), Ciphertext: []byte("junk")}
 	if err := mallory.Post(ctx, junk); err != nil {
 		t.Fatalf("junk: %v", err)

@@ -76,6 +76,12 @@ const (
 	minInlineReserve = 16 << 20
 	// returnCharge is about what one stored return notice is charged.
 	returnCharge = 320
+	// returnsPerPerson is how many notices one other post office may leave
+	// one person at once, and again within the 30 days a notice is kept.
+	// So many come back to nobody who writes letters: it takes 1000 of
+	// theirs to that office, 143 a day, all in the week before it lost its
+	// cache.
+	returnsPerPerson = 1000
 )
 
 // inlineReserve is the reservation for inline items: 1/32 of the cache,
@@ -127,7 +133,10 @@ func returnItem(sender string, rn dearpost.ReturnNotice, now time.Time) store.It
 }
 
 // deliverReturn gives a return notice from another post office to the
-// devices of a local sender, within that office's cap. It does not wait
+// devices of a local sender, within that office's cap. One over the cap of
+// this person is taken and dropped: refusing it would stop the queue in
+// which the returns for everybody else here wait (section 8.4), and it
+// would come again until it is too old. deliverReturn does not wait
 // for the wake-up, and handleFedReturn answers on the step, like an
 // envelope, so the answer does not show whether the sender is online.
 func (o *Office) deliverReturn(ctx context.Context, sender string, rn dearpost.ReturnNotice, fromDomain string) error {
@@ -143,6 +152,11 @@ func (o *Office) deliverReturn(ctx context.Context, sender string, rn dearpost.R
 	if len(devices) == 0 {
 		return nil // no active device left
 	}
+	pair := registrable(fromDomain) + " " + rec.Address
+	if ok, _ := o.returnLimit.peek(pair, now); !ok {
+		o.metrics.hitLimit("returns")
+		return nil
+	}
 	err = o.store.PutInline(ctx, returnItem(rec.Address, rn, now), devices, o.returnQuota(fromDomain))
 	var full *store.FullError
 	switch {
@@ -156,6 +170,7 @@ func (o *Office) deliverReturn(ctx context.Context, sender string, rn dearpost.R
 	case err != nil:
 		return err
 	}
+	o.returnLimit.charge(pair, now)
 	go o.notify(context.WithoutCancel(ctx), rec.Address, devices)
 	return nil
 }
@@ -499,7 +514,7 @@ func (o *Office) housekeeping(ctx context.Context) {
 	o.om.cleanup(now)
 	o.acceptKeys.cleanup(now)
 	o.adjustStep(ctx, now)
-	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.changeLimit, o.partLimit, o.replaceLimit, o.ownLookups} {
+	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.changeLimit, o.partLimit, o.replaceLimit, o.ownLookups, o.returnLimit} {
 		l.cleanup(now)
 	}
 	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit, o.identityFailures} {

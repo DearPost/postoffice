@@ -42,7 +42,8 @@ import (
 
 // uploadMem is the memory one upload holds while its body streams in: a
 // read buffer, the chunk being sealed, and what checking it as it comes
-// holds (one sealed key, a copy buffer).
+// holds (one sealed key and the names of at most dearpost.MaxSealedKeys, a
+// copy buffer).
 const uploadMem = 2*store.ChunkSize + 32<<10
 
 // Caps on uploads in flight, by count. The bytes they reserve count
@@ -60,6 +61,9 @@ const (
 const (
 	uploadTTL         = 24 * time.Hour
 	uploadsPerAddress = 16
+	// maxUploadRequest bounds the request that begins one, which takes
+	// about 400 bytes with the longest address.
+	maxUploadRequest = 4 << 10
 )
 
 // maxDeliveryFraming bounds what a delivery adds to its envelope: the
@@ -391,8 +395,8 @@ func (o *Office) streamEnvelope(u *store.Upload, body io.Reader, n int64, h hash
 // to, as it is read, so the recipient's post office can tell an envelope
 // sealed from an old record (PROTOCOL.md, section 9.5) and settle the
 // claims of its writer (section 13.5). Each key is its device id and its
-// prekey id, kept end to end: at most the envelope's own size, which
-// bounds the number of keys.
+// prekey id, kept end to end: at most dearpost.MaxSealedKeys of them, 1.5
+// KB, which uploadMem covers.
 type sealedTo []byte
 
 // sealedKeySize is what sealedTo keeps of one key.
@@ -929,7 +933,7 @@ type uploadMeta struct {
 }
 
 func (o *Office) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
-	a, body, ok := o.readDevice(w, r, o.sendMem, maxSmallBody)
+	a, body, ok := o.readDevice(w, r, o.sendMem, maxUploadRequest)
 	if !ok {
 		return
 	}
@@ -976,25 +980,23 @@ func (o *Office) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 		writeCBOR(w, http.StatusCreated, dearpost.UploadStatus{UploadID: id, Expires: uint64(expires.Unix()), Done: true})
 		return
 	}
-	if n, err := o.store.UploadsOf(ctx, a.person); err != nil {
-		o.internal(w, err)
-		return
-	} else if n >= uploadsPerAddress {
-		retryAfter(w, time.Hour)
-		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "too many unfinished uploads")
-		return
-	}
 	id := dearpost.RandomBytes(16)
 	expires := o.cfg.Now().Add(uploadTTL)
 	snd := deviceSender(a)
 	u, err := o.store.BeginUpload(ctx, store.UploadSpec{
 		Sender: a.person, Size: int64(req.Size), Quota: o.quotaFor(snd),
-		Resumable: true, ID: id, Expires: expires,
-		Meta: dearpost.MustMarshal(uploadMeta{Request: body, Acceptances: acceptances}),
-		// Reserving takes as long as the size the sender chose; what
-		// follows reads the recipient and takes the writer.
+		Resumable: true, ID: id, Expires: expires, Open: uploadsPerAddress,
+		// The fields this office knows, not the bytes that came.
+		Meta: dearpost.MustMarshal(uploadMeta{Request: dearpost.MustMarshal(req), Acceptances: acceptances}),
+		// What follows reads the recipient and takes the writer.
 		Reserved: func() { anchor(r) },
 	})
+	if errors.Is(err, store.ErrUploads) {
+		o.metrics.hitLimit("uploads")
+		retryAfter(w, time.Hour)
+		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "too many unfinished uploads")
+		return
+	}
 	if err != nil {
 		o.refusedBy(err)
 		o.writeDeliveryResult(w, err)
@@ -1124,6 +1126,13 @@ func (o *Office) handleUploadPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	if err := u.Reserve(ctx, n, o.quotaFor(snd)); err != nil {
+		// What arrived before stays: the device sends this part again
+		// once there is room.
+		o.refusedBy(err)
+		o.writeDeliveryResult(w, err)
+		return
+	}
 	h := sha256.New()
 	if err := o.streamBody(u, newFlowReader(w, r.Body, minDeviceRate), n, h); err != nil {
 		// Keep the whole chunks that arrived: the device resumes after

@@ -75,7 +75,7 @@ func fakeEnvelope(to string, size int) dearpost.Envelope {
 		Keys: []dearpost.SealedKey{{
 			DeviceID:  fakeKeyDevice(to),
 			PrekeyID:  1,
-			Enc:       dearpost.RandomBytes(32),
+			Enc:       dearpost.RandomBytes(1120),
 			SealedKey: dearpost.RandomBytes(48),
 		}},
 		Nonce:      dearpost.RandomBytes(12),

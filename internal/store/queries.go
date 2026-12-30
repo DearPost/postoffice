@@ -8,6 +8,11 @@ import (
 
 // Hot queries are prepared once per pool. Every query here is checked with
 // EXPLAIN QUERY PLAN in the tests: none may scan a whole table.
+//
+// The database keeps no statistics (no ANALYZE, no PRAGMA optimize), so a
+// plan depends on the schema alone and is the one the tests saw. With them
+// it would follow the sample: taken in a quiet hour, when few letters wait,
+// they make SQLite scan items and the free index from then on.
 
 type writerStmts struct {
 	usageGet, usageAdd, usageSub, usageDrop                   *sql.Stmt
@@ -22,6 +27,7 @@ type writerStmts struct {
 	outboxDomainQueue, outboxNextOfDomain, uploadsDoneExpire  *sql.Stmt
 	uploadDoneInsert                                          *sql.Stmt
 	pendingInsert, pendingDelete, pendingAny, pendingDropItem *sql.Stmt
+	pendingSkip                                               *sql.Stmt
 	noticeMark, noticeTakeOver, noticeQueue, noticePassed     *sql.Stmt
 	noticeSettled, pendingSeqOf                               *sql.Stmt
 	pendingOfDevice, pendingDeviceDelete                      *sql.Stmt
@@ -105,7 +111,9 @@ func (w *writerStmts) defs() []stmtDef {
 			ON CONFLICT(tag) DO UPDATE SET expires = MAX(expires, excluded.expires)`},
 
 		{"pendingInsert", &w.pendingInsert, `INSERT OR IGNORE INTO item_pending(kind, address, id, device_id, seq) VALUES (?, ?, ?, ?, ?)`},
-		{"pendingAddrOf", &w.pendingAddrOf, `SELECT address FROM item_pending WHERE device_id = ? AND kind = ? AND id = ?`},
+		// Named, because SQLite would walk every letter that waits here by
+		// its kind alone (TestQueriesUseIndexes).
+		{"pendingAddrOf", &w.pendingAddrOf, `SELECT address FROM item_pending INDEXED BY item_pending_device_key WHERE device_id = ? AND kind = ? AND id = ?`},
 		{"pendingDelete", &w.pendingDelete, `DELETE FROM item_pending WHERE kind = ? AND address = ? AND id = ? AND device_id = ?`},
 		{"pendingAny", &w.pendingAny, `SELECT 1 FROM item_pending WHERE kind = ? AND address = ? AND id = ? LIMIT 1`},
 		{"pendingDropItem", &w.pendingDropItem, `DELETE FROM item_pending WHERE kind = ? AND address = ? AND id = ?`},
@@ -120,8 +128,9 @@ func (w *writerStmts) defs() []stmtDef {
 		{"noticeQueue", &w.noticeQueue, `INSERT INTO push_outbox(device_id, due, gen, notice)
 			SELECT p.device_id, 0, 1, ? FROM item_pending p JOIN push_handles h ON h.device_id = p.device_id WHERE p.kind = ? AND p.address = ? AND p.id = ?
 			ON CONFLICT(device_id) DO UPDATE SET gen = gen + 1, notice = notice | excluded.notice, since = 0`},
+		{"pendingSkip", &w.pendingSkip, `SELECT seq FROM item_pending WHERE device_id = ? AND seq >= ? ORDER BY seq LIMIT 1 OFFSET ?`},
 		{"noticePassed", &w.noticePassed, `UPDATE items SET notice = 0 WHERE notice != 0 AND (kind, address, id) IN
-			(SELECT kind, address, id FROM item_pending WHERE device_id = ? AND seq < ? AND kind = 'envelope')`},
+			(SELECT kind, address, id FROM item_pending WHERE device_id = ? AND seq >= ? AND seq < ? AND kind = 'envelope')`},
 		{"noticeSettled", &w.noticeSettled, `UPDATE items SET notice = 0 WHERE kind = ? AND address = ? AND notice != 0`},
 		{"pendingSeqOf", &w.pendingSeqOf, `SELECT seq FROM item_pending WHERE device_id = ? AND kind = ? AND id = ?`},
 
@@ -175,8 +184,9 @@ func (r *readerStmts) defs() []stmtDef {
 			FROM item_pending p JOIN items i ON i.kind = p.kind AND i.address = p.address AND i.id = p.id
 			WHERE p.device_id = ? AND p.seq > ? ORDER BY p.seq LIMIT ?`},
 		{"itemBody", &r.itemBody, `SELECT state, body_key, data, size, kind, id, seal FROM items WHERE ref = ?`},
+		// CROSS JOIN: from the device's row to the item, never the other way.
 		{"itemOfDevice", &r.itemOfDevice, `SELECT i.ref, i.state, i.body_key, i.data, i.size, i.seal
-			FROM item_pending p JOIN items i ON i.kind = p.kind AND i.address = p.address AND i.id = p.id
+			FROM item_pending p INDEXED BY item_pending_device_key CROSS JOIN items i ON i.kind = p.kind AND i.address = p.address AND i.id = p.id
 			WHERE p.device_id = ? AND p.kind = ? AND p.id = ?`},
 		{"itemState", &r.itemState, `SELECT state FROM items WHERE ref = ?`},
 		{"itemByKeyR", &r.itemByKeyR, `SELECT ` + itemCols + ` FROM items WHERE kind = ? AND address = ? AND id = ?`},
@@ -207,7 +217,7 @@ func (r *readerStmts) defs() []stmtDef {
 		// than the blocks it needs (reserve.go).
 		{"freeFitR", &r.freeFit, `SELECT off, len FROM cache_free WHERE len >= ? ORDER BY len, off`},
 		{"freeRunsR", &r.freeRuns, `SELECT off, len FROM cache_free ORDER BY len DESC, off DESC LIMIT ?`},
-		{"uploadOfR", &r.uploadOf, `SELECT kind, address, id, state, sender, size, written, expires, body_key, data FROM items WHERE ref = ?`},
+		{"uploadOfR", &r.uploadOf, `SELECT kind, address, id, state, sender, sender_domain, remote, size, written, expires, body_key, data FROM items WHERE ref = ?`},
 	}
 }
 

@@ -7,6 +7,7 @@ How the post office bounds memory and requests in flight, and the limits that ho
 - [Memory](#memory)
 - [Requests in flight](#requests-in-flight)
 - [Old email](#old-email)
+- [Letters, uploads and acknowledgements](#letters-uploads-and-acknowledgements)
 - [Abuse resistance](#abuse-resistance)
 
 ## What a person has, and when more comes back
@@ -84,6 +85,23 @@ What a person may receive, or a network send, until it expires:
 | 15 GiB | 3.75 GiB | 1.25 GiB | 960 MiB | 50 MiB |
 
 One network to one person: 290 MiB alone, 170 MiB with the share half used and at least 25 MiB with a cache of 8 GiB; 550, 320 and 25 MiB with 15 GiB.
+
+## Letters, uploads and acknowledgements
+
+Limits that nobody reaches by writing and reading letters. Each refusal is counted in `dearpost_limit_refused_total`, by the name in the last column: a count that rises on an office without abuse means that a limit is too low.
+
+| | At most | What people reach | Above it | Counted as |
+|---|---|---|---|---|
+| Sealed keys of a letter, one per device of the recipient | 64 | 10 | `400`: no app seals one like that | |
+| Unfinished uploads of a person | 16, for 24 hours each | 4, as many as may arrive at once | `429`; there is room when one is finished, dropped or 24 hours old | `uploads` |
+| The request that begins an upload | 4 KB | 0.4 KB | `413` | |
+| Acknowledgement requests of a device at once | 2 | 1: the apps send one after the other | `429` for 10 seconds; the letters come again and are acknowledged then | `acks` |
+| Acknowledgements written for one request in its turn | 16 of the 256 in a transaction | a page of the inbox has 100, so 7 turns | Nothing is refused, the rest is written in the next turns | |
+| Returns from one other post office to one person | 1000 at once, and 1000 more over 30 days | a few | Taken and dropped, so that the returns for others go on. Letters dropped like this are deleted from the sender's device after 16 days without a word. | `returns` |
+
+**Uploads take room as they arrive.** An upload holds 4 KB of the cache when it begins, and then what arrived of it. So the 16 of a person hold 64 KB if nothing arrives, and never more than the person's [share](envelopes.md#shares-of-the-cache). A part that finds the cache full waits like a letter, and what arrived before stays. If the cache fills with halves of letters, none of them can end before others are 24 hours old: with 5 GB that takes 160 people who break off a letter of 32 MB each on one day.
+
+**Returns.** 1000 returned letters are 33 a day for a month, all to people at one post office of whom none opened the app for a week. The other way to get there is an office that loses its cache, which returns every waiting letter: that takes 143 letters a day to its people in that week.
 
 ## Abuse resistance
 

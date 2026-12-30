@@ -41,4 +41,10 @@ func TestDecodeLimitsAreCounted(t *testing.T) {
 	}
 	post(dearpost.MustMarshal(map[string]any{"record": record}))
 	counted(`dearpost_limit_refused_total{limit="decode"} 2`)
+
+	// The heads another post office answers with.
+	if err := o.decodeAnswer(dearpost.MustMarshal(map[string]any{"heads": empty}), new(dearpost.KTHeadsResponse)); err == nil {
+		t.Fatal("65535 empty heads decoded")
+	}
+	counted(`dearpost_limit_refused_total{limit="decode"} 3`)
 }

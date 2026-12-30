@@ -232,6 +232,16 @@ func (o *Office) remoteRaw(w http.ResponseWriter, r *http.Request, ctx context.C
 	return o.remoteSeen(w, r, ctx, domain, out, v, nil)
 }
 
+// decodeAnswer decodes the answer of another post office, and counts one over
+// a limit of the decoder.
+func (o *Office) decodeAnswer(data []byte, v any) error {
+	err := dearpost.Unmarshal(data, v)
+	if errors.Is(err, dearpost.ErrDecodeLimit) {
+		o.metrics.hitLimit("decode")
+	}
+	return err
+}
+
 // remoteSeen is remoteRaw that also shows seen the status and the body of
 // the other post office's answer, or status 0 if there was none, before it
 // is passed on.
@@ -303,10 +313,7 @@ func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.
 	if v == nil {
 		return data, true
 	}
-	if err := dearpost.Unmarshal(data, v); err != nil {
-		if errors.Is(err, dearpost.ErrDecodeLimit) {
-			o.metrics.hitLimit("decode")
-		}
+	if err := o.decodeAnswer(data, v); err != nil {
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "bad answer from the remote post office")
 		return nil, false
 	}

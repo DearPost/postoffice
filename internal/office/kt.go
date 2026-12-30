@@ -80,7 +80,7 @@ func (o *Office) ktFetch(ctx context.Context, domain, method, path, signer strin
 		dearpost.Unmarshal(ans.data, &e)
 		return ans.status, e.Error, nil
 	}
-	return ans.status, "", dearpost.Unmarshal(ans.data, v)
+	return ans.status, "", o.decodeAnswer(ans.data, v)
 }
 
 // ktCosignBackoff is how long the office waits before it asks a witness

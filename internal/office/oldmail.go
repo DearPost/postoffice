@@ -319,6 +319,7 @@ var (
 	replyRecipientOK  = smtpd.Reply{Code: 250, Status: "2.1.5", Text: "Recipient OK"}
 	replyHeaderTooBig = smtpd.Reply{Code: 552, Status: "5.3.4", Text: "Message header too large"}
 	replyLongLine     = smtpd.Reply{Code: 550, Status: "5.6.0", Text: "Message header line longer than 998 characters"}
+	replyNoFrom       = smtpd.Reply{Code: 550, Status: "5.6.0", Text: "A message must have exactly one From field with one address"}
 )
 
 // rcptResult is the decision on one recipient.
@@ -728,7 +729,7 @@ func (o *Office) contentRefusal(data []byte) *smtpd.Reply {
 	if smtpd.LongHeaderLine(data) {
 		return &replyLongLine
 	}
-	return nil
+	return o.fromRefusal(h)
 }
 
 // arrival is how a message came to be delivered.

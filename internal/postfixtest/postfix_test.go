@@ -51,13 +51,13 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// A case is one message; its first field is "X-Case: <name>".
+// A case is one message; its first fields are From and "X-Case: <name>".
 type testCase struct {
 	name string
 	data string // the header lines after X-Case, as sent, without the final CRLF
 	// refused tells that the post office refuses the message, as it
-	// should: Postfix sees a header line longer than 998 characters, or
-	// it is mass mail.
+	// should: Postfix sees a header line longer than 998 characters, it
+	// is mass mail, or it names two senders.
 	refused bool
 }
 
@@ -122,13 +122,14 @@ func cases() []testCase {
 		{"prec-ff-before", "Precedence: \fjunk", true},
 		{"prec-vt-inside", "Precedence: x\vbulk", false},
 		{"autosub-no-vt", "Auto-Submitted: no\v(human)", false},
-		{"bulk", "From: news@news.test\r\nList-Unsubscribe: <mailto:unsub@news.test>\r\nPrecedence: bulk", true},
-		{"bulk-long-name", "From: news@news.test\r\nX-" + long("a", 1100) + ": 1\r\nList-Unsubscribe: <mailto:unsub@news.test>\r\nPrecedence: bulk", true},
+		{"bulk", "List-Unsubscribe: <mailto:unsub@news.test>\r\nPrecedence: bulk", true},
+		{"bulk-long-name", "X-" + long("a", 1100) + ": 1\r\nList-Unsubscribe: <mailto:unsub@news.test>\r\nPrecedence: bulk", true},
+		{"from-two", "From: other@sender.test", true},
 	}
 }
 
 func (c testCase) message() string {
-	return "X-Case: " + c.name + "\r\n" + c.data + "\r\nX-After: " + c.name + "\r\n\r\nBODY " + c.name + "\r\n"
+	return "From: friend@sender.test\r\nX-Case: " + c.name + "\r\n" + c.data + "\r\nX-After: " + c.name + "\r\n\r\nBODY " + c.name + "\r\n"
 }
 
 func TestPostfixReadsAsTheOffice(t *testing.T) {

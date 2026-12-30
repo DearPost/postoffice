@@ -216,6 +216,77 @@ func TestRegisterRebuiltAfterCrash(t *testing.T) {
 	}
 }
 
+// TestRegisterAgainWithoutAttestation: on an open office, and on a closed
+// one with the operator's grant, the app gets the address of a request
+// whose answer it lost, before the version is in the published tree and
+// after. The proof ends at a pending binding before and at the leaf after
+// (section 16.8). Nothing is created or stored a second time. A closed
+// office answers only the bytes of that request: one built anew is refused,
+// and the app finds its address with a lookup.
+func TestRegisterAgainWithoutAttestation(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{RegistrationOpen, RegistrationClosed} {
+		for _, published := range []bool{false, true} {
+			for _, anew := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, published %v, built anew %v", mode, published, anew), func(t *testing.T) {
+					w := newWorldCfg(t, func(c *Config) { c.Registration = mode }, "a.test")
+					o := w.offices["a.test"]
+					c := w.newClient("anna@a.test")
+					lose := &loseAnswers{n: 1}
+					c.HTTP = &http.Client{Transport: lose}
+					opt := client.RegisterOptions{Prekeys: 2}
+					if mode == RegistrationClosed {
+						var err error
+						if opt.Grant, err = GrantName(ctx, o.cfg.DataDir, "anna@a.test", false, w.clk.Now().Add(24*time.Hour)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if _, err := c.RegisterWith(ctx, opt); !errors.Is(err, io.ErrUnexpectedEOF) {
+						t.Fatalf("first try: %v", err)
+					}
+					stored, _, err := o.store.Record(ctx, "anna@a.test")
+					if err != nil {
+						t.Fatal(err)
+					}
+					// Somebody claims one of the two prekeys meanwhile.
+					if _, err := o.store.ClaimPrekey(ctx, c.Device.ID, w.clk.Now()); err != nil {
+						t.Fatal(err)
+					}
+					w.clk.Advance(2 * time.Minute)
+					if published {
+						w.clk.Advance(2 * time.Hour)
+					}
+					resp, err := http.Post(o.base+"/v0/register", dearpost.ContentType, bytes.NewReader(lose.sent[0]))
+					if err != nil {
+						t.Fatal(err)
+					}
+					answer, _ := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					var lr dearpost.LookupResponse
+					if err := dearpost.Unmarshal(answer, &lr); err != nil || resp.StatusCode != http.StatusCreated || lr.KTProof == nil || (lr.KTProof.Pending == nil) != published {
+						t.Fatalf("the same bytes: %d, %v, a proof %v", resp.StatusCode, err, lr.KTProof != nil)
+					}
+					if anew {
+						c.PendingRegistration = nil
+					}
+					rec, err := c.RegisterWith(ctx, opt)
+					if err != nil {
+						t.Fatalf("again: %v", err)
+					}
+					if again := bytes.Equal(lose.sent[0], lose.sent[len(lose.sent)-1]); again == anew {
+						t.Fatalf("the same bytes were sent: %v", again)
+					}
+					now, _, _ := o.store.Record(ctx, "anna@a.test")
+					left, _ := o.store.OneTimeCount(ctx, c.Device.ID)
+					if !bytes.Equal(dearpost.MustMarshal(rec), stored) || !bytes.Equal(now, stored) || left != 1 {
+						t.Fatalf("the app has the stored record: %v, it is as it was: %v, %d prekeys left", bytes.Equal(dearpost.MustMarshal(rec), stored), bytes.Equal(now, stored), left)
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestRegisterAdoptsOwnAddress: an app whose request created the address,
 // but which never read the answer and lost everything but its keys,
 // builds a request with a new active_from. The office

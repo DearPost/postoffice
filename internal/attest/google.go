@@ -155,7 +155,7 @@ func (s *ServiceAccount) fetch(ctx context.Context, now time.Time) (string, time
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	client := s.Client
 	if client == nil {
-		client = &http.Client{Timeout: fetchTimeout}
+		client = fetchClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {

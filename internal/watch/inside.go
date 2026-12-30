@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/DearPost/postoffice/internal/outgoing"
 )
 
 // lookInside looks at the watcher's own server.
@@ -249,17 +251,26 @@ type metricsWindow struct {
 
 func (m *metricsWindow) http(addr string) (*http.Client, string) {
 	if m.client == nil {
-		m.client = &http.Client{Timeout: requestTime, Transport: &http.Transport{
-			MaxIdleConns: 1, IdleConnTimeout: 2 * time.Minute,
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				network, a := "tcp", addr
-				if p, ok := strings.CutPrefix(addr, "unix:"); ok {
-					network, a = "unix", p
-				}
-				return (&net.Dialer{Timeout: requestTime}).DialContext(ctx, network, a)
-			}}}
+		m.client = inside(func(ctx context.Context) (net.Conn, error) {
+			network, a := "tcp", addr
+			if p, ok := strings.CutPrefix(addr, "unix:"); ok {
+				network, a = "unix", p
+			}
+			return (&net.Dialer{Timeout: requestTime}).DialContext(ctx, network, a)
+		})
 	}
 	return m.client, "http://office/metrics"
+}
+
+// inside returns a client for one server on this host, which dial reaches
+// whatever the URL says, and never a proxy.
+func inside(dial func(ctx context.Context) (net.Conn, error)) *http.Client {
+	c := outgoing.Client(requestTime)
+	t := c.Transport.(*http.Transport)
+	t.Proxy = nil
+	t.MaxIdleConns, t.IdleConnTimeout = 1, 2*time.Minute
+	t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) { return dial(ctx) }
+	return c
 }
 
 // read returns the figures by name, with labels as they are written.

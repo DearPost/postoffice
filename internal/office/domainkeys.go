@@ -27,6 +27,19 @@ import (
 // count yet.
 var errKeyWaits = errors.New("the domain has a new domain key that does not count yet")
 
+// newDomainKeysPerDay is how many domains under one registrable domain are
+// remembered for the first time in a day, after as many at once: far more
+// than a university has departments, and a bound on the rows that whoever
+// makes up names under a domain of theirs can leave here for good. A
+// domain past it is asked to come back, and its letters wait there.
+const newDomainKeysPerDay = 256
+
+// errNewDomains means that too many domains under one registrable domain
+// were seen for the first time; the next one can be after wait.
+type errNewDomains struct{ wait time.Duration }
+
+func (e *errNewDomains) Error() string { return "too many new domains under one registrable domain" }
+
 const (
 	// keyWaitRetry is when a post office whose key waits is asked to come
 	// back. It comes back often rather than at the end of the wait, which
@@ -46,10 +59,21 @@ const (
 // nil if the descriptor's key is the remembered one, if there is none, or
 // once the key counts, and errKeyWaits while it does not.
 func (o *Office) domainKeyCounts(ctx context.Context, domain string, d dearpost.OfficeDescriptor, at time.Time) error {
+	_, err := o.rememberedKeyCounts(ctx, domain, d, at)
+	return err
+}
+
+// rememberedKeyCounts is domainKeyCounts that also returns the fingerprint
+// remembered before, nil if there was none.
+func (o *Office) rememberedKeyCounts(ctx context.Context, domain string, d dearpost.OfficeDescriptor, at time.Time) (known []byte, err error) {
 	known, waits, err := o.store.DomainKey(ctx, domain)
 	if err != nil || known == nil {
-		return err
+		return nil, err
 	}
+	return known, o.keyCounts(ctx, domain, d, at, known, waits)
+}
+
+func (o *Office) keyCounts(ctx context.Context, domain string, d dearpost.OfficeDescriptor, at time.Time, known []byte, waits bool) error {
 	next := d.DomainKey.Fingerprint()
 	if bytes.Equal(known, next) {
 		if waits {

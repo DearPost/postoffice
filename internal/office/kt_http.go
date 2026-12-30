@@ -520,7 +520,7 @@ func (o *Office) handleFedKTCosign(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var err error
-		if domain, err = o.verifyOffice(r.Context(), p); err != nil {
+		if domain, err = o.verifyOffice(r.Context(), p, nil); err != nil {
 			if !errors.Is(err, errUnauthorized) {
 				o.kt.cosignFailures.refund(client)
 			}

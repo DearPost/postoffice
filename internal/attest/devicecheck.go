@@ -168,7 +168,7 @@ func (d *DeviceCheck) call(ctx context.Context, path string, deviceToken []byte,
 	req.Header.Set("Content-Type", "application/json")
 	client := d.Client
 	if client == nil {
-		client = &http.Client{Timeout: fetchTimeout}
+		client = fetchClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {

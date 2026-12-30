@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DearPost/postoffice/internal/outgoing"
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
@@ -120,7 +121,7 @@ func NewFCM(cfg FCMConfig) (*FCM, error) {
 		cfg.TokenURL = fcmTokenURL
 	}
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 15 * time.Second}
+		cfg.HTTPClient = outgoing.Client(15 * time.Second)
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now

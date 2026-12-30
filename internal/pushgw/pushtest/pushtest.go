@@ -25,6 +25,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/DearPost/postoffice/internal/outgoing"
 )
 
 // SandboxPrefix is the path prefix under which the fake APNs plays the
@@ -89,10 +92,12 @@ func (f *APNs) Certificate() *x509.Certificate { return f.srv.Certificate() }
 func (f *APNs) Client() *http.Client {
 	pool := x509.NewCertPool()
 	pool.AddCert(f.Certificate())
-	t := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}, ForceAttemptHTTP2: true}
+	c := outgoing.Client(time.Minute)
+	t := c.Transport.(*http.Transport)
+	t.TLSClientConfig = &tls.Config{RootCAs: pool}
 	t.Protocols = new(http.Protocols)
 	t.Protocols.SetHTTP2(true)
-	return &http.Client{Transport: t}
+	return c
 }
 
 // SetAnswer makes the fake answer with (status, JSON body) for a device

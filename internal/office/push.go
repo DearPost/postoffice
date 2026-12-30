@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DearPost/postoffice/internal/outgoing"
 	"github.com/DearPost/postoffice/internal/store"
 	"github.com/DearPost/protocol/go/dearpost"
 )
@@ -97,18 +98,14 @@ type gatewayState struct {
 
 func newPushState(urls []string) (*pushState, error) {
 	p := &pushState{
-		client: &http.Client{
-			Timeout: time.Minute,
-			// A redirect would change the signed path; gateways do not
-			// redirect.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		client:    outgoing.Client(time.Minute),
 		limit:     newLimiter(20, 10),
 		poke:      make(chan struct{}, 1),
 		descs:     map[string]*gatewayState{},
 		tickets:   map[gatewayDomain]string{},
 		roundSize: pushRound,
 	}
+	p.client.CheckRedirect = outgoing.NoRedirect // gateways do not redirect
 	for _, u := range urls {
 		if u = strings.TrimSpace(u); u == "" {
 			continue

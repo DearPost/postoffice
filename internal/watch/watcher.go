@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DearPost/postoffice/internal/outgoing"
 	"github.com/DearPost/protocol/go/client"
 	"github.com/DearPost/protocol/go/conformance"
 	"github.com/DearPost/protocol/go/dearpost"
@@ -130,7 +131,7 @@ func watchHTTP() *http.Client {
 	t.TLSHandshakeTimeout, t.ResponseHeaderTimeout = requestTime, requestTime
 	t.IdleConnTimeout = 15 * time.Second
 	t.MaxIdleConnsPerHost = 4
-	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	c.CheckRedirect = outgoing.NoRedirect
 	return c
 }
 

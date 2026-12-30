@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DearPost/postoffice/internal/outgoing"
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
@@ -47,6 +48,8 @@ type Resolver struct {
 	mu      sync.Mutex
 	cache   map[string]cachedDescriptor
 	flights map[string]*descriptorFlight
+	// strange is how many of the flights a stranger's request started.
+	strange int
 	// failed holds, for domains without a descriptor held, when a fetch
 	// last failed and how, so that it is not tried again within
 	// refreshAfter. It holds at most maxFailed domains.
@@ -76,15 +79,20 @@ func (f failedFetch) err() error {
 //   - maxDescriptors: descriptors held, unless MaxEntries says otherwise.
 //     When it is full, descriptors past CacheFor or their validity go
 //     first, then any other: a domain dropped is only fetched again when
-//     needed.
+//     needed. The domains under one registrable domain hold at most
+//     maxPerOwner of them, so whoever makes up names under a domain of
+//     theirs drops their own descriptors and nobody else's.
 //   - maxFailed: domains without a descriptor held whose failed fetch is
 //     remembered, to fetch them at most once per refreshAfter. When it is
 //     full of recent failures, a new one is not remembered.
-//   - maxFlights: fetches under way at once, each at most fetchTimeout
-//     long. Beyond it a domain that needs a fetch is answered with the
-//     descriptor held, if it still serves, or as down, and fetched later.
+//   - maxFlights: fetches under way at once for the office's own calls,
+//     each at most fetchTimeout long. Beyond it a domain that needs a
+//     fetch is answered with the descriptor held, if it still serves, or
+//     as down, and fetched later. Fetches for requests of strangers have
+//     places of their own (strangers.go).
 const (
 	maxDescriptors = 4096
+	maxPerOwner    = 64
 	maxFailed      = 4096
 	maxFlights     = 256
 )
@@ -105,6 +113,7 @@ const staleWait = 2 * time.Second
 
 type cachedDescriptor struct {
 	d        dearpost.OfficeDescriptor
+	owner    string    // the registrable domain, for its share of the descriptors held
 	endpoint string    // host:port where discovery found it
 	fetched  time.Time // when d was fetched
 	tried    time.Time // when a fetch was last tried, whatever came of it
@@ -113,9 +122,11 @@ type cachedDescriptor struct {
 // descriptorFlight is a fetch in progress, which every caller that needs
 // the same domain meanwhile waits for.
 type descriptorFlight struct {
-	done chan struct{}
-	d    dearpost.OfficeDescriptor
-	err  error
+	done    chan struct{}
+	strange bool   // a stranger's request started it
+	end     func() // gives its place back
+	d       dearpost.OfficeDescriptor
+	err     error
 }
 
 // refreshAfter is how long after a fetch of a domain's descriptor, whatever
@@ -136,7 +147,13 @@ const fetchTimeout = 30 * time.Second
 // validity; it is dropped at once when the domain says it has no office,
 // and replaced when a new one verifies.
 func (r *Resolver) Descriptor(ctx context.Context, domain string) (dearpost.OfficeDescriptor, error) {
-	d, _, err := r.get(ctx, domain, false)
+	return r.descriptor(ctx, domain, nil)
+}
+
+// descriptor is Descriptor for the request of a stranger, whose fetches
+// are bounded apart from the office's own; nil is the office itself.
+func (r *Resolver) descriptor(ctx context.Context, domain string, who *stranger) (dearpost.OfficeDescriptor, error) {
+	d, _, err := r.get(ctx, domain, false, who)
 	return d, err
 }
 
@@ -158,7 +175,7 @@ func (r *Resolver) cached(domain string) (cachedDescriptor, bool) {
 // A descriptor that serves while its fetch fails for a moment comes with
 // the endpoint it was found at.
 func (r *Resolver) discover(ctx context.Context, domain string) (cachedDescriptor, error) {
-	d, _, err := r.get(ctx, domain, false)
+	d, _, err := r.get(ctx, domain, false, nil)
 	if err != nil {
 		return cachedDescriptor{}, err
 	}
@@ -189,7 +206,7 @@ func (r *Resolver) fetchedAt(domain string, d dearpost.OfficeDescriptor) time.Ti
 // the fetch fails and the descriptor held still serves. A fetch that fails
 // for a moment never drops it.
 func (r *Resolver) Refresh(ctx context.Context, domain string) (d dearpost.OfficeDescriptor, refreshed bool, err error) {
-	return r.get(ctx, domain, true)
+	return r.get(ctx, domain, true, nil)
 }
 
 // get returns the descriptor of a domain: the cached one while it is
@@ -197,8 +214,9 @@ func (r *Resolver) Refresh(ctx context.Context, domain string) (d dearpost.Offic
 // was tried in the last refreshAfter, joining a fetch already under way.
 // A caller the descriptor held would serve waits for the fetch at most
 // staleWait, unless force. fetched tells whether the descriptor returned
-// is one fetched now.
-func (r *Resolver) get(ctx context.Context, domain string, force bool) (d dearpost.OfficeDescriptor, fetched bool, err error) {
+// is one fetched now. A fetch for a stranger that finds no place is
+// errLookupsBusy, unless the descriptor held serves without it.
+func (r *Resolver) get(ctx context.Context, domain string, force bool, who *stranger) (d dearpost.OfficeDescriptor, fetched bool, err error) {
 	now := r.Now()
 	r.mu.Lock()
 	if r.cache == nil {
@@ -216,7 +234,7 @@ func (r *Resolver) get(ctx context.Context, domain string, force bool) (d dearpo
 	if f == nil {
 		failed, recent := r.failed[domain]
 		recent = recent && !held && within(now, failed.at, refreshAfter)
-		if recent || held && within(now, c.tried, refreshAfter) || len(r.flights) >= maxFlights {
+		if recent || held && within(now, c.tried, refreshAfter) || who == nil && len(r.flights)-r.strange >= maxFlights {
 			r.mu.Unlock()
 			if serves {
 				return c.d, false, nil
@@ -226,8 +244,19 @@ func (r *Resolver) get(ctx context.Context, domain string, force bool) (d dearpo
 			}
 			return dearpost.OfficeDescriptor{}, false, ErrOfficeDown
 		}
-		f = &descriptorFlight{done: make(chan struct{})}
+		end, err := who.start(domain)
+		if err != nil {
+			r.mu.Unlock()
+			if serves && !force {
+				return c.d, false, nil
+			}
+			return dearpost.OfficeDescriptor{}, false, err
+		}
+		f = &descriptorFlight{done: make(chan struct{}), strange: who != nil, end: end}
 		r.flights[domain] = f
+		if f.strange {
+			r.strange++
+		}
 		if held {
 			c.tried = now
 			r.cache[domain] = c
@@ -291,10 +320,11 @@ func (r *Resolver) fetchFor(ctx context.Context, domain string, f *descriptorFli
 	r.mu.Lock()
 	switch c, held := r.cache[domain]; {
 	case err == nil:
+		owner := registrable(domain)
 		if !held {
-			r.makeRoom(now)
+			r.makeRoom(owner, now)
 		}
-		r.cache[domain] = cachedDescriptor{d: d, endpoint: endpoint, fetched: now, tried: now}
+		r.cache[domain] = cachedDescriptor{d: d, owner: owner, endpoint: endpoint, fetched: now, tried: now}
 		delete(r.failed, domain)
 	case held && !errors.Is(err, errNoOfficeSaid):
 		c.tried = now
@@ -304,18 +334,34 @@ func (r *Resolver) fetchFor(ctx context.Context, domain string, f *descriptorFli
 		r.noteFailed(domain, now, err)
 	}
 	delete(r.flights, domain)
+	if f.strange {
+		r.strange--
+	}
+	f.end()
 	f.d, f.err = d, err
 	close(f.done)
 	r.mu.Unlock()
 }
 
-// makeRoom drops descriptors until one more fits within maxDescriptors:
-// first those past CacheFor or their validity, then any other. The caller
-// holds r.mu.
-func (r *Resolver) makeRoom(now time.Time) {
+// makeRoom drops descriptors until one more of owner fits: the one of
+// owner's fetched longest ago, if owner holds maxPerOwner, and within
+// maxDescriptors first those past CacheFor or their validity, then any
+// other. The caller holds r.mu.
+func (r *Resolver) makeRoom(owner string, now time.Time) {
 	limit := r.MaxEntries
 	if limit <= 0 {
 		limit = maxDescriptors
+	}
+	own, oldest := 0, ""
+	for k, c := range r.cache {
+		if c.owner == owner {
+			if own++; oldest == "" || c.fetched.Before(r.cache[oldest].fetched) {
+				oldest = k
+			}
+		}
+	}
+	if own >= maxPerOwner {
+		delete(r.cache, oldest)
 	}
 	if len(r.cache) < limit {
 		return
@@ -357,10 +403,11 @@ func (r *Resolver) noteFailed(domain string, now time.Time, err error) {
 // fetch fetches and verifies the descriptor of a domain. Its errors are
 // those of PROTOCOL.md section 5.1. At the domain's own host, which the
 // DNS sent the fetch to by saying there is no SRV record, a refused
-// connection, a status other than 404, 410 and 5xx, or a page of another
-// type is ErrNoOffice: the host is not a post office, though it does not
-// say so for the domain. At the target of an SRV record, which says the
-// domain has a post office, any failure is ErrOfficeDown.
+// connection, an address that is not public, a redirect or another status
+// than 404, 410 and 5xx, or a page of another type is ErrNoOffice: the host
+// is not a post office, though it does not say so for the domain. At the
+// target of an SRV record, which says the domain has a post office, any
+// failure is ErrOfficeDown.
 func (r *Resolver) fetch(ctx context.Context, domain string, now time.Time) (dearpost.OfficeDescriptor, string, error) {
 	u, own, err := r.descriptorURL(ctx, domain)
 	if err != nil {
@@ -408,7 +455,9 @@ func (r *Resolver) fetch(ctx context.Context, domain string, now time.Time) (dea
 		return dearpost.OfficeDescriptor{}, "", err
 	}
 	if base, ok := r.Overrides[domain]; ok {
-		d.API = base // tests run without TLS on loopback
+		d.API = base // the operator says where it is, maybe without TLS
+	} else if d.PlainAPI() {
+		return dearpost.OfficeDescriptor{}, "", fmt.Errorf("descriptor of %s: its API is not served over HTTPS", domain)
 	}
 	return d, endpoint, nil
 }
@@ -485,6 +534,11 @@ func classifyNetError(err error, own bool) error {
 	}
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && strings.Contains(opErr.Err.Error(), "connection refused") {
+		return ErrNoOffice
+	}
+	// A domain parked at a loopback or private address: this office would
+	// find nobody there, and post offices are on public addresses.
+	if errors.Is(err, outgoing.ErrNotPublic) {
 		return ErrNoOffice
 	}
 	return ErrOfficeDown

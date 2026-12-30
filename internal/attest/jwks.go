@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/DearPost/postoffice/internal/outgoing"
 )
 
 // JWKS fetches and caches a JSON Web Key Set (RFC 7517) of RSA signing keys.
@@ -45,9 +47,12 @@ const (
 	fetchTimeout = 15 * time.Second
 )
 
+// fetchClient asks Apple and Google where no other client is set.
+var fetchClient = outgoing.Client(fetchTimeout)
+
 func (j *JWKS) defaults() {
 	if j.Client == nil {
-		j.Client = &http.Client{Timeout: fetchTimeout}
+		j.Client = fetchClient
 	}
 	if j.Now == nil {
 		j.Now = time.Now

@@ -297,7 +297,7 @@ func (o *Office) authHead(r *http.Request, kind string) *headAuth {
 	if d, err := officeDomain(p); err != nil || o.isLocal(d) {
 		return nil
 	}
-	domain, err := o.verifyOffice(r.Context(), p)
+	domain, err := o.verifyOffice(r.Context(), p, o.strangerOf(r))
 	if err != nil {
 		return nil
 	}
@@ -715,28 +715,51 @@ func officeDomain(p *dearpost.ParsedRequestAuth) (string, error) {
 	return domain, nil
 }
 
+// strangerOf is who asks, for the descriptors a request makes the office
+// fetch before its signature is checked (strangers.go).
+func (o *Office) strangerOf(r *http.Request) *stranger {
+	return &stranger{l: o.strangers, from: o.clientAddr(r)}
+}
+
 // verifyOffice checks a request signed by another post office (10.1)
-// against its domain key and returns the domain it speaks for.
-func (o *Office) verifyOffice(ctx context.Context, p *dearpost.ParsedRequestAuth) (string, error) {
+// against its domain key and returns the domain it speaks for. who is nil
+// where the caller took care that only domains the operator named get here.
+func (o *Office) verifyOffice(ctx context.Context, p *dearpost.ParsedRequestAuth, who *stranger) (string, error) {
 	now := o.cfg.Now()
 	domain, err := officeDomain(p)
 	if err != nil {
 		return "", err
 	}
-	d, err := o.resolver.Descriptor(ctx, domain)
-	if err != nil {
+	d, err := o.resolver.descriptor(ctx, domain, who)
+	switch {
+	case errors.Is(err, errLookupsBusy):
+		return "", err
+	case err != nil:
 		return "", errUnauthorized
 	}
 	if err := p.Verify(d.DomainKey); err != nil {
 		// The key may have changed since we cached the descriptor; it is
 		// fetched again at most once a minute per domain.
 		var fresh bool
-		if d, fresh, err = o.resolver.Refresh(ctx, domain); err != nil || !fresh || p.Verify(d.DomainKey) != nil {
+		d, fresh, err = o.resolver.get(ctx, domain, true, who)
+		switch {
+		case errors.Is(err, errLookupsBusy):
+			return "", err
+		case err != nil || !fresh || p.Verify(d.DomainKey) != nil:
 			return "", errUnauthorized
 		}
 	}
-	if err := o.domainKeyCounts(ctx, domain, d, o.resolver.fetchedAt(domain, d)); err != nil {
+	who.verified()
+	known, err := o.rememberedKeyCounts(ctx, domain, d, o.resolver.fetchedAt(domain, d))
+	if err != nil {
 		return "", err
+	}
+	if known == nil {
+		// One row for good per domain, and whoever owns a domain can make
+		// up names under it.
+		if ok, wait := o.newDomainKeys.allow(registrable(domain), now); !ok {
+			return "", &errNewDomains{wait}
+		}
 	}
 	ok, err := o.store.PinDomainKey(ctx, domain, d.DomainKey.Fingerprint(), now)
 	if err != nil {

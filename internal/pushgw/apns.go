@@ -7,7 +7,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -20,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DearPost/postoffice/internal/outgoing"
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
@@ -147,16 +147,14 @@ func NewAPNs(cfg APNsConfig) (*APNs, error) {
 }
 
 func newHTTP2Client() *http.Client {
-	t := &http.Transport{
-		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
-		ForceAttemptHTTP2:   true,
-		MaxIdleConnsPerHost: 8,
-		IdleConnTimeout:     10 * time.Minute,
-		TLSHandshakeTimeout: 10 * time.Second,
-	}
+	c := outgoing.Client(15 * time.Second)
+	t := c.Transport.(*http.Transport)
+	t.Proxy = nil
+	t.MaxIdleConnsPerHost = 8
+	t.IdleConnTimeout = 10 * time.Minute
 	t.Protocols = new(http.Protocols)
 	t.Protocols.SetHTTP2(true) // APNs speaks HTTP/2 only
-	return &http.Client{Transport: t, Timeout: 15 * time.Second}
+	return c
 }
 
 // Accepts reports whether the topic is one of ours.

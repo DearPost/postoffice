@@ -211,6 +211,10 @@ func (r *refusals) note(now time.Time, cur map[string]float64) (fresh, within ma
 	return fresh, within
 }
 
+// quiet are the limits whose refusals are everyday work, not a sign that
+// something fills up: the weekly letter counts them, and no other does.
+var quiet = []string{"office-oldmail-harvest"} // spammers who guess addresses
+
 // refused makes one result of the limits that refuse again and again. from
 // is how many networks met those of one counter, 0 if it cannot say.
 func (w *Watcher) refused(now time.Time, r *refusals, cur map[string]float64, from func(name string) int) Result {
@@ -224,7 +228,7 @@ func (w *Watcher) refused(now time.Time, r *refusals, cur map[string]float64, fr
 	}
 	names := []string{}
 	for name, n := range within {
-		if n >= w.cfg.Limits.Refusals {
+		if n >= w.cfg.Limits.Refusals && !slices.Contains(quiet, name) {
 			names = append(names, name)
 		}
 	}

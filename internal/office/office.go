@@ -334,6 +334,7 @@ type Office struct {
 	otherOffices *officeNames // for the limits people here are held to there
 
 	replaceLimit   *limiter // prekey stock replaces per device
+	streamOpens    *limiter // streams a device opens (hub.go)
 	sendLimit      *limiter
 	lookupLimit    *limiter
 	fedLimit       *limiter
@@ -519,6 +520,7 @@ func New(cfg Config) (*Office, error) {
 		// Limits are far above what a person does; they stop scripts.
 		sendLimit:   newLimiter(sendPerHour, sendBurst),
 		lookupLimit: newLimiter(300, 100),
+		streamOpens: newLimiter(streamsPerHour, streamsBurst),
 		fedLimit:    newLimiter(20000, 2000),
 		domainLimit: newLimiter(30, 10),
 		changeLimit: newLimiter(changesPerHour, changesBurst),

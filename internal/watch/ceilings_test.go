@@ -93,6 +93,24 @@ func TestRefusals(t *testing.T) {
 	step(time.Minute, map[string]float64{"a": 91}, 1, 1)
 }
 
+// Refusing spammers who guess addresses is the limit's everyday work: it is
+// counted for the weekly letter and told in no other.
+func TestQuietRefusals(t *testing.T) {
+	w := &Watcher{cfg: &Config{Server: "one", Limits: Limits{Refusals: 20}}}
+	now := time.Unix(1_800_000_000, 0)
+	var r refusals
+	none := func(string) int { return 0 }
+	w.refused(now, &r, map[string]float64{}, none)
+	res := w.refused(now.Add(time.Minute), &r, map[string]float64{"office-oldmail-harvest": 500, "office-uploads": 3}, none)
+	if res.Outcome == Fail || w.refusedNow["office-oldmail-harvest"] != 500 {
+		t.Errorf("guessed addresses: %+v, counted %v", res, w.refusedNow)
+	}
+	res = w.refused(now.Add(2*time.Minute), &r, map[string]float64{"office-oldmail-harvest": 900, "office-uploads": 30}, none)
+	if res.Outcome != Fail || strings.Contains(res.Detail, "harvest") {
+		t.Errorf("another limit beside them: %+v", res)
+	}
+}
+
 func TestOneCeiling(t *testing.T) {
 	fail := func(check string) Result {
 		return Result{Check: check, Server: "one", Outcome: Fail, Detail: check + "!"}

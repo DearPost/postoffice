@@ -57,8 +57,8 @@ func TestLettersPerHour(t *testing.T) {
 	}
 }
 
-// full makes the hour's letters used up, as after a storm of problems.
-func (p *pair) full(n int) {
+// spent makes the hour's letters used up, as after a storm of problems.
+func (p *pair) spent(n int) {
 	for i := range n {
 		p.one.st.Written = append(p.one.st.Written, p.now.Add(-time.Duration(i)*time.Minute))
 	}
@@ -69,7 +69,7 @@ func (p *pair) full(n int) {
 func TestNewProblemIsNotHeldBack(t *testing.T) {
 	p := newPair(t, "2026-12-24 12:00")
 	p.minutes(10)
-	p.full(lettersPerHour)
+	p.spent(lettersPerHour)
 	p.restart("one")
 	p.fail(checkServer, "two", "нет ответа")
 	p.minutes(6)
@@ -82,7 +82,7 @@ func TestNewProblemIsNotHeldBack(t *testing.T) {
 func TestProblemPutOffIsTold(t *testing.T) {
 	p := newPair(t, "2026-12-24 12:00")
 	p.minutes(10)
-	p.full(lettersPerHour + newsPerHour)
+	p.spent(lettersPerHour + newsPerHour)
 	p.fail(checkServer, "two", "нет ответа")
 	p.minutes(10)
 	p.mend(checkServer, "two")
@@ -94,7 +94,7 @@ func TestProblemPutOffIsTold(t *testing.T) {
 		t.Fatal(show([]Letter{l}))
 	}
 	// And one that lasts, as an alarm.
-	p.full(lettersPerHour + newsPerHour)
+	p.spent(lettersPerHour + newsPerHour)
 	p.fail(checkServer, "two", "нет ответа")
 	p.minutes(30)
 	p.none("the hour's letters are used up again")

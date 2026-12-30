@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -122,7 +123,8 @@ func openStreams(o *testOffice) (n int) {
 
 // A stream tells once that everything stored so far has been sent, after
 // the items, a large one by reference, and after what it says about the
-// prekeys and the record. Letters stored later follow, without another such message.
+// prekeys and the record. Letters stored later follow, without another such
+// message.
 func TestStreamTellsTheInboxWasSent(t *testing.T) {
 	w := newWorld(t, 64<<20, "a.test")
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -437,4 +439,163 @@ func TestOpenStreamsCountAsConnections(t *testing.T) {
 		_, _, status := rawStream(t, addr, streamHead(t, bob, ""))
 		return status == "101"
 	})
+}
+
+// A stream that is to end, because a newer one of its device replaced it,
+// its device was revoked or the office stops, ends after the item on its
+// way. A device that reads slowly would hold it for all that waits
+// otherwise. It does not say that the inbox was sent: it was not.
+func TestEndingStreamSendsNoMore(t *testing.T) {
+	w := newWorld(t, 64<<20, "a.test")
+	ctx := context.Background()
+	a := w.offices["a.test"]
+	l := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+	srv := &http.Server{Handler: a.Office.Handler()}
+	go srv.Serve(l)
+	defer srv.Close()
+	alice := w.user("alice@a.test")
+	for _, c := range []struct {
+		name string
+		end  func(c *client.Client)
+		code websocket.StatusCode
+	}{
+		{"replaced", func(c *client.Client) {
+			for range maxDeviceStreams {
+				tcpStream(t, a, c)
+			}
+		}, websocket.StatusPolicyViolation},
+		{"revoked", func(c *client.Client) {
+			a.hub.dropDevices(c.Device.Address, [][]byte{c.Device.ID})
+		}, websocket.StatusNormalClosure},
+		{"stopping", func(*client.Client) { a.hub.closeAll() }, websocket.StatusGoingAway},
+	} {
+		address := c.name + "@a.test"
+		bob := w.user(address)
+		for range 3 {
+			if err := alice.Post(ctx, fakeEnvelope(address, 20<<10)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ws := dialStream(t, bob, func() net.Conn {
+			s, c := net.Pipe() // nothing passes until the test reads
+			l.conns <- loopbackConn{s}
+			return c
+		})
+		eventually(t, "the first item is on its way", func() bool { return a.pickMem.inUse() > 0 })
+		c.end(bob)
+		eventually(t, "the stream is to end", func() bool {
+			a.hub.mu.Lock()
+			defer a.hub.mu.Unlock()
+			for x := range a.hub.conns[address] {
+				if x.ended {
+					return true
+				}
+			}
+			return false
+		})
+		var got []string
+		for {
+			rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			_, data, err := ws.Read(rctx)
+			cancel()
+			if err != nil {
+				if code := websocket.CloseStatus(err); code != c.code {
+					t.Errorf("%s: closed with %d (%v), want %d", c.name, code, err, c.code)
+				}
+				break
+			}
+			var m dearpost.StreamMessage
+			if err := dearpost.Unmarshal(data, &m); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, m.T)
+		}
+		if !slices.Equal(got, []string{dearpost.StreamItem}) {
+			t.Errorf("%s: the stream sent %q before it closed, want the item on its way", c.name, got)
+		}
+		eventually(t, "its memory is free", func() bool { return a.pickMem.inUse() == 0 })
+	}
+}
+
+// A device opens only so many streams an hour: those replaced end one
+// write later, so maxDeviceStreams alone does not bound the connections it
+// holds. The budget is the device's own: others behind the same network
+// have theirs, and nobody can spend it without the device's key.
+func TestStreamsADeviceOpens(t *testing.T) {
+	w := newWorld(t, 64<<20, "a.test")
+	a := w.offices["a.test"]
+	addr := a.srv.Listener.Addr().String()
+	bob, carol := w.user("bob@a.test"), w.user("carol@a.test")
+	open := func(c *client.Client) string {
+		conn, _, status := rawStream(t, addr, streamHead(t, c, ""))
+		conn.Close()
+		return status
+	}
+	thief := client.New(a.base, &dearpost.Device{ID: bob.Device.ID, Key: carol.Device.Key})
+	thief.Now = w.clk.Now
+	for range 5 {
+		if status := open(thief); status != "401" {
+			t.Fatalf("a stream with another device's key: %s", status)
+		}
+	}
+	for i := range streamsBurst {
+		if status := open(bob); status != "101" {
+			t.Fatalf("stream %d: %s", i+1, status)
+		}
+	}
+	resp, _ := signedDo(t, w, a, bob, http.MethodGet, "/v0/stream", nil)
+	wait, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+	if resp.StatusCode != http.StatusTooManyRequests || err != nil || wait <= 0 {
+		t.Fatalf("a stream past the budget: %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if got, want := a.metrics.limitLines(), []string{`dearpost_limit_refused_total{limit="stream-opens"} 1`}; !slices.Equal(got, want) {
+		t.Errorf("metrics %q, want %q", got, want)
+	}
+	// Its letters still come over the inbox.
+	if _, err := bob.Inbox(context.Background()); err != nil {
+		t.Errorf("the inbox of the device: %v", err)
+	}
+	if status := open(carol); status != "101" {
+		t.Errorf("another device of the network: %s", status)
+	}
+	w.clk.Advance(time.Duration(wait) * time.Second)
+	if status := open(bob); status != "101" {
+		t.Errorf("after Retry-After: %s", status)
+	}
+
+	// After a restart everybody comes back at once, bob too.
+	w.restart("a.test", nil)
+	devices := []*client.Client{bob, carol}
+	for i := range 10 {
+		devices = append(devices, w.user(fmt.Sprintf("person%d@a.test", i)))
+	}
+	heads := make([][]byte, len(devices))
+	for i, c := range devices {
+		heads[i] = streamHead(t, c, "")
+	}
+	answers := make(chan string, len(heads))
+	for _, head := range heads {
+		go func() {
+			_, _, status := rawStream(t, addr, head)
+			answers <- status
+		}()
+	}
+	for range heads {
+		if status := <-answers; status != "101" {
+			t.Errorf("after the restart: %s", status)
+		}
+	}
+}
+
+// A phone that changes between Wi-Fi and mobile data every 20 seconds, all
+// day, opens a stream each time. The apps wait longer than that after a
+// stream that broke within a minute.
+func TestFlakyLineStaysWithinTheStreamBudget(t *testing.T) {
+	l := newLimiter(streamsPerHour, streamsBurst)
+	start := time.Now()
+	for at := time.Duration(0); at < 24*time.Hour; at += 20 * time.Second {
+		if ok, _ := l.allow("phone", start.Add(at)); !ok {
+			t.Fatalf("refused after %v", at)
+		}
+	}
 }

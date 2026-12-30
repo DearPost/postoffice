@@ -69,7 +69,7 @@ One cause is one problem. While a server does not answer, nothing is said about 
 
 A limit that nobody watches would one day refuse the very people it protects. So everything that can run out is compared with its end every minute, and an email comes well before: at 85 % for the disk and 70 % for the rest. It says how full it was a week ago.
 
-A limit that refuses again and again is told too, by its name and the number of refusals. Two things look alike there, and the email says what speaks for which:
+A limit that refuses again and again is told too, by its name and the number of refusals. Only spammers who guess addresses (`oldmail-harvest`) are left to the weekly letter: refusing them is what that limit is for. Two things look alike there, and the email says what speaks for which:
 
 - **You have grown.** Refusals come from many networks, and the open apps and the people have become more. Raise the limit if the server still has room, or take a larger server.
 - **Somebody pushes.** They come from one to three networks. The limit does its work, and there is nothing to change.

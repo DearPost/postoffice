@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"runtime/debug"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/DearPost/postoffice/internal/panics"
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
@@ -112,8 +112,8 @@ func (c *earlyConn) Read(p []byte) (int, error) {
 //
 // What the middleware counts ends with the handler. For a stream it counts
 // nothing that has to last as long as the stream: the hub allows a device
-// two of them, and a listener that limits connections per network
-// (LimitListener) counts one until it is closed.
+// two of them, streamOpens so many an hour, and a listener that limits
+// connections per network (LimitListener) counts one until it is closed.
 func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 	if o.draining.Load() {
 		retryAfter(w, 30*time.Second)
@@ -128,6 +128,12 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	a := o.requireDevice(w, r, nil)
 	if a == nil {
+		return
+	}
+	if ok, wait := o.streamOpens.allow(string(a.deviceID), o.cfg.Now()); !ok {
+		o.metrics.hitLimit("stream-opens")
+		retryAfter(w, wait)
+		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "too many streams opened")
 		return
 	}
 	// The WebSocket library matches a subprotocol in any case and answers
@@ -162,10 +168,11 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 
 // endStreamPanic, deferred, keeps a panic in a goroutine of a stream from
 // taking the whole office down: it logs it, as logPanics does for requests
-// and as silent about whose stream it was, and only the stream ends.
+// and as silent about whose stream it was and what was in it, and only the
+// stream ends.
 func (o *Office) endStreamPanic() {
 	if v := recover(); v != nil {
-		o.log.Error("stream panicked", "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+		o.log.Error("stream panicked", "panic", panics.Kind(v), "stack", string(debug.Stack()))
 	}
 }
 
@@ -252,7 +259,8 @@ func (o *Office) serveStream(sc *streamConn, c *websocket.Conn) {
 	}
 	// Items are paged by their delivery order. Commits are ordered, so
 	// whatever arrives later sorts after the cursor and no item is sent
-	// twice on one connection.
+	// twice on one connection. A stream that is to end stops after the
+	// item under way; the device gets the rest on its next stream.
 	var cursor int64
 	flush := func() error {
 		var held *memHold // for the item being sent
@@ -269,6 +277,9 @@ func (o *Office) serveStream(sc *streamConn, c *websocket.Conn) {
 				s := &page[i]
 				if held, err = o.pickMem.hold(ctx, memFor(inlineSize(s)), streamMemWait); err != nil {
 					return err
+				}
+				if sc.ending() {
+					return nil
 				}
 				it, ok, err := o.loadItem(ctx, s)
 				if err == nil && ok {
@@ -289,19 +300,21 @@ func (o *Office) serveStream(sc *streamConn, c *websocket.Conn) {
 	if err := flush(); err != nil {
 		return
 	}
-	// The record may have changed while the device was away: a confirmation
-	// or a revocation leaves no item. The hub has known the stream since
-	// before this reads the version, so any later change comes through
-	// recordAt.
-	if v, err := o.store.RecordVersion(ctx, sc.deviceID); err == nil {
-		if err := send(dearpost.StreamMessage{T: dearpost.StreamRecord, Version: v}, nil); err != nil {
+	if !sc.ending() { // else items may be left
+		// The record may have changed while the device was away: a
+		// confirmation or a revocation leaves no item. The hub has known the
+		// stream since before this reads the version, so any later change
+		// comes through recordAt.
+		if v, err := o.store.RecordVersion(ctx, sc.deviceID); err == nil {
+			if err := send(dearpost.StreamMessage{T: dearpost.StreamRecord, Version: v}, nil); err != nil {
+				return
+			}
+		}
+		// The device need not ask the inbox as well. This comes last, so
+		// that a device that then closes the stream knows all.
+		if err := send(dearpost.StreamMessage{T: dearpost.StreamInboxSent}, nil); err != nil {
 			return
 		}
-	}
-	// The device need not ask the inbox as well. This comes last, so that
-	// a device that then closes the stream knows all.
-	if err := send(dearpost.StreamMessage{T: dearpost.StreamInboxSent}, nil); err != nil {
-		return
 	}
 	ping := time.NewTicker(45 * time.Second)
 	defer ping.Stop()

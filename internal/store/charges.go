@@ -105,8 +105,9 @@ func occupancyKeys(inline, remote bool) []string {
 
 // reservationKeys name the counters of an upload not accepted yet: its
 // sender share (the sender, or its bucket for a sender of another post
-// office; see shareOf) and its sending domain ("d:"). They name the
-// party itself, live or not: they count only uploads in flight.
+// office; see shareOf), its sending domain and its name under a private
+// suffix ("d:"). They name the party itself, live or not: they count only
+// uploads in flight.
 func (s *Store) reservationKeys(sender, domain string, remote bool) []string {
 	var keys []string
 	if sender != "" {
@@ -115,6 +116,9 @@ func (s *Store) reservationKeys(sender, domain string, remote bool) []string {
 	}
 	if domain != "" {
 		keys = append(keys, "d:"+domain)
+	}
+	if name := suffixName(sender, domain); remote && name != "" {
+		keys = append(keys, "d:"+name)
 	}
 	return keys
 }
@@ -225,7 +229,8 @@ func (w *wtx) accept(m itemMeta, expires int64) error {
 
 // chargeEnvelope charges an accepted envelope to its sender share (the
 // sender, or its bucket for a sender of another post office), its sending
-// domain and the total of all, until its expiry.
+// domain, its name there if that is a private suffix, and the total of
+// all, until its expiry.
 func (w *wtx) chargeEnvelope(sender, domain string, remote bool, charge, expires int64) error {
 	until := chargeEnd(expires)
 	parties := [][]byte{partyAll}
@@ -236,8 +241,15 @@ func (w *wtx) chargeEnvelope(sender, domain string, remote bool, charge, expires
 		}
 		parties = append(parties, p)
 	}
-	if domain != "" {
-		p, err := w.partyCharge(partyDomain, domain, remote, until)
+	domains := []string{domain}
+	if remote {
+		domains = append(domains, suffixName(sender, domain))
+	}
+	for _, d := range domains {
+		if d == "" {
+			continue
+		}
+		p, err := w.partyCharge(partyDomain, d, remote, until)
 		if err != nil {
 			return err
 		}

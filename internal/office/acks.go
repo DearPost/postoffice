@@ -36,6 +36,10 @@ const (
 	// sends one after another; a second one waits if the first one's answer
 	// was lost on the way.
 	acksPerDevice = 2
+	// maxRequestAcks bounds one request, so that the devices whose
+	// acknowledgements wait behind it wait for a few transactions. An app
+	// acknowledges what one page of the inbox brought, 100 items at most.
+	maxRequestAcks = 1000
 	// streamAcks bounds the acknowledgements of one stream waiting to be
 	// written; past it the stream reads no more until they are.
 	streamAcks = 64

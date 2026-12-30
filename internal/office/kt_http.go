@@ -217,10 +217,10 @@ func (o *Office) authHistoryDevice(r *http.Request, address string) ([]byte, err
 	} else if !ok {
 		return nil, errUnauthorized
 	}
-	if o.verifySigned(p, key) != nil || !o.nonces.use(p.Signer, p.Nonce, now, 2*dearpost.MaxClockSkew) {
+	if o.verifySigned(p, key) != nil {
 		return nil, errUnauthorized
 	}
-	return id, nil
+	return id, o.signerProved(p.Signer, p.Nonce, now)
 }
 
 // homeDeviceKey returns the key of a device of the address its person has
@@ -265,7 +265,7 @@ func (o *Office) handleKTHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		o.internal(w, err)
+		o.authFailed(w, err)
 		return
 	}
 	since, ok := uintParam(w, r, "since")
@@ -572,9 +572,7 @@ func (o *Office) handleFedKTCosign(w http.ResponseWriter, r *http.Request) {
 		}
 		o.kt.cosignFailures.refund(client)
 	}
-	if ok, wait := o.fedLimit.allow(registrable(domain), o.cfg.Now()); !ok {
-		retryAfter(w, wait)
-		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
+	if !o.countOffice(w, domain) {
 		return
 	}
 	if o.kt.witness.catchesUp(domain) {

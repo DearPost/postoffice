@@ -137,7 +137,7 @@ func (o *Office) handleSend(w http.ResponseWriter, r *http.Request) {
 		}
 		body = bytes.NewReader(data)
 	}
-	release, ok := o.takeSlot(w, r, senderSlot(a.person), n)
+	release, ok := o.takeSlot(w, r, o.senderSlot(a.person), n)
 	if !ok {
 		return
 	}
@@ -216,7 +216,7 @@ func (o *Office) handleFedDeliver(w http.ResponseWriter, r *http.Request) {
 	}
 	// The slot is the domain's from the first byte, so idle deliveries
 	// count against its cap even before they name their sender.
-	release, ok := o.takeSlot(w, r, domainSlot(domain), n)
+	release, ok := o.takeSlot(w, r, o.domainSlot(domain), n)
 	if !ok {
 		return
 	}
@@ -515,16 +515,15 @@ func (o *Office) streamFailed(w http.ResponseWriter, err error) {
 	o.writeDeliveryResult(w, err)
 }
 
-// slot names who an upload in flight counts against: a local sender or
-// the registrable domain of another post office.
-type slot struct {
-	key   string
-	limit int64
+// senderSlot and domainSlot are the caps of an upload in flight of its
+// owner: a local sender, or the domain of another post office (dom).
+func (o *Office) senderSlot(address string) []capKey {
+	return []capKey{{&o.upCount, "s:" + address, uploadsPerSender}}
 }
 
-func senderSlot(address string) slot { return slot{"s:" + address, uploadsPerSender} }
-
-func domainSlot(domain string) slot { return slot{"d:" + registrable(domain), uploadsPerDomain} }
+func (o *Office) domainSlot(domain string) []capKey {
+	return domCaps(&o.upCount, "d:", domOf(domain), 1, uploadsPerDomain)
+}
 
 // takeSlot takes the caps of an upload of n bytes in flight, before any
 // byte of it is read: by count for its owner, and its memory. An upload
@@ -534,8 +533,8 @@ func domainSlot(domain string) slot { return slot{"d:" + registrable(domain), up
 // it, so a sender behind a carrier's NAT is not crowded out by others on
 // the same address, and a post office on one address has all of its
 // domain's uploads (PROTOCOL.md, section 9.2).
-func (o *Office) takeSlot(w http.ResponseWriter, r *http.Request, owner slot, n int64) (func(), bool) {
-	counts := []capKey{{&o.upCount, owner.key, owner.limit}}
+func (o *Office) takeSlot(w http.ResponseWriter, r *http.Request, owner []capKey, n int64) (func(), bool) {
+	counts := owner
 	var sizes []capKey
 	if headAuthOf(r) == nil {
 		narrow, wide := networkKeys(o.clientAddr(r), false)
@@ -863,7 +862,7 @@ func (o *Office) forward(w http.ResponseWriter, r *http.Request, u *store.Upload
 	timeout := 30*time.Second + time.Duration(size)*time.Second/time.Duration(minOfficeRate)
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	_, ok = o.remoteSeen(w, r, cctx, domain, outbound{
+	_, ok = o.remoteSeen(w, r, cctx, domain, info.To, outbound{
 		method: http.MethodPost,
 		path:   "/v0/federation/envelopes",
 		signer: fromDomain,
@@ -1121,7 +1120,7 @@ func (o *Office) handleUploadPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snd := deviceSender(a)
-	release, ok := o.takeSlot(w, r, senderSlot(a.person), n)
+	release, ok := o.takeSlot(w, r, o.senderSlot(a.person), n)
 	if !ok {
 		return
 	}

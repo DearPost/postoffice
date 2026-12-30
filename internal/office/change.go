@@ -102,7 +102,7 @@ func (o *Office) readAwayOwner(w http.ResponseWriter, r *http.Request, now time.
 		return nil, nil, false
 	}
 	if err != nil {
-		o.internal(w, err)
+		o.authFailed(w, err)
 		return nil, nil, false
 	}
 	person, err := o.personOf(ctx, rec.Address)

@@ -24,8 +24,10 @@ const shareFloor = dearpost.MaxEnvelopeSize + maxSmallBody
 // domain. The shares count what a sender or domain had accepted over its
 // letters' 7 days, picked up or not (store/charges.go). The share of
 // another post office is keyed by its registrable domain, so subdomains do
-// not multiply it, and all other post offices together hold at most
-// RemoteShare of the cache, so local senders always keep room.
+// not multiply it; under a private suffix, whose names cost nothing, by
+// the suffix, of which the store gives each name a part (store/names.go).
+// All other post offices together hold at most RemoteShare of the cache,
+// so local senders always keep room.
 //
 // The quota also says how many repeat tags the envelope's party keeps
 // (store/repeats.go), so that a party within its share never loses one:
@@ -39,7 +41,7 @@ func (o *Office) quota(fromDomain string) store.Quota {
 	q := store.Quota{SenderShare: min(c, max(shareFloor, int64(float64(c)*o.cfg.SenderShare)))}
 	if fromDomain != "" && !o.isLocal(fromDomain) {
 		q.DomainShare = min(c, max(shareFloor, int64(float64(c)*o.cfg.DomainShare)))
-		q.SenderDomain = registrable(fromDomain)
+		q.SenderDomain = domOf(fromDomain).group
 		q.Remote = true
 		q.RemoteShare = min(c, max(shareFloor, int64(float64(c)*o.cfg.RemoteShare)))
 		q.Tags = q.DomainShare / store.ChargeOf(0)
@@ -94,11 +96,12 @@ func (o *Office) inlineReserve() int64 {
 // together within the reservation, and from one post office its domain
 // share of what the reservation holds.
 func (o *Office) returnQuota(fromDomain string) store.InlineQuota {
-	r := o.inlineReserve()
+	r, d := o.inlineReserve(), domOf(fromDomain)
 	return store.InlineQuota{
 		Bytes:       r,
 		DomainItems: max(1000, int64(float64(r/returnCharge)*o.cfg.DomainShare)),
-		Domain:      registrable(fromDomain),
+		Domain:      d.group,
+		Name:        d.name,
 	}
 }
 
@@ -140,19 +143,18 @@ func returnItem(sender string, rn dearpost.ReturnNotice, now time.Time) store.It
 // for the wake-up, and handleFedReturn answers on the step, like an
 // envelope, so the answer does not show whether the sender is online.
 func (o *Office) deliverReturn(ctx context.Context, sender string, rn dearpost.ReturnNotice, fromDomain string) error {
+	now := o.cfg.Now()
 	rec, err := o.mailboxRecord(ctx, sender)
-	if noMailbox(err) {
-		return nil // sender address is gone or closed; nothing to do
-	}
-	if err != nil {
+	switch {
+	case noMailbox(err):
+		// Nobody has the address: the notice goes the same way, and the
+		// store drops it (putInline).
+		rec = dearpost.AddressRecord{Address: sender}
+	case err != nil:
 		return err
 	}
-	now := o.cfg.Now()
 	devices := activeDeviceIDs(rec, now)
-	if len(devices) == 0 {
-		return nil // no active device left
-	}
-	pair := registrable(fromDomain) + " " + rec.Address
+	pair := domOf(fromDomain).group + " " + rec.Address
 	if ok, _ := o.returnLimit.peek(pair, now); !ok {
 		o.metrics.hitLimit("returns")
 		return nil
@@ -160,8 +162,6 @@ func (o *Office) deliverReturn(ctx context.Context, sender string, rn dearpost.R
 	err = o.store.PutInline(ctx, returnItem(rec.Address, rn, now), devices, o.returnQuota(fromDomain))
 	var full *store.FullError
 	switch {
-	case errors.Is(err, store.ErrNotFound):
-		return nil // the devices left meanwhile
 	case errors.Is(err, store.ErrRepeat):
 		return nil // taken before; the answer to it was lost
 	case errors.As(err, &full):
@@ -510,11 +510,12 @@ func (o *Office) housekeeping(ctx context.Context) {
 	o.settlePeople(ctx)
 	o.expireReturns(ctx)
 	o.nonces.cleanup(now)
+	o.fedLimit.cleanup(now)
 	o.ab.cleanup(now)
 	o.om.cleanup(now)
 	o.acceptKeys.cleanup(now)
 	o.adjustStep(ctx, now)
-	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.changeLimit, o.partLimit, o.replaceLimit, o.streamOpens, o.ownLookups, o.returnLimit, o.newDomainKeys} {
+	for _, l := range []*limiter{o.signerRate, o.sendLimit, o.lookupLimit, o.domainLimit, o.changeLimit, o.partLimit, o.replaceLimit, o.streamOpens, o.ownLookups, o.returnLimit, o.newDomainKeys} {
 		l.cleanup(now)
 	}
 	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit, o.selfAddLimit, o.identityFailures, o.strangers.failures} {

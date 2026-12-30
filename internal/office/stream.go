@@ -126,7 +126,17 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "a stream request has no body")
 		return
 	}
+	// guardConn counts no stream: two are open per device. Checking who
+	// asks counts like that of any other request.
+	check := o.checkCaps(r, "hd:")
+	if !takeAll(1, check...) {
+		o.metrics.refusedNetwork.Add(1)
+		o.metrics.hitLimit("stream-check")
+		o.tooMany(w, dearpost.ErrCodeRateLimited, busyRetry, busyNetwork)
+		return
+	}
 	a := o.requireDevice(w, r, nil)
+	giveAll(1, check...)
 	if a == nil {
 		return
 	}

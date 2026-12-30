@@ -115,6 +115,7 @@ func (s *Store) PinDomainKey(ctx context.Context, domain string, fingerprint []b
 		return false, ErrPinsBusy
 	}
 	s.pins[domain] = pendingPin{fingerprint: bytes.Clone(fingerprint), firstSeen: now.Unix() - now.Unix()%86400}
+	s.seenOn(domain, s.pins[domain].firstSeen)
 	s.pinsWaiting.Store(int32(len(s.pins)))
 	s.kick(&s.pinJob)
 	return true, nil

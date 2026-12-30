@@ -151,6 +151,9 @@ type InlineQuota struct {
 	// over their expiry, and so its repeat tags; 0 = no limit.
 	DomainItems int64
 	Domain      string // the other post office's domain; "" for items this office makes
+	// Name is the other post office's name if Domain is a private suffix,
+	// else "": it gets a part of DomainItems (names.go).
+	Name string
 }
 
 // MaxInline is the largest inline item.
@@ -442,10 +445,12 @@ const maxBody = 33 << 20
 // post office (q.Domain set) is remembered like an envelope (repeats.go):
 // the same item from that domain again returns ErrRepeat at once, with no
 // check and no charge. Another item under the kind, address and id of one
-// stored is accepted and dropped. It returns ErrNotFound when none of the
-// devices is left, a *FullError over a cap, and ErrTooLarge for an item
-// over MaxInline or over the whole reservation. It never touches the cache
-// area, so it works while the area is full or broken.
+// stored is accepted and dropped, and so is one from another post office
+// for an address nobody has or without a device left; for an item of this
+// post office that is ErrNotFound. It returns a *FullError over a cap, and
+// ErrTooLarge for an item over MaxInline or over the whole reservation. It
+// never touches the cache area, so it works while the area is full or
+// broken.
 func (s *Store) PutInline(ctx context.Context, it Item, devices [][]byte, q InlineQuota) error {
 	return s.wtx(ctx, func(w *wtx) error { return w.putInline(it, devices, q) })
 }
@@ -454,7 +459,7 @@ func (s *Store) PutInline(ctx context.Context, it Item, devices [][]byte, q Inli
 // store an item together with other changes.
 func (w *wtx) putInline(it Item, devices [][]byte, q InlineQuota) error {
 	s := w.s
-	if len(devices) == 0 {
+	if len(devices) == 0 && q.Domain == "" {
 		return errors.New("store: item without devices")
 	}
 	if it.Kind == KindEnvelope {
@@ -468,7 +473,10 @@ func (w *wtx) putInline(it Item, devices [][]byte, q InlineQuota) error {
 		return err
 	}
 	if gone {
-		return ErrNotFound
+		if q.Domain == "" {
+			return ErrNotFound
+		}
+		devices = nil
 	}
 	it.Address = place
 	var tag []byte
@@ -487,15 +495,9 @@ func (w *wtx) putInline(it Item, devices [][]byte, q InlineQuota) error {
 	if err := w.checkInline(q, charge, s.now()); err != nil {
 		return err
 	}
-	var cur itemMeta
-	err = scanMeta(w.row(s.ws.itemByKey, it.Kind, it.Address, it.ID), &cur)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if err == nil {
-		// Another item under the name of one stored: accepted and dropped
-		// at once, so that its charges and the space it holds back are
-		// those of an item stored after the first was picked up.
+	// Accepted and dropped at once, with the charges and the space it
+	// holds back of an item stored and picked up.
+	drop := func() error {
 		if err := w.chargeNotice(q, charge, it.Expires); err != nil {
 			return err
 		}
@@ -504,12 +506,25 @@ func (w *wtx) putInline(it Item, devices [][]byte, q InlineQuota) error {
 		}
 		return w.hold(occupancyKeys(true, false), charge)
 	}
+	var cur itemMeta
+	err = scanMeta(w.row(s.ws.itemByKey, it.Kind, it.Address, it.ID), &cur)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil {
+		return drop() // another item under the name of one stored
+	}
 	present, err := w.presentDevices(it.Address, devices)
 	if err != nil {
 		return err
 	}
 	if len(present) == 0 {
-		return ErrNotFound
+		if q.Domain == "" {
+			return ErrNotFound
+		}
+		// Nobody has the address, or no device: neither the answer nor
+		// what is left of the post office's cap tells it.
+		return drop()
 	}
 	if err := w.rememberNotice(tag, party, it.Expires); err != nil {
 		return err
@@ -545,6 +560,11 @@ func (w *wtx) rememberNotice(tag []byte, p tagParty, expires int64) error {
 func (w *wtx) chargeNotice(q InlineQuota, charge, expires int64) error {
 	if q.Domain == "" {
 		return nil
+	}
+	if q.Name != "" {
+		if err := w.chargeNoticeOf(q.Name, charge, expires); err != nil {
+			return err
+		}
 	}
 	return w.chargeNoticeOf(q.Domain, charge, expires)
 }
@@ -587,6 +607,19 @@ func (w *wtx) checkInline(q InlineQuota, charge int64, now time.Time) error {
 		}
 		if n >= q.DomainItems {
 			return &FullError{Scope: ScopeDomain, RetryAfter: inlineRetry}
+		}
+		if q.Name != "" {
+			p, err := w.s.chargedParty(w, partyNotices, q.Name, true)
+			if err != nil {
+				return err
+			}
+			_, own, err := w.chargeSum(p, now.Unix())
+			if err != nil {
+				return err
+			}
+			if own > 0 && float64(own+1) > nameLimit(q.DomainItems, n-own, 1) {
+				return &FullError{Scope: ScopeDomain, RetryAfter: inlineRetry}
+			}
 		}
 	}
 	return nil
@@ -761,6 +794,11 @@ func (s *Store) checkQuota(db quotaDB, q Quota, sender, domain string, charge in
 		}
 		if err := checkShare(db, ScopeDomain, party, "d:"+domain, q.DomainShare, charge, now); err != nil {
 			return err
+		}
+		if name := suffixName(sender, domain); q.Remote && name != "" {
+			if err := s.checkName(db, name, domain, party, q.DomainShare, charge, now); err != nil {
+				return err
+			}
 		}
 	}
 	if err := checkTotal(db, ScopeTotal, "*", total, charge, now); err != nil {

@@ -208,15 +208,10 @@ const (
 func (o *Office) requestCaps(r *http.Request) ([]capKey, *headAuth, string) {
 	narrow, wide := networkKeys(o.clientAddr(r), false)
 	n := int64(o.cfg.NetworkRequests)
-	busy := "too many requests from your network at once"
 	if kind := headAuthKind(r); kind != "" {
-		// Checking the headers holds a slot of its own kind, for the
-		// moments it takes, so neither unauthenticated bodies nor the
-		// other kind (other post offices' keys may need fetching) can
-		// keep it from running.
-		check := []capKey{{&o.requests, kind + narrow, n}, {&o.requests, kind + "w:" + wide, 4 * n}}
+		check := o.checkCaps(r, kind)
 		if !takeAll(1, check...) {
-			return check, nil, busy
+			return check, nil, busyNetwork
 		}
 		ha := o.authHead(r, kind)
 		giveAll(1, check...)
@@ -226,11 +221,23 @@ func (o *Office) requestCaps(r *http.Request) ([]capKey, *headAuth, string) {
 			return []capKey{{&o.requests, "d:" + id, deviceRequests}, {&o.requests, "a:" + ha.device.person, addressRequests}},
 				ha, "too many requests from your device at once"
 		case ha != nil:
-			return []capKey{{&o.requests, "o:" + registrable(ha.domain), 4 * n}},
+			return domCaps(&o.requests, "o:", domOf(ha.domain), 1, 4*n),
 				ha, "too many requests from your post office at once"
 		}
 	}
-	return []capKey{{&o.requests, narrow, n}, {&o.requests, "w:" + wide, 4 * n}}, nil, busy
+	return []capKey{{&o.requests, narrow, n}, {&o.requests, "w:" + wide, 4 * n}}, nil, busyNetwork
+}
+
+const busyNetwork = "too many requests from your network at once"
+
+// checkCaps are the caps that checking a request's headers counts against,
+// for the moments it takes. They are of their own kind, so neither
+// unauthenticated bodies nor the other kind (other post offices' keys may
+// need fetching) can keep it from running.
+func (o *Office) checkCaps(r *http.Request, kind string) []capKey {
+	narrow, wide := networkKeys(o.clientAddr(r), false)
+	n := int64(o.cfg.NetworkRequests)
+	return []capKey{{&o.requests, kind + narrow, n}, {&o.requests, kind + "w:" + wide, 4 * n}}
 }
 
 // headAuth is a request authenticated from its headers by guardConn: a
@@ -411,13 +418,27 @@ func writeCBOR(w http.ResponseWriter, status int, v any) {
 		http.Error(w, "encode", http.StatusInternalServerError)
 		return
 	}
+	writeRaw(w, status, data)
+}
+
+// writeRaw writes an answer already encoded, exactly as it is.
+func writeRaw(w http.ResponseWriter, status int, data []byte) {
 	w.Header().Set("Content-Type", dearpost.ContentType)
 	// With its length declared, an answer is whole once flushed, also
 	// while the office still drops the rest of a body it did not read
 	// (closeUnread).
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(status)
-	w.Write(data)
+	writeFlow(w, data)
+}
+
+// writeFlow writes the body of an answer under the floor for devices, so a
+// reader that stopped does not hold what the request holds. Another post
+// office gets the lower floor of the two as well: its answers are small.
+func writeFlow(w http.ResponseWriter, data []byte) {
+	fw := newFlowWriter(w, minDeviceRate)
+	defer fw.done()
+	fw.Write(data)
 }
 
 // writeEmpty answers status without a body. Its Content-Length of 0 makes
@@ -610,6 +631,11 @@ func (o *Office) recordOf(ctx context.Context, a *deviceAuth) (dearpost.AddressR
 // time that the device was here lately. So its device is read all the
 // same, before it is refused.
 func (o *Office) verifyDevice(ctx context.Context, p *dearpost.ParsedRequestAuth, pending *dearpost.AddressRecord) (*deviceAuth, error) {
+	// Before the memory, so that this refusal takes the same time whether
+	// the device is in it or not.
+	if err := o.signerBlocked(p.Signer, o.cfg.Now()); err != nil {
+		return nil, err
+	}
 	mark := o.store.KnownMark()
 	a := o.deviceInMemory(p)
 	known := a != nil
@@ -619,13 +645,17 @@ func (o *Office) verifyDevice(ctx context.Context, p *dearpost.ParsedRequestAuth
 			return nil, err
 		}
 	}
-	if o.verifySigned(p, a.cert.DeviceKey) != nil || !o.nonces.use(p.Signer, p.Nonce, o.cfg.Now(), 2*dearpost.MaxClockSkew) {
+	proved := errUnauthorized
+	if o.verifySigned(p, a.cert.DeviceKey) == nil {
+		proved = o.signerProved(p.Signer, p.Nonce, o.cfg.Now())
+	}
+	if proved != nil {
 		if known {
 			if _, err := o.signingDevice(ctx, p, pending); err != nil {
 				return nil, err
 			}
 		}
-		return nil, errUnauthorized
+		return nil, proved
 	}
 	if !known && a.stored != nil {
 		o.store.RememberDevice(a.deviceID, *a.stored, mark)
@@ -836,6 +866,15 @@ func (o *Office) verifyOffice(ctx context.Context, p *dearpost.ParsedRequestAuth
 	if err != nil {
 		return "", err
 	}
+	// The caller counts the request against the rate of the domain once it
+	// is proved. One past it is refused before the work, like one of a
+	// device (signerBlocked).
+	if ok, wait := o.fedLimit.peek(domain, now); !ok {
+		return "", &errLater{"office-rate", wait}
+	}
+	if err := o.nonceRoom("office:"+domain, now); err != nil {
+		return "", err
+	}
 	d, err := o.resolver.descriptor(ctx, domain, who)
 	switch {
 	case errors.Is(err, errLookupsBusy):
@@ -874,7 +913,7 @@ func (o *Office) verifyOffice(ctx context.Context, p *dearpost.ParsedRequestAuth
 	if !ok {
 		return "", errKeyWaits // the key changed while the request was checked
 	}
-	if !o.nonces.use("office:"+domain, p.Nonce, now, 2*dearpost.MaxClockSkew) {
+	if !o.nonces.use("office:"+domain, p.Nonce, now) {
 		return "", errUnauthorized
 	}
 	return domain, nil
@@ -901,12 +940,7 @@ func (o *Office) requireOffice(w http.ResponseWriter, r *http.Request) (string, 
 			return "", false
 		}
 	}
-	if ok, wait := o.fedLimit.allow(registrable(domain), o.cfg.Now()); !ok {
-		retryAfter(w, wait)
-		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
-		return "", false
-	}
-	return domain, true
+	return domain, o.countOffice(w, domain)
 }
 
 func pathAddress(w http.ResponseWriter, r *http.Request) (string, bool) {

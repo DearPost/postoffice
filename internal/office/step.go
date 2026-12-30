@@ -103,6 +103,10 @@ var steppedRoutes = map[string]bool{
 	"POST /v0/federation/address/{address}/prekeys": true,
 	"POST /v0/federation/envelopes":                 true,
 	"POST /v0/federation/returns":                   true,
+	"PUT /v0/settings":                              true,
+	"POST /v0/reports":                              true,
+	"POST /v0/federation/reports":                   true,
+	"POST /v0/federation/kt/cosign/{witness}":       true,
 }
 
 // ----- the anchor of a request's step -----
@@ -157,8 +161,11 @@ func (c *bodyClock) mark() {
 // length the requester could choose: a fetch from its post office, the
 // answer of another post office it may run, a wait for its own other
 // request, work in proportion to the size it chose.
-func anchor(r *http.Request) {
-	if c := clockOf(r); c != nil {
+func anchor(r *http.Request) { anchorOf(r.Context()) }
+
+// anchorOf is anchor with the context of the request.
+func anchorOf(ctx context.Context) {
+	if c, _ := ctx.Value(bodyClockKey{}).(*bodyClock); c != nil {
 		c.mark()
 	}
 }
@@ -278,7 +285,7 @@ func (s *stepWriter) send() {
 	}
 	s.ResponseWriter.WriteHeader(s.status)
 	if len(s.buf) > 0 {
-		s.ResponseWriter.Write(s.buf)
+		writeFlow(s.ResponseWriter, s.buf)
 	}
 }
 

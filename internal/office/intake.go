@@ -87,6 +87,32 @@ func (o *Office) networkCaps() (narrow, wide int64) {
 	return max(o.unauthMem.total/16, maxSmallBody), max(o.unauthMem.total/8, 2*maxSmallBody)
 }
 
+// openSmall is the size of a body that every registration, rebind and
+// device adding itself stays below: a registration takes about 70 KB and
+// its attestation at most 64 KiB, a record of ten devices about 100 KB.
+// Larger ones together get a quarter of the unauthenticated pool, so they
+// never keep these out.
+const openSmall = 256 << 10
+
+// openCaps are the caps of an unauthenticated body of n bytes. The small
+// ones of a network count apart from its large ones, and get half as much:
+// it takes 12 networks (/24 or /48) at their cap to fill the rest of the
+// pool.
+func (o *Office) openCaps(r *http.Request, n int64) []capKey {
+	narrow, wide := networkKeys(o.clientAddr(r), false)
+	nc, wc := o.networkCaps()
+	if n <= openSmall {
+		return []capKey{{&o.inNetwork, narrow, nc / 2}, {&o.inNetwork, "w:" + wide, wc / 2}}
+	}
+	return []capKey{{&o.inNetwork, "l:" + narrow, nc}, {&o.inNetwork, "lw:" + wide, wc}, {&o.inNetwork, "large", o.unauthMem.total / 4}}
+}
+
+// pressedRate is the floor of unauthenticated bodies while more than half
+// of their pool is taken: 32 kbit/s, half of a 64 kbit/s link. A body of
+// openSmall then holds its memory for a minute and a half at most, not
+// five. A variable for tests.
+var pressedRate int64 = 4 << 10
+
 // smallCap bounds the small-body memory of a budget that one party (an
 // address, or another post office) holds at once.
 func smallCap(b *budget) int64 {
@@ -298,6 +324,9 @@ func (o *Office) readCharged(w http.ResponseWriter, r *http.Request, n, rate int
 			more := newCap - int64(cap(data))
 			if !takeAll(more, caps...) {
 				o.metrics.refusedNetwork.Add(1)
+				if b == o.unauthMem {
+					o.metrics.hitLimit("open-bodies")
+				}
 				retryAfter(w, busyRetry)
 				writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 				return nil, false
@@ -318,6 +347,10 @@ func (o *Office) readCharged(w http.ResponseWriter, r *http.Request, n, rate int
 			grown := make([]byte, len(data), newCap)
 			copy(grown, data)
 			data = grown
+		}
+		fr.rate = rate
+		if b == o.unauthMem && b.inUse() > b.total/2 {
+			fr.rate = max(rate, pressedRate)
 		}
 		k, err := fr.Read(data[len(data):cap(data)])
 		data = data[:len(data)+k]
@@ -349,21 +382,23 @@ func (o *Office) readOpen(w http.ResponseWriter, r *http.Request, rate int64) ([
 	if !ok {
 		return nil, false
 	}
-	narrow, wide := networkKeys(o.clientAddr(r), false)
-	nc, wc := o.networkCaps()
-	return o.readCharged(w, r, n, rate, o.unauthMem,
-		capKey{&o.inNetwork, narrow, nc}, capKey{&o.inNetwork, "w:" + wide, wc})
+	return o.readCharged(w, r, n, rate, o.unauthMem, o.openCaps(r, n)...)
 }
 
 // readSigned reads the small body of a request authenticated from its
 // headers into budget b, within the cap of its sender there, and checks
 // it against the signed hash.
 func (o *Office) readSigned(w http.ResponseWriter, r *http.Request, p *dearpost.ParsedRequestAuth, b *budget, sender string, limit, rate int64) ([]byte, bool) {
+	return o.readSignedWithin(w, r, p, b, limit, rate, capKey{&b.small, sender, smallCap(b)})
+}
+
+// readSignedWithin is readSigned within the given caps.
+func (o *Office) readSignedWithin(w http.ResponseWriter, r *http.Request, p *dearpost.ParsedRequestAuth, b *budget, limit, rate int64, caps ...capKey) ([]byte, bool) {
 	n, ok := bodySize(w, r, limit)
 	if !ok {
 		return nil, false
 	}
-	body, ok := o.readCharged(w, r, n, rate, b, capKey{&b.small, sender, smallCap(b)})
+	body, ok := o.readCharged(w, r, n, rate, b, caps...)
 	if !ok {
 		return nil, false
 	}
@@ -463,12 +498,23 @@ func (o *Office) officeHead(w http.ResponseWriter, r *http.Request) (*dearpost.P
 		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
 		return nil, "", false
 	}
-	if ok, wait := o.fedLimit.allow(registrable(domain), now); !ok {
-		retryAfter(w, wait)
-		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
+	// A domain that has not proved itself yet pays once it has
+	// (readOfficeBody): anyone can name it.
+	if p.BodyHashed() && !o.countOffice(w, domain) {
 		return nil, "", false
 	}
 	return p, domain, true
+}
+
+// countOffice counts a request of another post office that proved itself
+// against the rate of its domain, and answers it when that is spent.
+func (o *Office) countOffice(w http.ResponseWriter, domain string) bool {
+	ok, wait := o.fedLimit.allow(domain, o.cfg.Now())
+	if !ok {
+		o.metrics.hitLimit("office-rate")
+		o.tooMany(w, dearpost.ErrCodeRateLimited, wait, "")
+	}
+	return ok
 }
 
 // readOffice authenticates a request signed by another post office and
@@ -486,7 +532,8 @@ func (o *Office) readOffice(w http.ResponseWriter, r *http.Request, limit int64)
 func (o *Office) readOfficeBody(w http.ResponseWriter, r *http.Request, p *dearpost.ParsedRequestAuth, limit int64) (string, []byte, bool) {
 	if p.BodyHashed() {
 		domain, _ := officeDomain(p) // verified by officeHead
-		body, ok := o.readSigned(w, r, p, o.sendMem, "office:"+registrable(domain), limit, minOfficeRate)
+		caps := domCaps(&o.sendMem.small, "office:", domOf(domain), max(0, r.ContentLength), smallCap(o.sendMem))
+		body, ok := o.readSignedWithin(w, r, p, o.sendMem, limit, minOfficeRate, caps...)
 		return domain, body, ok
 	}
 	body, ok := o.readOpen(w, r, minOfficeRate)
@@ -502,7 +549,7 @@ func (o *Office) readOfficeBody(w http.ResponseWriter, r *http.Request, p *dearp
 		return "", nil, false
 	}
 	domain, ok := o.verifyOfficeOrFail(w, r, p)
-	if !ok {
+	if !ok || !o.countOffice(w, domain) {
 		return "", nil, false
 	}
 	return domain, body, true
@@ -510,9 +557,13 @@ func (o *Office) readOfficeBody(w http.ResponseWriter, r *http.Request, p *dearp
 
 func (o *Office) authFailed(w http.ResponseWriter, err error) {
 	var tooMany *errNewDomains
+	var later *errLater
 	switch {
 	case errors.Is(err, errUnauthorized):
 		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
+	case errors.As(err, &later):
+		o.metrics.hitLimit(later.name)
+		o.tooMany(w, dearpost.ErrCodeRateLimited, later.wait, "too many requests; try again later")
 	case errors.Is(err, store.ErrPinsBusy):
 		// Many post offices seen for the first time at once: their keys
 		// are pinned in a moment.

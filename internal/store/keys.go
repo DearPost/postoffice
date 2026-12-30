@@ -91,6 +91,9 @@ func (s *Store) bucketOf(domain, sender string) string {
 // is live, else under its overflow group (liveName).
 func (s *Store) shareOf(sender, domain string, remote bool) (name, resKey string) {
 	if remote {
+		if name := suffixName(sender, domain); name != "" {
+			domain = name // the names of a private suffix share no sender
+		}
 		b := s.bucketOf(domain, sender)
 		return b, "b:" + b
 	}

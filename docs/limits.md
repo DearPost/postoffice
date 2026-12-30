@@ -6,13 +6,15 @@ How the post office bounds memory and requests in flight, and the limits that ho
   - [Why it does not pay to abuse](#why-it-does-not-pay-to-abuse)
 - [What an address holds](#what-an-address-holds)
   - [The owner always gets through](#the-owner-always-gets-through)
-  - [When a limit is reached](#when-a-limit-is-reached)
 - [Push tokens](#push-tokens)
 - [Memory](#memory)
 - [Requests in flight](#requests-in-flight)
 - [Old email](#old-email)
 - [Letters, uploads and acknowledgements](#letters-uploads-and-acknowledgements)
+- [Requests an hour](#requests-an-hour)
+- [Other post offices](#other-post-offices)
 - [Abuse resistance](#abuse-resistance)
+- [When a limit is reached](#when-a-limit-is-reached)
 
 ## What a person has, and when more comes back
 
@@ -72,21 +74,6 @@ The identity key may be in the hands of somebody else: with a stolen device, or 
 
 Cancelling a deletion changes no record, so no such limit concerns it.
 
-### When a limit is reached
-
-`dearpost_limit_refused_total{limit="…"}` in `/metrics` counts the refusals of each limit, never for whom. People should not meet these limits, so a number that grows means that a limit has become too small, or that somebody tries to use the office up:
-
-| `limit` | What was refused |
-|---|---|
-| `record-size` | A record above its maxima, also one another post office served |
-| `devices-waiting` | A fifth device that waits |
-| `log-places` | A version while too many of the address wait for the log |
-| `record-versions` | A change without room for its versions |
-| `self-add-network` | A record from a device no address knows, from a network that sent too many |
-| `history-device`, `history-network` | A key history: too many for the device; too many requests from the network that did not verify |
-| `history-memory` | A key history while the memory for answers to devices was in use |
-| `blocks` | A new sender on a full list |
-
 ## Push tokens
 
 A device registers its push token with the push gateway through the office, sealed, so the office cannot see whether the token is real. The gateway tells it later: `gone` means that Apple or Google call the token invalid. Many of those count against the gateway, which then slows pushes to the new devices of the whole office ([Push gateway limits](push-gateway-limits.md#pushes-to-tokens-never-accepted)).
@@ -95,7 +82,7 @@ So a device with 3 `gone` answers in a day, or a person with 4 on all devices to
 
 ## Memory
 
-No memory is held for bytes a client has not sent. A request signed with the body hash is checked before its body is read, and an envelope streams into the cache with one buffer of about 144 KiB. Small bodies that cannot be checked first wait in a pool of their own, limited per client network.
+No memory is held for bytes a client has not sent. A request signed with the body hash is checked before its body is read, and an envelope streams into the cache with one buffer of about 144 KiB. Small bodies that cannot be checked first wait in a pool of their own, limited per client network ([below](#bodies-that-cannot-be-checked-first)).
 
 Senders, devices picking up letters and the workers that send returns to other post offices have budgets of their own that never lend to each other, so a sender can never tell from its answers that a device is fetching or a return is going out:
 
@@ -107,7 +94,23 @@ A key history goes out record by record from the budget for pickups, so it takes
 
 Uploads in flight are limited per sender and per other post office. Only those whose headers cannot be checked first are also limited per client network, by count and by size, so a sender behind a carrier's NAT is not crowded out by others on its address.
 
-Answers of other post offices are read within caps. A body that stalls or comes below the floor is cut off and answered 408 `slow-upload`, which clients take as a sign to send the same bytes again; a client that goes away mid-body gets no answer.
+Answers of other post offices are read within caps. A body that stalls or comes below the floor is cut off and answered 408 `slow-upload`, which clients take as a sign to send the same bytes again; a client that goes away mid-body gets no answer. The office's own answers go out under the same floor for devices: a client may take 30 seconds without a byte, and 1 KiB/s on average after the first 30 seconds. An answer of 1 MiB may so take 17 minutes, and one that a client stopped taking ends after 30 seconds.
+
+What is passed on from another post office, a record or a refusal, stays counted in the senders' budget until the client has taken it, with the client's bodies: at most a sixteenth of the budget per person, at least 2 MiB. That is about 35 records of 60 KB at once. Above it the answer is 503 with `Retry-After`.
+
+### Bodies that cannot be checked first
+
+A registration, a rebind and the record of a device that adds itself carry the keys they are checked with, so their body is read first. Their pool is a sixteenth of the memory, at least 16 MiB, and takes bytes only as they arrive.
+
+| | Up to 256 KiB | Over 256 KiB, up to 1 MiB |
+|---|---|---|
+| Who sends them | Every registration (about 70 KB, and an attestation of at most 64 KiB), every rebind, a record of up to 25 devices | A record with more devices than that |
+| Of the pool | All that the others leave: at least three quarters | At most a quarter |
+| One IPv4 address or IPv6 /64 | 512 KiB | 1 MiB |
+| One /24 or /48 | 1 MiB | 2 MiB |
+
+- While more than half of the pool is taken, a body has to come at 4 KiB/s on average after the first 30 seconds, not 1 KiB/s. A registration of 170 KB passes at about 2.4 KiB/s then, and at 0.9 KiB/s otherwise.
+- **The ceiling:** 12 networks (/24 or /48) that each hold 1 MiB, and send it again every minute and a half, about 1 Mbit/s in all. Then registrations, rebinds and new devices are told to come back in 10 seconds. Letters, pickups and revoking a device do not use this pool.
 
 ## Requests in flight
 
@@ -163,6 +166,44 @@ Limits that nobody reaches by writing and reading letters. Each refusal is count
 
 **Returns.** 1000 returned letters are 33 a day for a month, all to people at one post office of whom none opened the app for a week. The other way to get there is an office that loses its cache, which returns every waiting letter: that takes 143 letters a day to its people in that week.
 
+## Requests an hour
+
+Every request a device signs counts against one rate, whatever it asks for: 12,000 an hour, 3,000 at once. So does every request signed by an identity key, per address. Several addresses in one app are several devices, each with its own rate.
+
+The busiest honest hour that was worked out is an app that comes back after three weeks: 500 letters to fetch over a line that breaks (1,010 requests), 100 of its own letters of the largest size going out in parts of 1 MiB (3,500), lookups, keys, settings and streams opened anew (300). If an old build asks twice for everything, that is 9,600. The rate allows 15,000 in the first hour.
+
+- A request counts once its signature proved the device, so nobody else can use the rate up. A device past its rate is refused before the signature is checked.
+- The answer is `429 rate-limited` with `Retry-After`, a few seconds at most: one request comes back every 0.3 seconds. The apps take it as "later", as for any other limit.
+- One device at its rate costs about 4 seconds of one processor core an hour. The office checks about 3,000 signatures a second per core, so 900 devices at their rate would fill one core.
+- One request acknowledges at most 1,000 items, four writes. An app acknowledges what a page of the inbox brought, 100 items at most. A larger one is answered 400.
+- Checking who opens a stream counts against the network like the check of any other request, for the moment it takes; the open stream does not.
+
+**Nonces.** The office remembers the nonce of every signed request for 10 to 20 minutes, 16 bytes of a keyed hash each, so that no request passes twice. It never forgets one early.
+
+- A device at its rate leaves at most 3,000 + 12,000 × 20/60 = 7,000 of them, another post office at its rate 8,700.
+- All together are 1,048,576 at most, about 40 to 50 MB. That is 870 signed requests a second for 20 minutes.
+- While three quarters are taken, whoever has 500 of them already waits, and the others go on. When all are taken everybody waits, at most 20 minutes; the answer says how long. An office with more than about 600 signed requests a second for 20 minutes and more needs a larger `maxNonces`: at 100 requests a person a day that is half a million people.
+
+## Other post offices
+
+The limits of another post office count for its registrable domain: the public suffix and one label more. Subdomains of one domain share them, and share its age and standing: `mail.example.com` and `example.com` are one. So do the departments of a university that run post offices of their own; if they are more than one budget holds, they need domains of their own.
+
+Names under a suffix that a service gives out to anyone, such as `duckdns.org`, cost nothing. They count as that suffix, in the same numbers as one registrable domain, and each name has a part of them:
+
+- A name alone gets a quarter, and less while others under the suffix take much: what is left is shared so that a new name always finds room. With 10 names that take all they can, a quiet one still finds a sixth of its quarter, with 60 a twentieth.
+- Each name has its own age and its own standing, so a report about one does not lower the others.
+
+| Per registrable domain, or per suffix | Limit | One name under a suffix |
+|---|---|---|
+| Requests | 20,000 an hour, 2,000 at once | a quarter |
+| Requests in flight | 1,024 | a quarter |
+| Uploads in flight | 64 | a quarter |
+| The cache | a quarter of it (`-domain-share`), over 7 days | a quarter of that |
+| First letters a day | 50, growing by 50 a day to 1,550, more with replies | its own limit by age, at most a quarter of 1,550 for the suffix |
+| Addresses that do not exist | 200 a day, and one for every 5 that do | 200, within 800 for the suffix |
+
+**Who meets them first.** A small office at home under a dynamic-DNS name whose suffix others misuse: its letters wait and go out later, none is lost. A domain of its own takes it out of that. An office of 10,000 people that sends 50,000 letters a week of 300 KB needs 15 GB a week here, more than the quarter of a 5 GB cache: watch `dearpost_cache_refused_total{limit="domain"}` ([Sizing the cache](envelopes.md#sizing-the-cache)).
+
 ## Abuse resistance
 
 The office resists abuse as PROTOCOL.md section 13 describes:
@@ -178,3 +219,37 @@ The office resists abuse as PROTOCOL.md section 13 describes:
 Its own people are held to the limits of other post offices before they are asked, per post office rather than per domain: the domains discovery finds at one host and port, or under one domain key, share one budget. So a burst of letters to people who exist across several domains of one post office is never refused there.
 
 A known gap: reports count against the address they are about, not against the other addresses of the same registration account.
+
+## When a limit is reached
+
+`dearpost_limit_refused_total{limit="…"}` in `/metrics` counts the refusals by the limit that was hit, never for whom. Those of [old email](#old-email) and of [letters, uploads and acknowledgements](#letters-uploads-and-acknowledgements) are in their own tables; the others:
+
+| `limit` | What ran out |
+|---|---|
+| `signer-rate` | The requests of one device or identity key |
+| `office-rate` | The requests of another post office |
+| `nonces` | The memory for nonces |
+| `acks-per-request` | More than 1,000 acknowledgements in one request |
+| `open-bodies` | A network's part of the pool for bodies that cannot be checked first |
+| `stream-check` | A network's checks of who opens a stream, at once |
+| `passed-on` | One person's part of the memory for what other post offices answer |
+| `domain-letters`, `sender-letters` | First letters of another post office, or of one of its people |
+| `domain-misses`, `writer-misses` | Addresses that do not exist, asked for by another post office, or by one of its people |
+| `lookups` | Different addresses one person here looked up in a day |
+| `stream-opens` | Streams one device opened |
+| `descriptor-lookups`, `new-domains` | Post offices seen for the first time: at once, and in a day under one registrable domain |
+| `push-tokens` | [Push tokens](#push-tokens) that turned out to be invalid |
+| `record-size` | A record above its maxima, also one another post office served |
+| `devices-waiting` | A fifth device that waits |
+| `log-places` | A version while too many of the address wait for the log |
+| `record-versions` | A change without room for its versions |
+| `self-add-network` | A record from a device no address knows, from a network that sent too many |
+| `history-device`, `history-network` | A key history: too many for the device; too many requests from the network that did not verify |
+| `history-memory` | A key history while the memory for answers to devices was in use |
+| `blocks` | A new sender on a full list |
+
+All of them should stay at or near zero. One that keeps growing is too small for the office, or somebody tries to use it up. Every refusal but `acks-per-request`, `record-size` and `blocks` names a time after which the same request passes.
+
+**What the counters take.** Each limit counts for at most 200,000 devices, addresses or networks at once, 100,000 for networks that are not signed in, about 25 MB. When all are taken, a tenth goes: those that have most of their limit back. They start again with everything, so nobody is refused for it, and whoever is at the limit stays there however many new ones come. That takes 10 to 40 milliseconds, once for every 20,000 new ones.
+
+`decode` counts what was too deep or too large to decode ([PROTOCOL.md, section 3.2](https://github.com/DearPost/protocol/blob/main/PROTOCOL.md#32-encoding)). `broken-answers` is no limit: another post office answered with something that breaks the rules of the protocol, so the app got `office-down` in its place and asks again later.

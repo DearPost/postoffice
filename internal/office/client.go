@@ -124,7 +124,7 @@ func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
 	var lr dearpost.LookupResponse
 	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
 	defer cancel()
-	raw, ok := o.remoteSeen(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + ktSinceQuery(since), signer: fromDomain, small: req, limit: maxLookupAnswer, lookup: true}, &lr, miss.settle)
+	raw, ok := o.remoteSeen(w, r, ctx, domain, address, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + ktSinceQuery(since), signer: fromDomain, small: req, limit: maxLookupAnswer, lookup: true}, &lr, miss.settle)
 	if !ok {
 		return
 	}
@@ -176,7 +176,7 @@ func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
 	var b dearpost.PrekeyBundle
 	ctx, cancel := context.WithTimeout(r.Context(), fedTimeout)
 	defer cancel()
-	raw, ok := o.remoteSeen(w, r, ctx, domain, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + "/prekeys" + ktSinceQuery(since), signer: fromDomain, small: req, limit: maxLookupAnswer, lookup: true}, &b, miss.settle)
+	raw, ok := o.remoteSeen(w, r, ctx, domain, address, outbound{method: http.MethodPost, path: "/v0/federation/address/" + url.PathEscape(address) + "/prekeys" + ktSinceQuery(since), signer: fromDomain, small: req, limit: maxLookupAnswer, lookup: true}, &b, miss.settle)
 	if !ok {
 		return
 	}
@@ -229,7 +229,7 @@ func (o *Office) remote(w http.ResponseWriter, r *http.Request, ctx context.Cont
 // hashes and signatures cover them exactly (PROTOCOL.md 16.3), so the
 // office never re-encodes what it relays.
 func (o *Office) remoteRaw(w http.ResponseWriter, r *http.Request, ctx context.Context, domain string, out outbound, v any) ([]byte, bool) {
-	return o.remoteSeen(w, r, ctx, domain, out, v, nil)
+	return o.remoteSeen(w, r, ctx, domain, "", out, v, nil)
 }
 
 // decodeAnswer decodes the answer of another post office, and counts one over
@@ -244,7 +244,8 @@ func (o *Office) decodeAnswer(data []byte, v any) error {
 
 // remoteSeen is remoteRaw that also shows seen the status and the body of
 // the other post office's answer, or status 0 if there was none, before it
-// is passed on.
+// is passed on. address is the one the request is about, if any: an answer
+// about another one is not passed on (relay.go).
 //
 // A device returns a letter that no post office took after 7 days on which
 // the reason lay with the recipient (section 8.4), so what it is told must
@@ -252,7 +253,7 @@ func (o *Office) decodeAnswer(data []byte, v any) error {
 // failure of the other post office, office-down with 503 one of ours. What
 // the other post office refuses with a reason of its own, such as
 // no-prekeys, cache-full or rate-limited, is passed on as it came.
-func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.Context, domain string, out outbound, v any, seen func(status int, data []byte)) ([]byte, bool) {
+func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.Context, domain, address string, out outbound, v any, seen func(status int, data []byte)) ([]byte, bool) {
 	ans, err := o.fed.call(ctx, domain, out)
 	// The other post office answers when it likes, and the sender may run
 	// it: the step counts from its answer (step.go).
@@ -282,7 +283,11 @@ func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "")
 		return nil, false
 	}
-	defer ans.release()
+	if !o.passOn(r, ans) {
+		o.metrics.hitLimit("passed-on")
+		o.refuseBusy(w)
+		return nil, false
+	}
 	if ans.status == http.StatusUnauthorized {
 		// The other post office refuses us, not the device: it cannot check
 		// our key now, for example for a minute after we changed it.
@@ -302,29 +307,56 @@ func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.
 			writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "")
 			return nil, false
 		}
+		pass := passableRefusal(&e, len(ans.data), address)
+		anchor(r) // checking takes as long as the other post office makes it
+		if !pass {
+			o.metrics.hitLimit("broken-answers")
+			writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "bad answer from the remote post office")
+			return nil, false
+		}
 		// An error with a proof of an empty index, or with a move pointer
 		// and the record it is checked against (address-moved), is
 		// relayed as it came.
 		writeRaw(w, ans.status, ans.data)
 		return nil, false
 	}
-	// The bytes outlive the answer's buffer.
-	data := bytes.Clone(ans.data)
 	if v == nil {
-		return data, true
+		return ans.data, true
 	}
-	if err := o.decodeAnswer(data, v); err != nil {
+	if err := o.decodeAnswer(ans.data, v); err != nil {
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "bad answer from the remote post office")
 		return nil, false
 	}
-	return data, true
+	if !numbersPass(v) {
+		o.metrics.hitLimit("broken-answers")
+		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "bad answer from the remote post office")
+		return nil, false
+	}
+	return ans.data, true
 }
 
-// writeRaw writes a CBOR answer exactly as it was received.
-func writeRaw(w http.ResponseWriter, status int, data []byte) {
-	w.Header().Set("Content-Type", dearpost.ContentType)
-	w.WriteHeader(status)
-	w.Write(data)
+// passOn keeps the memory of another post office's answer until the client
+// has taken what is passed on of it, within what one person may hold at
+// once (smallCap). It reports false, and keeps nothing, above that.
+func (o *Office) passOn(r *http.Request, ans answer) bool {
+	party, _ := networkKeys(o.clientAddr(r), false)
+	if ha := headAuthOf(r); ha != nil && ha.device != nil {
+		party = ha.device.person
+	}
+	n := int64(cap(ans.data))
+	c := capKey{&o.sendMem.small, party, smallCap(o.sendMem)}
+	if !takeAll(n, c) {
+		ans.release()
+		return false
+	}
+	drop := func() {
+		giveAll(n, c)
+		ans.release()
+	}
+	if !afterAnswer(r, drop) {
+		drop() // outside Handler (tests)
+	}
+	return true
 }
 
 func (o *Office) handleAck(w http.ResponseWriter, r *http.Request) {
@@ -334,6 +366,11 @@ func (o *Office) handleAck(w http.ResponseWriter, r *http.Request) {
 	}
 	var req dearpost.AckRequest
 	if !decode(w, body, &req) {
+		return
+	}
+	if len(req.Acks) > maxRequestAcks {
+		o.metrics.hitLimit("acks-per-request")
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "at most 1000 acknowledgements in one request")
 		return
 	}
 	queued := capKey{&o.pickups, "acks:" + string(a.deviceID), acksPerDevice}

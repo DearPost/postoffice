@@ -331,7 +331,8 @@ func (w *wtx) recount() error {
 		}
 	}
 	// The reservations of senders of other post offices count in their
-	// buckets, which only the key names.
+	// buckets, which only the key names, and for their names under a
+	// private suffix.
 	rows, err := w.tx.QueryContext(w.ctx, `SELECT sender, sender_domain, SUM(charge), COUNT(*) FROM items
 		WHERE body_key IS NOT NULL AND state IN (0, 3) AND sender <> '' AND remote = 1 GROUP BY sender, sender_domain`)
 	if err != nil {
@@ -347,15 +348,22 @@ func (w *wtx) recount() error {
 			return err
 		}
 		_, k := w.s.shareOf(sender, domain, true)
-		b := buckets[k]
-		buckets[k] = usage{b.bytes + u.bytes, b.items + u.items}
+		keys := []string{k}
+		if name := suffixName(sender, domain); name != "" {
+			keys = append(keys, "d:"+name)
+		}
+		for _, k := range keys {
+			b := buckets[k]
+			buckets[k] = usage{b.bytes + u.bytes, b.items + u.items}
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	for k, u := range buckets {
-		if _, err := w.tx.ExecContext(w.ctx, `INSERT INTO cache_usage(key, bytes, items) VALUES (?, ?, ?)`, k, u.bytes, u.items); err != nil {
+		if _, err := w.tx.ExecContext(w.ctx, `INSERT INTO cache_usage(key, bytes, items) VALUES (?, ?, ?)
+			ON CONFLICT(key) DO UPDATE SET bytes = bytes + excluded.bytes, items = items + excluded.items`, k, u.bytes, u.items); err != nil {
 			return err
 		}
 	}

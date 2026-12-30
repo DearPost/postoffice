@@ -10,8 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/net/publicsuffix"
-
+	"github.com/DearPost/postoffice/internal/regdomain"
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
@@ -452,25 +451,11 @@ func (c *expiringSet) cleanup(now time.Time) {
 	}
 }
 
-// registrable returns the registrable domain of a domain: its public suffix
-// and one more label ("mail.example.co.uk" gives "example.co.uk"). Limits
-// apply per registrable domain, so many subdomains, which anyone can make
-// with a wildcard DNS record, count as one post office.
-//
-// Under a suffix of the private section of the Public Suffix List (a
-// service that gives out names to anyone: github.io, duckdns.org,
-// netlify.app, pages.dev, ...) it returns that suffix: its names cost
-// nothing and need no proof of anything, so all of them together count as
-// one registrable domain. Each name gets a part of its limits (dom).
+// registrable returns the registrable domain of a domain, or the private
+// suffix it is under (regdomain.Of).
 func registrable(domain string) string {
-	if suffix, icann := publicsuffix.PublicSuffix(domain); !icann && strings.Contains(suffix, ".") {
-		return suffix
-	}
-	r, err := publicsuffix.EffectiveTLDPlusOne(domain)
-	if err != nil {
-		return domain
-	}
-	return r
+	group, _ := regdomain.Of(domain)
+	return group
 }
 
 // dom is a post office's domain as its limits see it. group is its
@@ -487,14 +472,11 @@ type dom struct {
 
 // namePart: a name under a private suffix gets a namePart-th of the
 // suffix's limits.
-const namePart = 4
+const namePart = regdomain.NamePart
 
 func domOf(domain string) dom {
-	d := dom{group: registrable(domain)}
-	if n, err := publicsuffix.EffectiveTLDPlusOne(domain); err == nil && n != d.group {
-		d.name = n
-	}
-	return d
+	group, name := regdomain.Of(domain)
+	return dom{group: group, name: name}
 }
 
 // decr counts one fewer of k in m, dropping it at none.

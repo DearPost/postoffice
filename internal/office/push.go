@@ -633,10 +633,11 @@ func (o *Office) handlePushRegister(w http.ResponseWriter, r *http.Request) {
 	case err == nil && status == http.StatusOK:
 	case err == nil && (status == http.StatusBadRequest || status == http.StatusForbidden):
 		// About the sealed token or the app: the device can act on it.
+		// Nothing else a gateway may add is for a device.
 		if e.Error == "" {
 			e.Error = dearpost.ErrCodeBadRequest
 		}
-		writeCBOR(w, status, e)
+		writeErr(w, status, e.Error, e.Message)
 		return
 	default:
 		if status == http.StatusUnauthorized {

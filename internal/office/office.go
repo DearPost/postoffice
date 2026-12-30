@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -336,16 +337,18 @@ type Office struct {
 	ab        *abuse
 	om        *oldMail
 
-	acceptKeys *acceptanceKeys
-	issuedMu   sync.Mutex // one name at a time into issuedFile
+	descriptors ownDescriptors // signed lately
+	acceptKeys  *acceptanceKeys
+	issuedMu    sync.Mutex // one name at a time into issuedFile
 
 	otherOffices *officeNames // for the limits people here are held to there
 
+	signerRate     *limiter // all signed requests of a device or an identity key (signers.go)
 	replaceLimit   *limiter // prekey stock replaces per device
 	streamOpens    *limiter // streams a device opens (hub.go)
 	sendLimit      *limiter
 	lookupLimit    *limiter
-	fedLimit       *limiter
+	fedLimit       *officeRate
 	domainLimit    *limiter
 	returnLimit    *limiter // return notices, per other post office and person (cache.go)
 	changeLimit    *limiter // changes, moves and deletions of an address, per device (change.go)
@@ -536,10 +539,11 @@ func New(cfg Config) (*Office, error) {
 		om:           om,
 		otherOffices: newOfficeNames(),
 		// Limits are far above what a person does; they stop scripts.
+		signerRate:  newLimiter(signerPerHour, signerBurst),
 		sendLimit:   newLimiter(sendPerHour, sendBurst),
 		lookupLimit: newLimiter(300, 100),
 		streamOpens: newLimiter(streamsPerHour, streamsBurst),
-		fedLimit:    newLimiter(20000, 2000),
+		fedLimit:    newOfficeRate(20000, 2000),
 		domainLimit: newLimiter(30, 10),
 		changeLimit: newLimiter(changesPerHour, changesBurst),
 		returnLimit: newLimiter(returnsPerPerson/dearpost.ReturnNoticeTTL.Hours(), returnsPerPerson),
@@ -696,7 +700,10 @@ func (o *Office) Descriptor(domain string) (dearpost.OfficeDescriptor, error) {
 
 // signedDescriptor is Descriptor for any domain with addresses given out
 // here, served now or not: the proofs of key transparency carry it, which a
-// person gets for their own address also while its domain is suspended.
+// person gets for their own address also while its domain is suspended. A
+// signature is used again for descriptorKept, unless anything the
+// descriptor says has changed: anyone may ask for one, as often as they
+// like.
 func (o *Office) signedDescriptor(domain string) (dearpost.OfficeDescriptor, error) {
 	d := dearpost.OfficeDescriptor{
 		V:            dearpost.Version,
@@ -708,7 +715,6 @@ func (o *Office) signedDescriptor(domain string) (dearpost.OfficeDescriptor, err
 		KTStart:      uint64(o.kt.genStart),
 		VRFKey:       o.kt.vrf.Public(),
 		Registration: o.cfg.Registration, // apps ask for a sign-in only where it is needed
-		ValidUntil:   uint64(o.cfg.Now().Add(30 * 24 * time.Hour).Unix()),
 	}
 	d.KeyChange = o.keyChange
 	if o.isOwnDomain(domain) {
@@ -717,8 +723,65 @@ func (o *Office) signedDescriptor(domain string) (dearpost.OfficeDescriptor, err
 	if len(o.push.gateways) > 0 {
 		d.PushGateway = o.push.gateways[0] // informative; devices ask GET /v0/push/gateways
 	}
-	err := d.Sign(o.key)
-	return d, err
+	now := o.cfg.Now()
+	if kept, ok := o.descriptors.get(d, now); ok {
+		return kept, nil
+	}
+	says := d
+	d.ValidUntil = uint64(now.Add(30 * 24 * time.Hour).Unix())
+	if err := d.Sign(o.key); err != nil {
+		return d, err
+	}
+	o.descriptors.put(says, d, now)
+	return d, nil
+}
+
+const (
+	descriptorKept  = 5 * time.Minute
+	keptDescriptors = 1000 // domains whose descriptor is kept: about 12 MB
+)
+
+// ownDescriptors keeps the descriptors signed lately, by domain.
+type ownDescriptors struct {
+	mu sync.Mutex
+	m  map[string]ownDescriptor
+}
+
+type ownDescriptor struct {
+	says   dearpost.OfficeDescriptor // without its time and signature
+	signed dearpost.OfficeDescriptor
+	at     time.Time
+}
+
+func (k ownDescriptor) fresh(now time.Time) bool {
+	age := now.Sub(k.at)
+	return age >= 0 && age < descriptorKept
+}
+
+// get returns the descriptor signed lately that says what says does.
+func (c *ownDescriptors) get(says dearpost.OfficeDescriptor, now time.Time) (dearpost.OfficeDescriptor, bool) {
+	c.mu.Lock()
+	k, ok := c.m[says.Domain]
+	c.mu.Unlock()
+	if !ok || !k.fresh(now) || !reflect.DeepEqual(k.says, says) {
+		return dearpost.OfficeDescriptor{}, false
+	}
+	return k.signed, true
+}
+
+func (c *ownDescriptors) put(says, signed dearpost.OfficeDescriptor, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.m[says.Domain]; !ok && len(c.m) >= keptDescriptors {
+		maps.DeleteFunc(c.m, func(_ string, k ownDescriptor) bool { return !k.fresh(now) })
+		if len(c.m) >= keptDescriptors {
+			return // signed for each request until some are old
+		}
+	}
+	if c.m == nil {
+		c.m = map[string]ownDescriptor{}
+	}
+	c.m[says.Domain] = ownDescriptor{says, signed, now}
 }
 
 // ----- Records -----
@@ -809,16 +872,20 @@ type shareKey struct {
 }
 
 // shareOf is the share of a device's one-time prekeys a claimant without
-// history draws from: its post office's, or its own for a local writer.
+// history draws from: its registrable domain's, or its own for a local
+// writer. All names under a private suffix draw from one share: a claim
+// past it gets the last-resort prekey, so no letter waits for it.
 func (o *Office) shareOf(c claimant, device string) []shareKey {
 	if c.domain != "" {
-		return []shareKey{{o.ab.domainShares, keyedName(o.sec.memory, "domain-share", device, c.domain)}}
+		return []shareKey{{o.ab.domainShares, keyedName(o.sec.memory, "domain-share", device, domOf(c.domain).group)}}
 	}
 	return []shareKey{{o.ab.writerShares, keyedName(o.sec.memory, "writer-share", device, c.writer)}}
 }
 
-// allowOneTime takes a token from the device limiter and from every share
-// only if all of them have one, so a refused claim spends nothing.
+// allowOneTime takes a token from the device limiter and from every share,
+// or none if one of them has none left, so a refused claim spends nothing.
+// They are asked first, so that a claim that will be refused does not hold
+// a token for a moment that another at the same time would get.
 func (o *Office) allowOneTime(now time.Time, l *limiter, key string, shares ...shareKey) bool {
 	if _, blocked := l.blocked(key, now); blocked {
 		return false
@@ -828,11 +895,16 @@ func (o *Office) allowOneTime(now time.Time, l *limiter, key string, shares ...s
 			return false
 		}
 	}
-	for _, s := range shares {
-		s.l.allow(s.key, now)
+	all := append([]shareKey{{l, key}}, shares...)
+	for i, s := range all {
+		if ok, _ := s.l.allow(s.key, now); !ok {
+			for _, taken := range all[:i] {
+				taken.l.refund(taken.key)
+			}
+			return false
+		}
 	}
-	ok, _ := l.allow(key, now)
-	return ok
+	return true
 }
 
 // lastResortBundle returns the record of a local address with the

@@ -29,7 +29,7 @@ func TestRegistrationWhileNetworksHoldThePool(t *testing.T) {
 	for i, size := range []int{1 << 20, openSmall} {
 		for n := range networks {
 			for host := range 2 * (1 << 20) / size { // two addresses' worth, in one /24
-				h := signedHead(t, "/v0/envelopes", size, alice.Device.ID, alice.Device.Key, w.clk.Now(), false)
+				h := signedHead(t, alice.Base+"/v0/envelopes", size, alice.Device.ID, alice.Device.Key, w.clk.Now(), false)
 				h.Set("X-Forwarded-For", fmt.Sprintf("203.0.%d.%d", n, host+1))
 				c := rawPost(t, o, "/v0/envelopes", size, h)
 				conns = append(conns, c)
@@ -61,7 +61,7 @@ func TestSlowBodiesMakeRoomUnderPressure(t *testing.T) {
 	// send trickles a small body and returns the status it gets.
 	send := func() int {
 		const size = 40
-		h := signedHead(t, "/v0/prekeys", size, alice.Device.ID, alice.Device.Key, w.clk.Now(), false)
+		h := signedHead(t, alice.Base+"/v0/prekeys", size, alice.Device.ID, alice.Device.Key, w.clk.Now(), false)
 		c := rawPost(t, o, "/v0/prekeys", size, h)
 		defer c.Close()
 		go func() {

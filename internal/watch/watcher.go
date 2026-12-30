@@ -66,9 +66,18 @@ type Watcher struct {
 	office metricsWindow
 	boxes  containersSeen
 	facts  ServerFacts
-	certs  map[string]int
-	mailed mailer
-	noPeer string // why the last fetch failed
+	near   *http.Client // for nginx on this server
+	proc   string       // /proc, or a test's
+	kills  killed
+	// Open apps, as the office said in this round.
+	streams int
+	// What the limits refused: those of the office, of the firewall and
+	// nginx as the helper counts them, and of nginx itself.
+	officeRefused, frontRefused, webRefused refusals
+	refusedNow                              map[string]int // in this round, for the week
+	certs                                   map[string]int
+	mailed                                  mailer
+	noPeer                                  string // why the last fetch failed
 }
 
 // job is a check that is done less often than every round, beside it.
@@ -84,7 +93,7 @@ type job struct {
 func New(cfg *Config, log *slog.Logger) (*Watcher, error) {
 	w := &Watcher{
 		cfg: cfg, log: log, now: time.Now, usage: diskUsage, mx: net.DefaultResolver.LookupMX, srv: net.DefaultResolver, smtpPort: "25",
-		http: watchHTTP(),
+		http: watchHTTP(), near: &http.Client{Timeout: requestTime}, proc: "/proc",
 	}
 	st, err := loadState(filepath.Join(cfg.StateDir, stateFile))
 	if err != nil {
@@ -218,6 +227,8 @@ func (w *Watcher) Round(ctx context.Context) {
 		in.Results = append(in.Results, w.askedLately())
 	}
 	depend(in.Results, w.cfg.Server)
+	w.facts.Full = w.st.Highs.list(w.now())
+	in.Refused, w.refusedNow = w.refusedNow, nil
 	facts := w.facts
 	w.st.Facts = &facts
 	if len(w.certs) > 0 {
@@ -320,6 +331,9 @@ func depend(results []Result, self string) {
 			unknown = alone || anyOffice || r.Outcome == Fail && anyLog
 		case checkMetrics:
 			unknown = has(checkOffice) || has(checkContainer)
+		case checkRefusals:
+			// Whatever it did not take while it stood still came again.
+			unknown = r.Outcome == Fail && (has(checkOffice) || has(checkContainer))
 		}
 		if unknown {
 			r.Outcome, r.Detail = Unknown, ""

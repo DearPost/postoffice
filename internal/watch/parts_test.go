@@ -101,7 +101,7 @@ echo '{"queue_name":"deferred","queue_id":"B","arrival_time":`+fmt.Sprint(now.Ad
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []ContainerFact{{"office", "0123456789ab", "running", true, 2, true}, {"dns", "ff", "restarting", false, 0, false}}; !slices.Equal(f.Containers, want) {
+	if want := []ContainerFact{{Name: "office", ID: "0123456789ab", Status: "running", Running: true, Restarts: 2, OutOfMemory: true}, {Name: "dns", ID: "ff", Status: "restarting"}}; !slices.Equal(f.Containers, want) {
 		t.Errorf("containers %+v", f.Containers)
 	}
 	if f.Queue == nil || f.Queue.Messages != 2 || !f.Queue.OldestOurs.Equal(now.Add(-2*time.Hour)) {

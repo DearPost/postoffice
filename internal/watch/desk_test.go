@@ -40,6 +40,8 @@ type pair struct {
 	paused bool
 	noMail bool
 	sent   []Letter
+	full   []Full         // how full things are on two
+	refuse map[string]int // by its limits, in every round
 }
 
 func newPair(t *testing.T, start string) *pair {
@@ -109,7 +111,7 @@ func (p *pair) minute() {
 	p.now = p.now.Add(time.Minute)
 	facts := &ServerFacts{DiskFree: 62, Backup: p.now.Add(-5 * time.Hour)}
 	if p.runs("two") {
-		in := round{Paused: p.paused, Results: p.results("two")}
+		in := round{Paused: p.paused, Results: p.results("two"), Refused: p.refuse}
 		w := Result{Check: checkWatcher, Server: "one"}
 		if asked := p.two.st.Asked; asked.IsZero() {
 			w.Outcome = Unknown
@@ -118,7 +120,7 @@ func (p *pair) minute() {
 		}
 		in.Results = append(in.Results, w)
 		depend(in.Results, "two")
-		p.two.st.Facts = facts
+		p.two.st.Facts = &ServerFacts{DiskFree: facts.DiskFree, Backup: facts.Backup, Full: p.full}
 		p.two.step(p.now, in)
 	}
 	if p.runs("one") {

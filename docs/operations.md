@@ -24,9 +24,10 @@ No addresses, no IP addresses, no per-sender or per-domain figures, nothing per 
 
 Alert on `dearpost_returns_oldest_pending_seconds` above a day or two: another post office has not taken returns for that long, and they are given up after 7 days (`dearpost_returns_given_up_total`).
 
-Two other pages explain the metrics of their topics:
+Three other pages explain the metrics of their topics:
 
 - [Sizing the cache](envelopes.md#metrics): whether the cache size fits, and refusals by limit;
+- [Limits](limits.md#when-a-limit-is-reached): refusals by the limits that people should never meet;
 - [Key transparency](key-transparency.md#metrics): the state of the log and of the logs this office witnesses.
 
 ## Being told of trouble

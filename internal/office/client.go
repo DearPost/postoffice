@@ -304,6 +304,9 @@ func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.
 		return data, true
 	}
 	if err := dearpost.Unmarshal(data, v); err != nil {
+		if errors.Is(err, dearpost.ErrDecodeLimit) {
+			o.metrics.hitLimit("decode")
+		}
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "bad answer from the remote post office")
 		return nil, false
 	}

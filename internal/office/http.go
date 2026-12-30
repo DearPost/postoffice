@@ -429,6 +429,9 @@ func retryAfter(w http.ResponseWriter, d time.Duration) {
 
 func decode(w http.ResponseWriter, data []byte, v any) bool {
 	if err := dearpost.Unmarshal(data, v); err != nil {
+		if s, ok := w.(*statusWriter); ok && errors.Is(err, dearpost.ErrDecodeLimit) {
+			s.overDecodeLimit = true
+		}
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
 		return false
 	}

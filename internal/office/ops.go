@@ -263,6 +263,8 @@ func (m *metrics) request(route string, status int) {
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	// overDecodeLimit is set by decode for a body over a limit of the decoder.
+	overDecodeLimit bool
 }
 
 func (s *statusWriter) WriteHeader(code int) {
@@ -295,6 +297,9 @@ func (o *Office) countRequests(mux *http.ServeMux) http.Handler {
 			status = http.StatusSwitchingProtocols // hijacked stream
 		}
 		o.metrics.request(route, status)
+		if sw.overDecodeLimit {
+			o.metrics.hitLimit("decode")
+		}
 	})
 }
 

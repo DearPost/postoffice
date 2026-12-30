@@ -645,6 +645,7 @@ func TestKTNoProofAtFirstContact(t *testing.T) {
 				out = dearpost.MustMarshal(dearpost.LookupResponse{Record: forged})
 			}
 			w.Header().Set("Content-Type", dearpost.ContentType)
+			w.Header().Set(dearpost.HeaderTime, rec.Header().Get(dearpost.HeaderTime))
 			w.WriteHeader(rec.Code)
 			w.Write(out)
 		})

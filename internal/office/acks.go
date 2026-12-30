@@ -34,7 +34,7 @@ var errAcksClosed = errors.New("office: closing")
 // ackReq is acknowledgements of one request, or one of a stream.
 type ackReq struct {
 	acks []store.AckRef
-	done chan error // buffered; receives the result
+	done func(error) // called once with the result; must not wait
 }
 
 // ackWriter writes acknowledgements in batches.
@@ -56,8 +56,8 @@ func newAckWriter(st *store.Store) *ackWriter {
 	return a
 }
 
-// submit queues acknowledgements; the result arrives on the request's
-// done.
+// submit queues acknowledgements; the request's done gets the result,
+// unless submit returns an error.
 func (a *ackWriter) submit(ctx context.Context, req *ackReq) error {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -74,12 +74,12 @@ func (a *ackWriter) submit(ctx context.Context, req *ackReq) error {
 
 // write writes acknowledgements and waits until they are written.
 func (a *ackWriter) write(ctx context.Context, acks []store.AckRef) error {
-	req := &ackReq{acks: acks, done: make(chan error, 1)}
-	if err := a.submit(ctx, req); err != nil {
+	done := make(chan error, 1)
+	if err := a.submit(ctx, &ackReq{acks: acks, done: func(err error) { done <- err }}); err != nil {
 		return err
 	}
 	select {
-	case err := <-req.done:
+	case err := <-done:
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
@@ -159,15 +159,15 @@ func (a *ackWriter) flush(batch []*ackReq) {
 	}
 	commit()
 	for i, r := range batch {
-		r.done <- errs[i]
+		r.done(errs[i])
 	}
 }
 
 // ackRefs turns a device's acknowledgements into the store's.
-func ackRefs(a *deviceAuth, acks []dearpost.Ack) []store.AckRef {
+func ackRefs(deviceID []byte, acks []dearpost.Ack) []store.AckRef {
 	refs := make([]store.AckRef, len(acks))
 	for i, k := range acks {
-		refs[i] = store.AckRef{Kind: k.Kind, ID: k.ID, Device: a.deviceID}
+		refs[i] = store.AckRef{Kind: k.Kind, ID: k.ID, Device: deviceID}
 	}
 	return refs
 }

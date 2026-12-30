@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -453,25 +454,71 @@ func TestPushGoneDropsHandle(t *testing.T) {
 func TestPushRefillWake(t *testing.T) {
 	pw := newPushWorld(t, "a.test")
 	ctx := context.Background()
-	alice := pw.user("alice@a.test")
-	bob, tok := pw.registerAPNs(pw.user("bob@a.test")) // 10 one-time prekeys: low
-	if _, err := alice.Claim(ctx, "bob@a.test"); err != nil {
-		t.Fatal(err)
+	o := pw.offices["a.test"]
+	bob, tok := pw.registerAPNs(pw.user("bob@a.test")) // a stock of 10
+	n := 0
+	claim := func() {
+		t.Helper()
+		n++
+		if _, err := pw.user(fmt.Sprintf("writer%d@a.test", n)).Claim(ctx, "bob@a.test"); err != nil {
+			t.Fatal(err)
+		}
+		pw.flush("a.test")
 	}
-	pw.flush("a.test")
-	if pw.apnsFor(tok) != 1 {
+	// Not after every letter.
+	for range 10 - lowPrekeys {
+		if claim(); pw.apnsFor(tok) != 0 {
+			t.Fatalf("woken after %d claims", n)
+		}
+	}
+	if claim(); pw.apnsFor(tok) != 1 {
 		t.Fatal("device with few prekeys not woken")
+	}
+	// Claims do not spend the device's push window, which its letters
+	// need: one signal an hour asks for prekeys.
+	for range 3 {
+		if claim(); pw.apnsFor(tok) != 1 {
+			t.Fatal("woken again within the hour")
+		}
+	}
+	pw.clk.Advance(time.Hour)
+	if claim(); pw.apnsFor(tok) != 2 {
+		t.Fatal("not woken again an hour later")
+	}
+	// Weeks later it has no last-resort prekey and strangers get nothing
+	// once its stock is down to the last ones: such a claim wakes it too.
+	pw.clk.Advance(21 * 24 * time.Hour)
+	for {
+		left, err := o.store.OneTimeCount(ctx, bob.Device.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if left <= silentReserve {
+			break
+		}
+		if _, err := o.store.ClaimPrekey(ctx, bob.Device.ID, pw.clk.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := pw.apnsFor(tok)
+	if _, err := pw.user("late@a.test").Claim(ctx, "bob@a.test"); !client.IsCode(err, dearpost.ErrCodeNoPrekeys) {
+		t.Fatalf("claim from a silent device: %v", err)
+	}
+	if pw.flush("a.test"); pw.apnsFor(tok) != before+1 {
+		t.Fatal("a claim that got nothing did not wake the device")
 	}
 	// Bob refills before the next claim's signal goes out: no push.
 	pw.clk.Advance(time.Hour)
-	if _, err := alice.Claim(ctx, "bob@a.test"); err != nil {
+	if _, err := bob.ReplacePrekeys(ctx, 7); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw.user("later@a.test").Claim(ctx, "bob@a.test"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bob.UploadPrekeys(ctx, 50, false); err != nil {
 		t.Fatal(err)
 	}
-	pw.flush("a.test")
-	if pw.apnsFor(tok) != 1 || pw.outbox("a.test") != 0 {
+	if pw.flush("a.test"); pw.apnsFor(tok) != before+1 || pw.outbox("a.test") != 0 {
 		t.Fatal("woken although the prekeys were refilled")
 	}
 }

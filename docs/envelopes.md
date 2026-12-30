@@ -68,7 +68,7 @@ Devices' acknowledgements are written in batches, so a device that is online tak
 What a sender can still learn about a recipient is coarse and known:
 
 - Several senders together that keep the whole cache, or the part for other post offices, exactly full see at each full hour whether letters left during the hour before, because the space letters leave counts as free again only then. On a small office with little other traffic, that tells them to the hour when a recipient they alone wrote to picked up, or that it blocks them. A larger cache makes this costlier ([Sizing the cache](#sizing-the-cache)).
-- A requester that claims a device's one-time prekeys faster than they last (about 20 per device; a device may claim 300 an hour, another post office 20,000) gets the device's signed fallback prekey once they are spent, and one-time prekeys again once the device has connected and refilled them, so it learns when the device was online last.
+- A requester that claims a device's one-time prekeys faster than they last gets the device's last-resort prekey once they are spent, and one-time prekeys again once the device has connected and refilled them, so it learns when the device was online last. A device keeps about 10, and those its owner did not write to get 5 of them: together 3 an hour and 12 at once, one post office 1 an hour and 4 at once, one writer here 1 an hour and 2 at once. So another post office sees this about once in 5 hours, several together once in about 2.
 
 Both come from the protocol's design (fixed shares with hourly credit, and one-time prekeys for forward secrecy), not from timing. The answer step itself shows only the load of the whole office: it follows everyone's writes over an hour and changes at most once an hour.
 

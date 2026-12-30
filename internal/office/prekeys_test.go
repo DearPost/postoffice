@@ -429,6 +429,38 @@ func TestPrekeyReplaceKeepsLettersInFlight(t *testing.T) {
 // day, and misses the check on the day its rotation falls due, still
 // rotates before its last-resort prekey expires, so a sender always gets a
 // prekey.
+// A device with the usual stock of 10 replaces it every week, and the
+// answer is lost each time, with a claim before it asks again: the repeat
+// says what the first request did, the claimed prekey does not come back,
+// and the limit on replaces never holds it up, for any number of weeks.
+func TestPrekeyWeeklyReplaceWithLostAnswers(t *testing.T) {
+	w := newWorld(t, 1<<30, "b.test")
+	bob, carol := w.user("bob@b.test"), w.user("carol@b.test")
+	acc := correspondents(t, w, bob, carol)[carol]
+	for week := range 10 {
+		w.clk.Advance(6 * 24 * time.Hour)
+		body, err := bob.Device.MakeReplace(10, w.clk.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := status(t, post(t, bob, dearpost.PathPrekeysReplace, body)) // which bob never sees
+		if first.OneTimeLeft != 10 {
+			t.Fatalf("week %d: %+v", week, first)
+		}
+		if _, kind := claimID(t, carol, "bob@b.test", acc...); kind != dearpost.PrekeyOneTime {
+			t.Fatalf("week %d: claimed a %s prekey", week, kind)
+		}
+		w.clk.Advance(time.Minute)
+		again := status(t, post(t, bob, dearpost.PathPrekeysReplace, body))
+		if again.OneTimeLeft != 9 || again.NextPrekeyID != first.NextPrekeyID {
+			t.Fatalf("week %d: %+v after %+v", week, again, first)
+		}
+		if !bob.Device.ReplaceAccepted(again, w.clk.Now()) {
+			t.Fatalf("week %d: the device lost track of its stock", week)
+		}
+	}
+}
+
 func TestPrekeyLastResortNeverLapses(t *testing.T) {
 	w := newWorld(t, 1<<30, "b.test")
 	ctx := context.Background()

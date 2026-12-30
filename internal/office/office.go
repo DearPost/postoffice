@@ -349,6 +349,7 @@ type Office struct {
 	domainStats domainStats
 	fair        fairQueue // shares the hosted domain checks out between accounts
 	checks      domainCheckLimits
+	running     context.Context // done once Close stops the office; streams live in it
 	stop        context.CancelFunc
 	background  sync.WaitGroup
 	metrics     *metrics
@@ -558,7 +559,7 @@ func New(cfg Config) (*Office, error) {
 	o.retFed = &fedClient{resolver: res, client: o.fed.client, key: key, now: cfg.Now, gate: newOutGate(returnWorkers, 2), mem: o.retMem, keyCounts: o.domainKeyCounts}
 	o.ktFed = &fedClient{resolver: res, client: o.fed.client, key: key, now: cfg.Now, gate: newOutGate(ktOutGlobal, ktOutPerDomain), mem: newBudget(ktOutMemory), keyCounts: o.domainKeyCounts}
 	ctx, stop := context.WithCancel(context.Background())
-	o.stop = stop
+	o.running, o.stop = ctx, stop
 	if err := o.loadHosted(ctx); err != nil {
 		stop()
 		o.acks.close()
@@ -697,7 +698,8 @@ type claimant struct {
 // its last-resort prekey, so that nobody can empty a device's stock. A
 // claimant with history may take one-time prekeys while there are any;
 // others take them only within their own share and the device's hourly
-// share for strangers, and never the last historyReserve.
+// share for strangers, and never the last historyReserve, or the last
+// silentReserve of a device without a valid last-resort prekey.
 func (o *Office) claimLocalPrekeys(ctx context.Context, address string, c claimant) (dearpost.PrekeyBundle, error) {
 	rec, err := o.localRecord(ctx, address)
 	if err != nil {
@@ -705,7 +707,8 @@ func (o *Office) claimLocalPrekeys(ctx context.Context, address string, c claima
 	}
 	b := dearpost.PrekeyBundle{Record: rec}
 	now := o.cfg.Now()
-	var low [][]byte
+	low := false
+	var refill [][]byte // devices to signal
 	for _, d := range rec.ActiveDevices(now) {
 		var raw []byte
 		dev := string(d.DeviceID)
@@ -714,8 +717,18 @@ func (o *Office) claimLocalPrekeys(ctx context.Context, address string, c claima
 			raw, err = o.store.ClaimPrekey(ctx, d.DeviceID, now)
 		case !c.history && o.allowOneTime(now, o.ab.strangerClaims, keyedName(o.sec.memory, "stranger-claims", dev), o.shareOf(c, dev)...):
 			raw, err = o.store.ClaimPrekeyKeeping(ctx, d.DeviceID, historyReserve, now)
+			if errors.Is(err, store.ErrNotFound) {
+				raw, err = o.store.ClaimPrekeyKeeping(ctx, d.DeviceID, silentReserve, now)
+			}
 		default:
 			raw, err = o.store.LastResortPrekey(ctx, d.DeviceID, now)
+		}
+		// A device that gives nothing needs prekeys most of all.
+		if n, _ := o.store.OneTimeCount(ctx, d.DeviceID); n < lowPrekeys {
+			low = true
+			if ok, _ := o.ab.pushLow.allow(keyedName(o.sec.memory, "push-low", dev), now); ok {
+				refill = append(refill, d.DeviceID)
+			}
 		}
 		if errors.Is(err, store.ErrNotFound) {
 			continue // device has no prekey; the sender cannot reach it now
@@ -728,15 +741,15 @@ func (o *Office) claimLocalPrekeys(ctx context.Context, address string, c claima
 			return dearpost.PrekeyBundle{}, err
 		}
 		b.Prekeys = append(b.Prekeys, p)
-		if n, _ := o.store.OneTimeCount(ctx, d.DeviceID); n < lowPrekeys {
-			low = append(low, d.DeviceID)
-		}
 	}
-	if len(low) > 0 {
-		// Connected devices check their stock now; the others are woken
-		// by a push signal so they upload more (PROTOCOL.md, section 13.5).
+	// Connected devices check their stock now; the others are woken by a
+	// push signal so they upload more, at most once an hour (PROTOCOL.md,
+	// section 13.5).
+	if low {
 		o.hub.wakeAddress(address)
-		if err := o.store.QueueRefill(ctx, low); err != nil {
+	}
+	if len(refill) > 0 {
+		if err := o.store.QueueRefill(ctx, refill); err != nil {
 			o.log.Warn("queue prekey refill", "err", err)
 		} else {
 			o.pokePush()

@@ -555,6 +555,17 @@ func (s *Store) DeviceAddress(ctx context.Context, deviceID []byte) (string, err
 	return a, err
 }
 
+// RecordVersion returns the version of the current record of the address a
+// device belongs to.
+func (s *Store) RecordVersion(ctx context.Context, deviceID []byte) (uint64, error) {
+	var v uint64
+	err := s.rdb.QueryRowContext(ctx, `SELECT a.version FROM devices d JOIN addresses a ON a.address = d.address WHERE d.device_id = ?`, deviceID).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	return v, err
+}
+
 // PruneHistory deletes record versions superseded before the cutoff, at
 // most a batch per call; the current version has no successor and stays.
 func (s *Store) PruneHistory(ctx context.Context, cutoff time.Time) error {

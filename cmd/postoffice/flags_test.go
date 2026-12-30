@@ -204,7 +204,10 @@ func TestFlagsAttestedConfig(t *testing.T) {
 	for _, bad := range [][]string{
 		{"-app-attest-env", "staging"},
 		{"-trusted-proxy", "proxy.local"},
-		{"-trusted-proxy", "10.0.0.0/8"}, // a range would trust its every host
+		{"-trusted-proxy", "10.0.0.0/8"},    // a range would trust its every host
+		{"-proxy-listen", "127.0.0.1:8081"}, // anybody there could name any client
+		{"-proxy-listen", "unix:office.sock"},
+		{"-proxy-listen", "unix:@office"}, // open to every user of the host
 		{"-play-cert-digests", "nothex"},
 		{"-devicecheck-key", filepath.Join(dir, "missing.p8")},
 		{"-max-addresses-per-account", "0"},

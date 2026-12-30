@@ -339,7 +339,7 @@ func (o *Office) handleAck(w http.ResponseWriter, r *http.Request) {
 	// Only items that wait for the device are affected.
 	o.metrics.acked.Add(int64(len(req.Acks)))
 	anchor(r)
-	if err := o.acks.write(r.Context(), ackRefs(a, req.Acks)); err != nil {
+	if err := o.acks.write(r.Context(), ackRefs(a.deviceID, req.Acks)); err != nil {
 		o.internal(w, err)
 		return
 	}

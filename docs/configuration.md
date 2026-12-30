@@ -37,6 +37,7 @@ Every flag except `-restored`, `-peer` and `-print-header-checks` can also be se
 | `-listen` | HTTP address (default `:8080`). Behind a reverse proxy on the same host, listen on loopback, for example `127.0.0.1:8080`. |
 | `-acme` | Serve HTTPS on :443 with Let's Encrypt instead. |
 | `-trusted-proxy` | The address of the reverse proxy in front of the office, for example `127.0.0.1` (several proxies: their addresses, comma-separated; ranges are refused). Only on connections from it does the office believe `X-Forwarded-For`, and it takes the client's address from the last entry, the one the proxy appended. See [Behind a reverse proxy](deploy.md#behind-a-reverse-proxy). |
+| `-proxy-listen` | `unix:/path` of a socket for the reverse proxy on the same host, besides `-listen`. Whoever can open it, the office's user and its group, is trusted as `-trusted-proxy` is. If it cannot be opened, the office logs an error and serves on `-listen` only. See [A socket for the proxy](deploy.md#a-socket-for-the-proxy). |
 | `-data` | Data directory: keys, database and cache. See [Data, backups, upgrades and restores](data.md) for what to back up. |
 | `-metrics-listen` | Private address for `/metrics`, `/healthz` and `/readyz`: `host:port`, for example `127.0.0.1:9090`, or `unix:/path` for a socket that only the office's user and its group can open. If it cannot be opened, the office logs an error and runs without it. |
 | `-drain-timeout` | How long a shutdown waits for requests in flight (default `25s`). |
@@ -60,7 +61,7 @@ Every flag except `-restored`, `-peer` and `-print-header-checks` can also be se
 |---|---|
 | `-network-requests` | Most requests in flight from one IPv4 address or IPv6 /64, four times that from a /24 or /48, of those that cannot be authenticated before their body is read; streams are not counted (default `256`). Authenticated requests count against their device and address, or against the other post office that sent them (four times this value per registrable domain). |
 | `-network-registrations` | Most registrations per hour from one IPv4 address or IPv6 /64, a third of them at once, four times that from a /24 or /48 (default `30`). Raise it only for tests, or for a private office whose people share one address. |
-| `-network-conns` | Most open connections from one IPv4 address or IPv6 /64 (default `1024`). Connections from `-trusted-proxy` are not limited; their clients are counted by `-network-requests`. |
+| `-network-conns` | Most open connections from one IPv4 address or IPv6 /64 (default `1024`). Connections from `-trusted-proxy` and on `-proxy-listen` are not limited; their clients are counted by `-network-requests`. |
 
 ## Registration and names
 

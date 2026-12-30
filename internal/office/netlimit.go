@@ -34,19 +34,22 @@ import (
 // one the proxy appended: entries before it come from the client and are
 // never believed. Behind a chain of trusted proxies it is the right-most
 // entry that is not one of them. A malformed entry, or none, counts as
-// the proxy itself; on any other connection the header is ignored.
+// the proxy itself; on any other connection the header is ignored. A
+// proxy on a socket (ProxyListener) has no address: what counts as the
+// proxy there is the zero address, one network of its own for every limit.
 func (o *Office) clientAddr(r *http.Request) netip.Addr {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	peer, err := netip.ParseAddr(host)
-	if err != nil {
-		return netip.Addr{}
-	}
-	peer = peer.Unmap()
-	if !o.trustedProxy(peer) {
-		return peer
+	var peer netip.Addr
+	if r.RemoteAddr != proxyPeer.String() {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		if peer, err = netip.ParseAddr(host); err != nil {
+			return netip.Addr{}
+		}
+		if peer = peer.Unmap(); !o.trustedProxy(peer) {
+			return peer
+		}
 	}
 	hops := r.Header.Values("X-Forwarded-For")
 	var all []string
@@ -65,6 +68,30 @@ func (o *Office) clientAddr(r *http.Request) netip.Addr {
 	}
 	return peer
 }
+
+// ProxyListener marks the connections of l as those of the reverse proxy
+// in front of the office, like Config.TrustedProxies those from its
+// address. Only the proxy may reach l: a unix socket, whose peers have no
+// address to tell them by, guarded by its directory and its mode.
+func ProxyListener(l net.Listener) net.Listener { return proxyListener{l} }
+
+type proxyListener struct{ net.Listener }
+
+func (l proxyListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return proxyConn{c}, nil
+}
+
+type proxyConn struct{ net.Conn }
+
+func (proxyConn) RemoteAddr() net.Addr { return proxyPeer }
+
+// proxyPeer is the peer of every connection of a ProxyListener: a name,
+// which no TCP connection has for its address.
+var proxyPeer = &net.UnixAddr{Name: "proxy", Net: "unix"}
 
 func (o *Office) trustedProxy(a netip.Addr) bool {
 	for _, p := range o.cfg.TrustedProxies {

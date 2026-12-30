@@ -1738,3 +1738,82 @@ func TestTarpitZonesTakeNoSlot(t *testing.T) {
 		t.Fatalf("%d domains served", len(served))
 	}
 }
+
+// hostDNS is the resolver of the host, the lookup resolver of an office
+// without -dns-lookup-resolver: it follows CNAMEs without telling. It notes
+// the names it is asked for.
+type hostDNS struct {
+	*net.Resolver
+	mu    sync.Mutex
+	names []string
+}
+
+func newHostDNS(r *recursiveDNS) *hostDNS {
+	return &hostDNS{Resolver: &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "udp", r.conn.LocalAddr().String())
+	}}}
+}
+
+func (h *hostDNS) note(name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.names = append(h.names, name)
+}
+
+func (h *hostDNS) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	h.note(name)
+	return h.Resolver.LookupTXT(ctx, name)
+}
+
+func (h *hostDNS) LookupSRV(ctx context.Context, service, proto, name string) (string, []*net.SRV, error) {
+	h.note(name)
+	return h.Resolver.LookupSRV(ctx, service, proto, name)
+}
+
+// An office that looks records up through the host's resolver activates a
+// domain with its records in place, refuses an owner name that is a CNAME
+// (section 5.3), and asks for rooted names only, so that no search domain
+// of the host answers for the domain.
+func TestHostResolverSeesCNAME(t *testing.T) {
+	w, p := newAttestedWorld(t, 0, "a.test")
+	ctx := context.Background()
+	a := w.offices["a.test"]
+	rd := newRecursiveDNS(t, p.dns, w.clk.Now, 0)
+	rd.compact = true // a name with other records only is answered without any
+	host := newHostDNS(rd)
+	a.cfg.DNS, a.cfg.LookupDNS = nil, host
+	a.cfg.APIBase = "https://post.a.test" // an SRV target is a name, never an address
+	owner, err := w.register("holder@a.test", p.ios(w.clk, "owner-apple"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := owner.AddDomain(ctx, "good.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.dns.set(good)
+	if st, err := owner.VerifyDomain(ctx, "good.example"); err != nil || st.State != dearpost.DomainActive {
+		t.Fatalf("records in place: %+v %v", st, err)
+	}
+	pointed, err := owner.AddDomain(ctx, "pointed.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.dns.set(pointed)
+	p.dns.mu.Lock()
+	p.dns.txt["elsewhere.example"] = p.dns.txt[pointed.TXTName]
+	delete(p.dns.txt, pointed.TXTName)
+	p.dns.mu.Unlock()
+	rd.setCNAME(pointed.TXTName, "elsewhere.example")
+	if st, err := owner.VerifyDomain(ctx, "pointed.example"); err != nil || st.State != dearpost.DomainPending || st.Problem != problemCNAME {
+		t.Fatalf("the owner name is a CNAME: %+v %v", st, err)
+	}
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	for _, name := range host.names {
+		if !strings.HasSuffix(name, ".") {
+			t.Errorf("asked for %q, which the host may look up in its search domains", name)
+		}
+	}
+}

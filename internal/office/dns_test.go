@@ -1044,6 +1044,28 @@ func TestVerifyBringsDomainBack(t *testing.T) {
 			t.Fatalf("the other claim stays after the office's own check brought the domain back: %v", err)
 		}
 	})
+	t.Run("no counting resolver", func(t *testing.T) {
+		// The operator took the counting resolver away: no answer is shown
+		// fresh any more, and the domain can pass to nobody. The office's
+		// own check brings it back all the same, also while someone else
+		// claims it: otherwise anyone with an address here could keep it
+		// suspended for good by claiming it.
+		w, p, lookup, owner, st := setup(t)
+		a := w.offices["a.test"]
+		a.cfg.DNS = nil
+		mallory, _ := w.register("mallory@a.test", p.ios(w.clk, "mallory-apple"), nil)
+		if _, err := mallory.AddDomain(ctx, testHostedName); err != nil {
+			t.Fatal(err)
+		}
+		lookup.set(st)
+		for range 8 {
+			w.clk.Advance(time.Hour)
+			a.CheckDueDomains(ctx)
+		}
+		if s, _ := owner.DomainStatus(ctx, testHostedName); s.State != dearpost.DomainActive || !a.isHosted(testHostedName) {
+			t.Fatalf("the owner's records are back: %+v", s)
+		}
+	})
 }
 
 // TestClaimantLookupsNeverCount: the lookups a claimant can cause go to the

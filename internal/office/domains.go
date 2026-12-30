@@ -1,6 +1,7 @@
 package office
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -540,7 +541,7 @@ func (o *Office) handleRemoveDomain(w http.ResponseWriter, r *http.Request) {
 
 // handleHandOver gives a domain to somebody with an address on it. The
 // token and with it the DNS records stay valid, no address is closed, and
-// every device of both hears about it at once.
+// every device of both but the one that asks hears about it at once.
 func (o *Office) handleHandOver(w http.ResponseWriter, r *http.Request) {
 	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
 	if !ok {
@@ -571,7 +572,7 @@ func (o *Office) handleHandOver(w http.ResponseWriter, r *http.Request) {
 	}
 	var alerts []store.Alert
 	for _, person := range []string{a.person, heir} {
-		as, err := o.domainAlert(ctx, person, dearpost.DomainAlert{Domain: hd.Domain, Event: dearpost.DomainEventHandedOver, To: to}, now)
+		as, err := o.domainAlert(ctx, person, dearpost.DomainAlert{Domain: hd.Domain, Event: dearpost.DomainEventHandedOver, To: to}, a.deviceID, now)
 		if err != nil {
 			o.internal(w, err)
 			return
@@ -1203,13 +1204,14 @@ func (o *Office) domainAlerts(ctx context.Context, before store.HostedDomain, af
 	default:
 		return nil, nil
 	}
-	return o.domainAlert(ctx, owner, dearpost.DomainAlert{Domain: before.Domain, Event: event}, now)
+	return o.domainAlert(ctx, owner, dearpost.DomainAlert{Domain: before.Domain, Event: event}, nil, now)
 }
 
-// domainAlert returns alert for every active device of a person, or none if
-// there is nobody to tell. The claim names its owner by the person
+// domainAlert returns alert for every active device of a person but asked,
+// whose request it tells about and who has the answer, or none if there is
+// nobody to tell. The claim names its owner by the person
 // (person.go); a domain whose owner deleted the address has none.
-func (o *Office) domainAlert(ctx context.Context, person string, alert dearpost.DomainAlert, now time.Time) ([]store.Alert, error) {
+func (o *Office) domainAlert(ctx context.Context, person string, alert dearpost.DomainAlert, asked []byte, now time.Time) ([]store.Alert, error) {
 	rec, err := o.mailboxRecord(ctx, person)
 	if noMailbox(err) {
 		return nil, nil
@@ -1222,7 +1224,9 @@ func (o *Office) domainAlert(ctx context.Context, person string, alert dearpost.
 	}
 	var devices [][]byte
 	for _, d := range rec.ActiveDevices(now) {
-		devices = append(devices, d.DeviceID)
+		if !bytes.Equal(d.DeviceID, asked) {
+			devices = append(devices, d.DeviceID)
+		}
 	}
 	if len(devices) == 0 {
 		return nil, nil

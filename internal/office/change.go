@@ -67,12 +67,35 @@ func (o *Office) readOwner(w http.ResponseWriter, r *http.Request, identity bool
 	if !ok || !o.changeAllowed(w, string(a.deviceID), now) {
 		return nil, nil, false
 	}
-	rec, err := o.recordOf(r.Context(), a)
-	if err != nil {
-		o.authFailed(w, err)
+	if a = o.ownerNow(w, r, a); a == nil {
 		return nil, nil, false
 	}
-	return &addressOwner{address: a.address, person: a.person, record: rec, deviceID: a.deviceID, away: a.away, closed: a.closed}, body, true
+	return &addressOwner{address: a.address, person: a.person, record: *a.read, deviceID: a.deviceID, away: a.away, closed: a.closed}, body, true
+}
+
+// ownerNow returns what the database says now of a device that proved
+// itself, if it was found in memory. The address may have changed since,
+// above all by the same request sent twice at once: this one then comes
+// after that change, as if it had arrived later. nil once w has an answer.
+func (o *Office) ownerNow(w http.ResponseWriter, r *http.Request, a *deviceAuth) *deviceAuth {
+	if a.read != nil {
+		return a
+	}
+	cur, err := o.storedDevice(r.Context(), a.deviceID)
+	if errors.Is(err, store.ErrNotFound) || err == nil && !cur.cert.DeviceKey.Equal(a.cert.DeviceKey) {
+		err = errUnauthorized
+	}
+	if err == nil {
+		cur.closed, err = o.addressClosed(r.Context(), cur.address)
+	}
+	if err != nil {
+		o.authFailed(w, err)
+		return nil
+	}
+	if !o.deviceAllowed(w, r, cur) {
+		return nil
+	}
+	return cur
 }
 
 // readAwayOwner is readOwner for a request signed by the identity key,

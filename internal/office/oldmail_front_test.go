@@ -33,7 +33,7 @@ func TestBounceOnlyForSPF(t *testing.T) {
 			t.Errorf("%q: %v", ar, r)
 		}
 	}
-	msg := frontReceived(w, "QSPF", 73*time.Hour) + "Authentication-Results: mx.b.test; spf=pass smtp.mailfrom=victim@gmail.example\n\nhi\n"
+	msg := frontReceived(w, "QSPF", 73*time.Hour) + "Authentication-Results: mx.b.test; spf=pass smtp.mailfrom=victim@gmail.example\nFrom: <victim@gmail.example>\n\nhi\n"
 	if r := d.send("victim@gmail.example", []string{"anna@b.test"}, msg, true); !strings.HasPrefix(r[0], "554 5.2.2") {
 		t.Errorf("SPF pass: %v", r)
 	}
@@ -71,7 +71,7 @@ func TestMisroutedMailStays(t *testing.T) {
 	d.cmd("LHLO front.b.test", 250)
 	for _, age := range []time.Duration{time.Minute, 80 * time.Hour} {
 		r := d.send("friend@example.org", []string{"holder@b.test", "absent@b.test", "x@other.test", "anna@b.test"},
-			frontReceived(w, "QM"+age.String(), age)+"Subject: for the owner\n\nhello\n", true)
+			frontReceived(w, "QM"+age.String(), age)+"From: <friend@example.org>\nSubject: for the owner\n\nhello\n", true)
 		for i := 0; i < 3; i++ {
 			if !strings.HasPrefix(r[i], "451 4.3.0") {
 				t.Errorf("held %s, recipient %d: %q", age, i, r[i])

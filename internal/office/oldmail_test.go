@@ -279,7 +279,7 @@ func TestOldEmailRefusals(t *testing.T) {
 	// front server write a notice, often to a forged sender.
 	l := dialMail(t, w.startReceiver("b.test", smtpd.LMTP, nil))
 	l.cmd("LHLO front.b.test", 250)
-	r := l.send("friend@example.org", []string{"absent@b.test", "anna@other.test", "postmaster@b.test", "Boris@B.test", "anna@b.test"}, "Subject: hi\n\nhello", true)
+	r := l.send("friend@example.org", []string{"absent@b.test", "anna@other.test", "postmaster@b.test", "Boris@B.test", "anna@b.test"}, "From: <friend@example.org>\nSubject: hi\n\nhello", true)
 	// Recipients that are not DearPost addresses were routed here by
 	// mistake: the front server keeps their mail.
 	for i, want := range []string{"", "", "", "boris@b.test receives letters only through DearPost", "Delivered"} {
@@ -295,7 +295,7 @@ func TestOldEmailRefusals(t *testing.T) {
 		}
 	}
 	for _, from := range []string{"bounces+123@em.sendgrid.net", "anna@b.test", ""} {
-		if r := l.send(from, []string{"anna@b.test"}, "Subject: x\n\nhi", true); !strings.HasPrefix(r[0], "250 2.0.0 Not delivered") {
+		if r := l.send(from, []string{"anna@b.test"}, "From: <friend@example.org>\nSubject: x\n\nhi", true); !strings.HasPrefix(r[0], "250 2.0.0 Not delivered") {
 			t.Fatalf("sender %q: %v", from, r)
 		}
 	}
@@ -311,7 +311,7 @@ func TestOldEmailRefusals(t *testing.T) {
 	if _, err := anna.PutSettings(ctx, false, "en", 1); err != nil {
 		t.Fatal(err)
 	}
-	if r := l.send("friend@example.org", []string{"anna@b.test"}, "Subject: x\n\nhi", true); !strings.Contains(r[0], "Not delivered: anna@b.test receives letters only through DearPost") {
+	if r := l.send("friend@example.org", []string{"anna@b.test"}, "From: <friend@example.org>\nSubject: x\n\nhi", true); !strings.Contains(r[0], "Not delivered: anna@b.test receives letters only through DearPost") {
 		t.Fatalf("after settings change: %v", r)
 	}
 	if n := len(openOldEmail(t, anna)); n != 1 {
@@ -389,7 +389,7 @@ func TestOldEmailCacheAndExpiry(t *testing.T) {
 	d := dialMail(t, w.startReceiver("b.test", smtpd.LMTP, nil))
 	d.cmd("LHLO front.b.test", 250)
 	// Old email may take only a quarter of the cache.
-	big := "Subject: photos\n\n" + strings.Repeat("x", 60<<10)
+	big := "From: <friend@example.org>\nSubject: photos\n\n" + strings.Repeat("x", 60<<10)
 	if r := d.send("friend@example.org", []string{"anna@b.test"}, big, true); !strings.HasPrefix(r[0], "452 4.3.1") {
 		t.Fatalf("over quota: %v", r)
 	}
@@ -593,7 +593,12 @@ func TestOldEmailTakesNoOneTimePrekeys(t *testing.T) {
 	before, _ := o.store.OneTimeCount(ctx, anna.Device.ID)
 	d := dialMail(t, w.startReceiver("b.test", smtpd.SMTP, nil))
 	d.cmd("EHLO spam.example", 250)
-	for i := 0; i < 40; i++ {
+	// More than anna's stock, and what one network may send her an hour.
+	const n = 20
+	if before >= n {
+		t.Fatalf("%d prekeys in stock", before)
+	}
+	for i := range n {
 		msg := "From: x <x@example.org>\nSubject: " + strconv.Itoa(i) + "\n\nhello " + strconv.Itoa(i) + "\n"
 		if r := d.send("x@example.org", []string{"anna@b.test"}, msg, false); !strings.HasPrefix(r[0], "250") {
 			t.Fatalf("message %d: %v", i, r)
@@ -602,8 +607,8 @@ func TestOldEmailTakesNoOneTimePrekeys(t *testing.T) {
 	if after, _ := o.store.OneTimeCount(ctx, anna.Device.ID); after != before {
 		t.Fatalf("one-time prekeys %d -> %d", before, after)
 	}
-	if n := len(openOldEmail(t, anna)); n != 40 {
-		t.Fatalf("%d old emails open", n)
+	if got := len(openOldEmail(t, anna)); got != n {
+		t.Fatalf("%d old emails open", got)
 	}
 }
 
@@ -676,7 +681,7 @@ func TestOldEmailLimitsAtRcpt(t *testing.T) {
 	o.om.cfg.AddressBytes = 40 << 10
 	d := dialMail(t, w.startReceiver("b.test", smtpd.SMTP, nil))
 	d.cmd("EHLO mx.example.org", 250)
-	big := "Subject: photos\n\n" + strings.Repeat("x", 20<<10)
+	big := "From: <friend@example.org>\nSubject: photos\n\n" + strings.Repeat("x", 20<<10)
 	if r := d.send("friend@example.org", []string{"anna@b.test"}, big, false); !strings.HasPrefix(r[0], "250") {
 		t.Fatal(r)
 	}
@@ -687,7 +692,7 @@ func TestOldEmailLimitsAtRcpt(t *testing.T) {
 	}
 	d.cmd("RCPT TO:<bob@b.test>", 250)
 	d.cmd("DATA", 354)
-	d.c.Write([]byte("Subject: hi\r\n\r\nhi\r\n.\r\n"))
+	d.c.Write([]byte("From: <friend@example.org>\r\nSubject: hi\r\n\r\nhi\r\n.\r\n"))
 	if code, text := d.reply(); code != 250 {
 		t.Fatalf("data: %d %s", code, text)
 	}
@@ -715,16 +720,16 @@ func TestOldEmailLimitsAtRcpt(t *testing.T) {
 	d.cmd("RSET", 250)
 }
 
-// One client network may send only so much old email a day.
+// One client network may send only so much old email in three days.
 func TestOldEmailNetworkBytes(t *testing.T) {
 	w := newWorld(t, 1<<30, "b.test")
 	w.user("anna@b.test")
-	w.user("bob@b.test")
+	bob := w.user("bob@b.test")
 	o := w.offices["b.test"]
-	o.om.cfg.NetworkBytesPerDay = 30 << 10
+	o.om.cfg.NetworkBytes = 60 << 10
 	d := dialMail(t, w.startReceiver("b.test", smtpd.SMTP, nil))
 	d.cmd("EHLO mx.example.org", 250)
-	big := "Subject: photos\n\n" + strings.Repeat("x", 25<<10)
+	big := "From: <friend@example.org>\nSubject: photos\n\n" + strings.Repeat("x", 25<<10)
 	if r := d.send("friend@example.org", []string{"anna@b.test"}, big, false); !strings.HasPrefix(r[0], "250") {
 		t.Fatal(r)
 	}
@@ -734,7 +739,14 @@ func TestOldEmailNetworkBytes(t *testing.T) {
 	}
 	d.cmd("RSET", 250)
 	w.clk.Advance(dayWindow)
-	d.send("friend@example.org", []string{"bob@b.test"}, big, false)
+	d.cmd("MAIL FROM:<friend@example.org> SIZE=10000", 250)
+	d.cmd("RCPT TO:<bob@b.test>", 451)
+	d.cmd("RSET", 250)
+	w.clk.Advance(defaultOldEmailTTL - dayWindow + time.Hour)
+	bob.UploadPrekeys(context.Background(), 1, true)
+	if r := d.send("friend@example.org", []string{"bob@b.test"}, big, false); !strings.HasPrefix(r[0], "250") {
+		t.Fatalf("once the first has expired: %v", r)
+	}
 }
 
 // Sealing takes its memory from a budget of its own, apart from the
@@ -745,14 +757,15 @@ func TestOldEmailSealingMemory(t *testing.T) {
 	o := w.offices["b.test"]
 	ctx := context.Background()
 	from, _ := smtpd.ParseAddress("friend@example.org")
-	raw := []byte("Subject: hi\r\n\r\n" + strings.Repeat("x", 100<<10))
+	anna := o.targetOf(ctx, "anna@b.test")
+	raw := []byte("From: <friend@example.org>\r\nSubject: hi\r\n\r\n" + strings.Repeat("x", 100<<10))
 	o.om.memory = smtpd.NewBudget(0) // receiving has nothing left
 	o.om.sealMemory = smtpd.NewBudget(200 << 10)
-	if r := o.deliverOldEmail(ctx, "anna@b.test", from, nil, raw, make([]byte, 32), "", 0, false); r.Code != 452 || r.Status != "4.3.1" {
+	if r := o.deliverOldEmail(ctx, anna, from, nil, raw, make([]byte, 32), arrival{}); r.Code != 452 || r.Status != "4.3.1" {
 		t.Fatalf("over the budget: %v", r)
 	}
 	o.om.sealMemory = smtpd.NewBudget(1 << 20)
-	if r := o.deliverOldEmail(ctx, "anna@b.test", from, nil, raw, make([]byte, 32), "", 0, false); r.Code != 250 {
+	if r := o.deliverOldEmail(ctx, anna, from, nil, raw, make([]byte, 32), arrival{}); r.Code != 250 {
 		t.Fatalf("within the budget: %v", r)
 	}
 	if o.om.sealMemory.Available() != 1<<20 {
@@ -764,7 +777,7 @@ func TestOldEmailSealingMemory(t *testing.T) {
 	}
 	done := make(chan smtpd.Reply)
 	go func() {
-		done <- o.deliverOldEmail(ctx, "anna@b.test", from, nil, append(raw, 'y'), make([]byte, 32), "", 0, false)
+		done <- o.deliverOldEmail(ctx, anna, from, nil, append(raw, 'y'), make([]byte, 32), arrival{})
 	}()
 	time.Sleep(100 * time.Millisecond)
 	if o.om.sealMemory.Available() != 1<<20 {
@@ -789,7 +802,7 @@ func TestOldMailMemoryFloor(t *testing.T) {
 		{1 << 20, sealMemory(1<<20 + traceBytes), false},
 		{1<<20 + traceBytes, sealMemory(1 << 20), false},
 	} {
-		_, err := newOldMail(OldMailConfig{MaxMessageBytes: 1 << 20, Memory: smtpd.NewBudget(c.recv), SealMemory: smtpd.NewBudget(c.seal)}, nil, 1<<30)
+		_, err := newOldMail(OldMailConfig{MaxMessageBytes: 1 << 20, Memory: smtpd.NewBudget(c.recv), SealMemory: smtpd.NewBudget(c.seal)}, nil)
 		if (err == nil) != c.ok {
 			t.Errorf("%+v: %v", c, err)
 		}
@@ -801,7 +814,7 @@ func TestPolicySizeAndEndOfMessage(t *testing.T) {
 	ctx := context.Background()
 	w.user("anna@b.test")
 	o := w.offices["b.test"]
-	o.om.cfg.NetworkBytesPerDay = 100 << 10
+	o.om.cfg.NetworkBytes = 110 << 10
 	policy := o.PolicyHandler()
 	ask := func(state, rcpt, size, count string) string {
 		return policy(ctx, map[string]string{
@@ -825,7 +838,7 @@ func TestPolicySizeAndEndOfMessage(t *testing.T) {
 	}
 	// A message with recipients of the front server too is never refused
 	// at the end of data: its other recipients are not ours.
-	o.om.cfg.NetworkBytesPerDay = 1 << 30
+	o.om.cfg.NetworkBytes = 1 << 30
 	o.om.cfg.MaxMessageBytes = 10
 	ask("RCPT", "anna@b.test", "0", "0")
 	ask("RCPT", "owner@other.test", "0", "0")
@@ -882,7 +895,7 @@ func TestRoomReservedAtEndOfMessage(t *testing.T) {
 	// The front server hands the first message over: it uses its own room.
 	d := dialMail(t, w.startReceiver("b.test", smtpd.LMTP, nil))
 	d.cmd("LHLO front.b.test", 250)
-	msg := frontReceived(w, "4AbC1", time.Minute) + "Subject: photos\n\n" + strings.Repeat("x", 50<<10-300)
+	msg := frontReceived(w, "4AbC1", time.Minute) + "From: <friend@example.org>\nSubject: photos\n\n" + strings.Repeat("x", 50<<10-300)
 	if r := d.send("friend@example.org", []string{"anna@b.test"}, msg, true); !strings.HasPrefix(r[0], "250 2.0.0 Delivered") {
 		t.Fatalf("delivery: %v", r)
 	}
@@ -896,7 +909,7 @@ func TestRoomReservedAtEndOfMessage(t *testing.T) {
 	s1.cmd("EHLO mx.example.org", 250)
 	s2 := dialMail(t, w.startReceiver("b.test", smtpd.SMTP, nil))
 	s2.cmd("EHLO mx2.example.org", 250)
-	body := "Subject: big\n\n" + strings.Repeat("y", 100<<10)
+	body := "From: <friend@example.org>\nSubject: big\n\n" + strings.Repeat("y", 100<<10)
 	s1.cmd("MAIL FROM:<friend@example.org> SIZE="+strconv.Itoa(100<<10), 250)
 	s1.cmd("RCPT TO:<anna@b.test>", 250)
 	s2.cmd("MAIL FROM:<friend2@example.org> SIZE="+strconv.Itoa(100<<10), 250)
@@ -960,7 +973,7 @@ func TestQueuedTooLongBouncesOnlyAuthenticated(t *testing.T) {
 	o.om.cfg.AuthServID = "front.b.test"
 	d := dialMail(t, w.startReceiver("b.test", smtpd.LMTP, nil))
 	d.cmd("LHLO front.b.test", 250)
-	big := "Subject: photos\n\n" + strings.Repeat("x", 60<<10)
+	big := "From: <friend@example.org>\nSubject: photos\n\n" + strings.Repeat("x", 60<<10)
 	old := frontReceived(w, "Q2", 80*time.Hour)
 	for i, c := range []struct {
 		from, ar, want string

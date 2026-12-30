@@ -436,14 +436,9 @@ func (s *Store) LastResortPrekey(ctx context.Context, deviceID []byte, now time.
 // sender's domain is charged with it.
 const OldEmailParty = "old email"
 
-// OldEmailBytes returns the bytes of old email cached for an address, and
-// what all old email is charged now: until each message expires, and the
-// uploads of old email in flight. Old email is the envelopes without a
-// sender; both sums go through indexes.
-func (s *Store) OldEmailBytes(ctx context.Context, address string) (forAddress, total int64, err error) {
-	if err := s.rs.oldEmailOf.QueryRowContext(ctx, address).Scan(&forAddress); err != nil {
-		return 0, 0, err
-	}
+// OldEmailBytes returns what all old email is charged now: until each
+// message expires, fetched or not, and the uploads of old email in flight.
+func (s *Store) OldEmailBytes(ctx context.Context) (total int64, err error) {
 	err = s.snapshot(ctx, func(q *rsnap) error {
 		charged, _, err := q.chargeSum(s.party(partyDomain, OldEmailParty), s.now().Unix())
 		if err != nil {
@@ -453,7 +448,7 @@ func (s *Store) OldEmailBytes(ctx context.Context, address string) (forAddress, 
 		total = charged + reserved
 		return err
 	})
-	return forAddress, total, err
+	return total, err
 }
 
 // OldEmailDelivered reports whether a message with this keyed hash was

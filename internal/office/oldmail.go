@@ -60,15 +60,14 @@ type OldMailConfig struct {
 	// sealing of the ones already here. It must hold the sealing of one
 	// message of MaxMessageBytes. Default 128 MiB.
 	SealMemory *smtpd.Budget
-	// PerRecipientHour bounds old email to one address per hour.
+	// PerRecipientHour bounds old email to one address per hour. One
+	// client network may use a third of it (networkHourPart).
 	PerRecipientHour int
-	// AddressBytes bounds the cached old email of one address; by default
-	// the larger of two messages and 1% of the cache.
-	AddressBytes int64
-	// NetworkBytesPerDay bounds the old email one client network sends in
-	// a day; by default the larger of two messages and an eighth of the
-	// cache share of old email.
-	NetworkBytesPerDay int64
+	// AddressBytes and NetworkBytes bound the old email that one address
+	// receives, and that one client network sends, within the TTL. By
+	// default each may hold half of what is free of the share of old
+	// email, and always two messages (oldMailPart).
+	AddressBytes, NetworkBytes int64
 	// TTL is how long unpicked old email stays in the cache (section
 	// 12.6); 3 days by default.
 	TTL time.Duration
@@ -89,9 +88,10 @@ type OldMailConfig struct {
 
 // Defaults of old email (section 12.6).
 const (
-	defaultOldEmailTTL    = 3 * 24 * time.Hour
-	defaultOldMailMessage = 25 << 20
-	defaultOldMailMemory  = 128 << 20
+	defaultOldEmailTTL      = 3 * 24 * time.Hour
+	defaultOldMailMessage   = 25 << 20
+	defaultPerRecipientHour = 60
+	defaultOldMailMemory    = 128 << 20
 	// traceBytes is the most the receivers add to a message, and what a
 	// message may grow by on its way through the front mail server.
 	traceBytes = 64 << 10
@@ -131,25 +131,30 @@ var roleNames = []string{"postmaster", "abuse", "hostmaster", "webmaster", "secu
 
 // oldMail is the runtime state of old email.
 type oldMail struct {
-	cfg        OldMailConfig
-	bulk       *BulkRules
-	memory     *smtpd.Budget  // received messages
-	sealMemory *smtpd.Budget  // messages being sealed
-	holds      *roomHolds     // cache room reserved for messages queued at a front server
-	admitted   *admissions    // messages queued at a front server, admitted by the policy server
-	harvest    *limiter       // per client network: recipients that do not exist
-	recipients *limiter       // per address: old email received
-	notices    *rollingCounts // per address: notices of undelivered old email in any 24 hours
-	netBytes   *leakyCounts   // per client network: bytes of old email received
-	instances  *instanceSet   // Postfix message instances with DearPost recipients
-	sealers    chan struct{}
-	locks      [64]sync.Mutex // per address, striped: room is checked and taken together
+	cfg          OldMailConfig
+	bulk         *BulkRules
+	memory       *smtpd.Budget   // received messages
+	sealMemory   *smtpd.Budget   // messages being sealed
+	holds        *roomHolds      // cache room reserved for messages queued at a front server
+	admitted     *admissions     // messages queued at a front server, admitted by the policy server
+	senderMisses *leakyCounts    // per (client network, sender): recipients that do not exist
+	netMisses    *leakyCounts    // per client network: the same
+	netHits      *decayingCounts // per client network: distinct addresses that exist
+	hitSeen      *seenSet        // (client network, address) counted in netHits today
+	recipients   *limiter        // per address: old email received in an hour
+	netHours     *limiter        // per (client network, address): the same
+	addrBytes    *rollingBytes   // per address: old email received that has not expired
+	siteBytes    *rollingBytes   // per client site: the same
+	notices      *rollingCounts  // per address: notices of undelivered old email in any 24 hours
+	instances    *instanceSet    // Postfix message instances with DearPost recipients
+	sealers      chan struct{}
+	locks        [64]sync.Mutex // per address, striped: room is checked and taken together
 	// kt verifies the key transparency proofs of the service address at
 	// another post office that role mail is forwarded to (rolemail.go).
 	kt *kt.Verifier
 }
 
-func newOldMail(cfg OldMailConfig, served []string, cacheBytes int64) (*oldMail, error) {
+func newOldMail(cfg OldMailConfig, served []string) (*oldMail, error) {
 	cfg.Domains = slices.Clone(cfg.Domains)
 	for i, d := range cfg.Domains {
 		cfg.Domains[i] = strings.ToLower(d)
@@ -204,13 +209,7 @@ func newOldMail(cfg OldMailConfig, served []string, cacheBytes int64) (*oldMail,
 		return nil, errors.New("office: old email sealing memory must hold the sealing of one message of the largest size")
 	}
 	if cfg.PerRecipientHour <= 0 {
-		cfg.PerRecipientHour = 60
-	}
-	if cfg.AddressBytes <= 0 {
-		cfg.AddressBytes = max(2*cfg.MaxMessageBytes, cacheBytes/100)
-	}
-	if cfg.NetworkBytesPerDay <= 0 {
-		cfg.NetworkBytesPerDay = max(2*cfg.MaxMessageBytes, cacheBytes/32)
+		cfg.PerRecipientHour = defaultPerRecipientHour
 	}
 	if cfg.TTL <= 0 {
 		cfg.TTL = defaultOldEmailTTL
@@ -218,19 +217,25 @@ func newOldMail(cfg OldMailConfig, served []string, cacheBytes int64) (*oldMail,
 	if cfg.Sealers <= 0 {
 		cfg.Sealers = min(4, max(1, runtime.GOMAXPROCS(0)/2))
 	}
+	netHour := max(1, cfg.PerRecipientHour/networkHourPart)
 	return &oldMail{
-		cfg:        cfg,
-		bulk:       cfg.Bulk,
-		memory:     cfg.Memory,
-		sealMemory: cfg.SealMemory,
-		holds:      newRoomHolds(),
-		admitted:   newAdmissions(),
-		harvest:    newLimiter(30, 20),
-		recipients: newLimiter(float64(cfg.PerRecipientHour), cfg.PerRecipientHour),
-		notices:    newRollingCounts(dayWindow),
-		netBytes:   newLeakyCounts(dayWindow),
-		instances:  newInstanceSet(time.Hour),
-		sealers:    make(chan struct{}, cfg.Sealers),
+		cfg:          cfg,
+		bulk:         cfg.Bulk,
+		memory:       cfg.Memory,
+		sealMemory:   cfg.SealMemory,
+		holds:        newRoomHolds(),
+		admitted:     newAdmissions(),
+		senderMisses: newLeakyCounts(dayWindow),
+		netMisses:    newLeakyCounts(dayWindow),
+		netHits:      newDecayingCounts(dayWindow),
+		hitSeen:      newSeenSet(dayWindow),
+		recipients:   newLimiter(float64(cfg.PerRecipientHour), cfg.PerRecipientHour),
+		netHours:     newLimiter(float64(netHour), netHour),
+		addrBytes:    newRollingBytes(cfg.TTL),
+		siteBytes:    newRollingBytes(cfg.TTL),
+		notices:      newRollingCounts(dayWindow),
+		instances:    newInstanceSet(time.Hour),
+		sealers:      make(chan struct{}, cfg.Sealers),
 	}, nil
 }
 
@@ -253,10 +258,15 @@ func sealMemory(n int64) int64 { return sealMemoryFactor*n + envelopeOverhead }
 func (m *oldMail) cleanup(now time.Time) {
 	m.holds.cleanup(now)
 	m.admitted.cleanup(now)
-	m.harvest.cleanup(now)
+	m.senderMisses.cleanup(now)
+	m.netMisses.cleanup(now)
+	m.netHits.cleanup(now)
+	m.hitSeen.cleanup(now)
 	m.recipients.cleanup(now)
+	m.netHours.cleanup(now)
+	m.addrBytes.cleanup(now)
+	m.siteBytes.cleanup(now)
 	m.notices.cleanup(now)
-	m.netBytes.cleanup(now)
 	m.instances.cleanup(now)
 }
 
@@ -290,14 +300,16 @@ var (
 	// replyMisrouted answers, over LMTP, a recipient that is not a
 	// DearPost address: the front mail server routed it here by mistake,
 	// and must keep the mail, never lose it.
-	replyMisrouted    = smtpd.Reply{Code: 451, Status: "4.3.0", Text: "Not a DearPost address; the mail server must deliver it elsewhere"}
-	replyForged       = smtpd.Reply{Code: 550, Status: "5.7.1", Text: "This domain sends no ordinary email; the sender address is forged"}
-	replyBulk         = smtpd.Reply{Code: 550, Status: "5.7.1", Text: strings.TrimPrefix(bulkRefusal, "5.7.1 ")}
-	replyAutomatic    = smtpd.Reply{Code: 550, Status: "5.7.1", Text: "Automatic messages such as delivery reports are not accepted here"}
-	replyTooBig       = smtpd.Reply{Code: 552, Status: "5.3.4", Text: "Message too big for this address"}
-	replyFlood        = smtpd.Reply{Code: 451, Status: "4.7.1", Text: "Too much mail for this address now, try again later"}
-	replyNetwork      = smtpd.Reply{Code: 451, Status: "4.7.1", Text: "Too much mail from your network now, try again later"}
-	replyUnavailable  = smtpd.Reply{Code: 450, Status: "4.2.0", Text: "Mailbox temporarily unavailable, try again later"}
+	replyMisrouted = smtpd.Reply{Code: 451, Status: "4.3.0", Text: "Not a DearPost address; the mail server must deliver it elsewhere"}
+	replyForged    = smtpd.Reply{Code: 550, Status: "5.7.1", Text: "This domain sends no ordinary email; the sender address is forged"}
+	replyBulk      = smtpd.Reply{Code: 550, Status: "5.7.1", Text: strings.TrimPrefix(bulkRefusal, "5.7.1 ")}
+	replyAutomatic = smtpd.Reply{Code: 550, Status: "5.7.1", Text: "Automatic messages such as delivery reports are not accepted here"}
+	replyTooBig    = smtpd.Reply{Code: 552, Status: "5.3.4", Text: "Message too big for this address"}
+	replyFlood     = smtpd.Reply{Code: 451, Status: "4.7.1", Text: "Too much mail for this address now, try again later"}
+	replyNetwork   = smtpd.Reply{Code: 451, Status: "4.7.1", Text: "Too much mail from your network now, try again later"}
+	// replyMailboxFull also answers for an address no device of which can
+	// take a sealed message now, because none was there for a week: a
+	// stranger is not told of the absence.
 	replyMailboxFull  = smtpd.Reply{Code: 452, Status: "4.2.2", Text: "Mailbox full, try again later"}
 	replyCacheFull    = smtpd.Reply{Code: 452, Status: "4.3.1", Text: "Mailbox cache full, try again later"}
 	replyResources    = smtpd.Reply{Code: 452, Status: "4.3.1", Text: "Insufficient system resources, try again later"}
@@ -311,16 +323,17 @@ var (
 
 // rcptResult is the decision on one recipient.
 type rcptResult struct {
-	reply   smtpd.Reply // Code 0: not a DearPost address here; the mail server decides
-	to      string      // DearPost address that receives the message
-	role    bool        // a role address routed to the postmaster
-	unknown bool        // the address does not exist (counts against harvesting)
+	reply      smtpd.Reply // Code 0: not a DearPost address here; the mail server decides
+	mailTarget             // who receives the message; role: a role address, routed to the postmaster
+	unknown    bool        // the address does not exist (counts against harvesting)
 }
 
-// roomCheck says how decideRcpt treats the cache room of an address.
+// roomCheck says how decideRcpt treats the limits and the cache room of an
+// address.
 type roomCheck struct {
-	skip bool  // the caller checks room itself
-	own  int64 // room reserved for this message already
+	skip   bool       // the caller checks them itself
+	src    mailSource // who sends
+	others int        // DearPost recipients the message has already
 	// received is when the front server took the message, if it did
 	// (oldMailbox).
 	received time.Time
@@ -336,14 +349,14 @@ type roomCheck struct {
 // taken: a recipient costs nothing until the message is there.
 func (o *Office) decideRcpt(ctx context.Context, from, to smtpd.Path, size int64, rc roomCheck) rcptResult {
 	if to.Postmaster {
-		return o.roleResult(ctx)
+		return o.decideRole(ctx, size, rc)
 	}
 	if !o.oldMailDomain(to.Domain) {
 		return rcptResult{}
 	}
 	local := strings.ToLower(to.Local)
 	if slices.Contains(roleNames, local) {
-		return o.roleResult(ctx)
+		return o.decideRole(ctx, size, rc)
 	}
 	addr, err := dearpost.NormalizeAddress(local + "@" + strings.ToLower(to.Domain))
 	if err != nil {
@@ -376,14 +389,13 @@ func (o *Office) decideRcpt(ctx context.Context, from, to smtpd.Path, size int64
 	if size > o.om.cfg.MaxMessageBytes {
 		return rcptResult{reply: replyTooBig}
 	}
-	res := rcptResult{reply: replyRecipientOK, to: addr}
-	if rc.skip {
-		return res
+	t := o.targetOf(ctx, addr)
+	if !rc.skip {
+		if r := o.oldMailRoom(ctx, t, &rec, size, rc); r != nil {
+			return rcptResult{reply: *r}
+		}
 	}
-	if r := o.oldMailRoom(ctx, rec, size, rc.own); r != nil {
-		return rcptResult{reply: *r}
-	}
-	return res
+	return rcptResult{reply: replyRecipientOK, mailTarget: t}
 }
 
 // misrouted tells whether a recipient the front mail server passed on by
@@ -418,11 +430,31 @@ func (o *Office) reservedName(address string) bool {
 	return o.names.Reserved(address, o.isOwnDomain(domain))
 }
 
-func (o *Office) roleResult(ctx context.Context) rcptResult {
+// decideRole decides on a role address. It takes everything, whoever sends
+// it, but within the limits: what is over them must wait at the sender's
+// server, not in the queue of the front one.
+func (o *Office) decideRole(ctx context.Context, size int64, rc roomCheck) rcptResult {
 	if o.om.cfg.Postmaster == "" {
 		return rcptResult{}
 	}
-	return rcptResult{reply: replyRecipientOK, to: o.postmaster(ctx), role: true}
+	t := o.roleTarget(ctx)
+	if !rc.skip {
+		if size > o.om.cfg.MaxMessageBytes {
+			return rcptResult{reply: replyTooBig}
+		}
+		var rec *dearpost.AddressRecord
+		if t.share != "" {
+			r, err := o.mailboxRecord(ctx, t.to)
+			if err != nil {
+				return rcptResult{reply: replyLocal}
+			}
+			rec = &r
+		}
+		if r := o.oldMailRoom(ctx, t, rec, size, rc); r != nil {
+			return rcptResult{reply: *r}
+		}
+	}
+	return rcptResult{reply: replyRecipientOK, mailTarget: t}
 }
 
 // isRole tells whether a recipient is a role address taken by this post
@@ -454,50 +486,38 @@ func (o *Office) checkSender(from smtpd.Path) *smtpd.Reply {
 }
 
 // oldMailRoom checks, without taking anything, that a message of size
-// bytes fits now: the hourly count of the address, its share of the cache,
-// the share of all old email, and a device to seal it to. Room reserved
-// for other messages counts as taken; own is the room reserved for this
-// one.
-func (o *Office) oldMailRoom(ctx context.Context, rec dearpost.AddressRecord, size, own int64) *smtpd.Reply {
+// bytes may go to t now: the hourly numbers, the shares of the address, of
+// all old email and of the site that sends, and a device to seal it to.
+// Room reserved for other messages counts as taken. A site pays for each
+// recipient of the message, those it has already included. rec is the
+// record of t, nil if its mail is not stored here (roleMailAway).
+func (o *Office) oldMailRoom(ctx context.Context, t mailTarget, rec *dearpost.AddressRecord, size int64, rc roomCheck) *smtpd.Reply {
 	now := o.cfg.Now()
-	if _, blocked := o.om.recipients.blocked(o.oldMailKey(ctx, rec.Address), now); blocked {
-		return &replyFlood
-	}
-	if r := o.oldMailFits(ctx, rec.Address, size+envelopeOverhead, own); r != nil {
+	if r := o.hourRoom(t, rc.src.network, now); r != nil {
 		return r
 	}
-	if _, err := o.lastResortBundle(ctx, rec); errors.Is(err, store.ErrNotFound) {
-		return &replyUnavailable // no device can take it now
-	} else if err != nil {
+	free, err := o.oldMailFree(ctx, 0)
+	if err != nil {
 		return &replyLocal
 	}
-	return nil
+	need := size + envelopeOverhead
+	if rec != nil {
+		if r := o.oldMailFits(t, need, 0, free, now); r != nil {
+			return r
+		}
+		if _, err := o.lastResortBundle(ctx, *rec); errors.Is(err, store.ErrNotFound) {
+			return &replyMailboxFull // no device can take it now
+		} else if err != nil {
+			return &replyLocal
+		}
+	}
+	return o.siteFits(rc.src.site, need*int64(rc.others+1), free, now)
 }
 
 // oldMailKey is the key of the person of an address in the hourly limit of
 // old email.
 func (o *Office) oldMailKey(ctx context.Context, address string) string {
 	return keyedName(o.sec.memory, "old-email", o.person(ctx, address))
-}
-
-// oldMailFits checks that need more bytes fit in the cache share of the
-// address and of all old email, counting what is stored and what is
-// reserved, less own, the room reserved for this message.
-func (o *Office) oldMailFits(ctx context.Context, address string, need, own int64) *smtpd.Reply {
-	mine, all, err := o.store.OldEmailBytes(ctx, address)
-	if err != nil {
-		return &replyLocal
-	}
-	heldMine, heldAll := o.om.holds.held(address, o.cfg.Now())
-	mine += max(0, heldMine-own)
-	all += max(0, heldAll-own)
-	if mine+need > o.om.cfg.AddressBytes {
-		return &replyMailboxFull
-	}
-	if all+need > o.oldEmailShare() {
-		return &replyCacheFull
-	}
-	return nil
 }
 
 // oldEmailShare is what all old email together may take of the cache: the
@@ -530,13 +550,6 @@ func (b oldMailBackend) Mail(ctx context.Context, s *smtpd.Session, from smtpd.P
 	return nil // senders are judged per recipient: role addresses take everything
 }
 
-func (o *Office) networkKey(s *smtpd.Session) string {
-	if s.LMTP || !s.ClientIP.IsValid() {
-		return "" // behind a front server, the policy server knows the client
-	}
-	return keyedName(o.sec.memory, "network", smtpd.ClientNetwork(s.ClientIP).String())
-}
-
 func (b oldMailBackend) Rcpt(ctx context.Context, t *smtpd.Transaction, to smtpd.Path) smtpd.Reply {
 	o := b.o
 	if t.Session.LMTP {
@@ -547,11 +560,9 @@ func (b oldMailBackend) Rcpt(ctx context.Context, t *smtpd.Transaction, to smtpd
 		return replyRecipientOK
 	}
 	now := o.cfg.Now()
-	network := o.networkKey(t.Session)
-	if network != "" {
-		if _, blocked := o.om.harvest.blocked(network, now); blocked {
-			return replyHarvest
-		}
+	src := o.sourceOf(t.Session.ClientIP)
+	if o.harvesting(src, t.From, now) {
+		return *o.overLimit("oldmail-harvest", replyHarvest)
 	}
 	// Over SMTP one reply answers the whole message, so role addresses,
 	// which take everything, and DearPost addresses, which refuse mass
@@ -561,18 +572,10 @@ func (b oldMailBackend) Rcpt(ctx context.Context, t *smtpd.Transaction, to smtpd
 	}
 	// Room is only looked at: the message is checked and delivered at
 	// DATA, with its real size, under the address's lock.
-	res := o.decideRcpt(ctx, t.From, to, t.Size, roomCheck{})
-	if res.unknown && network != "" {
-		o.om.harvest.allow(network, now)
-	}
-	switch {
-	case res.reply.Code == 0:
+	res := o.decideRcpt(ctx, t.From, to, t.Size, roomCheck{src: src, others: len(t.Rcpts)})
+	o.countRcpt(src, t.From, res, now)
+	if res.reply.Code == 0 {
 		return replyNotOurs
-	case !res.reply.OK():
-		return res.reply
-	}
-	if network != "" && !o.om.netBytes.peekN(network, float64(t.Size), int(o.om.cfg.NetworkBytesPerDay), now) {
-		return replyNetwork
 	}
 	return res.reply
 }
@@ -596,7 +599,7 @@ func (b oldMailBackend) Data(ctx context.Context, t *smtpd.Transaction, m smtpd.
 	fromText := dearpost.SanitizeHeaderText(fromField) // part of the message: wiped
 	defer clear(fromText)
 	digest := sha256.Sum256(m.Data)
-	network := o.networkKey(t.Session)
+	in := arrival{src: o.sourceOf(t.Session.ClientIP), queued: t.Session.LMTP}
 	lmtp := t.Session.LMTP
 	// Over LMTP the front server's trace field tells its queue id, by
 	// which the policy server admitted the message, and how long it has
@@ -608,6 +611,7 @@ func (b oldMailBackend) Data(ctx context.Context, t *smtpd.Transaction, m smtpd.
 		tr := readFrontTrace(h)
 		received = tr.at
 		final = tr.age(now) > queuedTooLong
+		in.src = o.sourceOf(frontClient(h)) // the session's client is the front server
 		for i, id := range frontQueueIDs(h) {
 			// Admitted under this id, before a filter of the front
 			// server queued the message again; else the newest counts.
@@ -642,16 +646,14 @@ func (b oldMailBackend) Data(ctx context.Context, t *smtpd.Transaction, m smtpd.
 		case !res.role && content != nil:
 			replies[i] = *content
 		default:
-			var own int64
-			admitted := false
 			if queue != "" {
-				own = o.om.holds.bytes(holdKey(queue, res.to), now)
-				admitted = o.om.admitted.has(queue, res.to, now)
+				in.own = o.om.holds.bytes(holdKey(queue, res.to), now)
+				in.admitted = o.om.admitted.has(queue, res.to, now)
 			}
 			if res.role && o.roleMailAway() {
-				replies[i] = o.forwardRoleMail(ctx, o.writtenTo(rcpt), t.From, fromText, m.Raw, digest[:], network, admitted)
+				replies[i] = o.forwardRoleMail(ctx, res.mailTarget, o.writtenTo(rcpt), t.From, fromText, m.Raw, digest[:], in)
 			} else {
-				replies[i] = o.deliverOldEmail(ctx, res.to, t.From, fromText, m.Raw, digest[:], network, own, admitted)
+				replies[i] = o.deliverOldEmail(ctx, res.mailTarget, t.From, fromText, m.Raw, digest[:], in)
 			}
 			if queue != "" && !replies[i].Temporary() {
 				o.om.holds.release(holdKey(queue, res.to))
@@ -729,18 +731,56 @@ func (o *Office) contentRefusal(data []byte) *smtpd.Reply {
 	return nil
 }
 
+// arrival is how a message came to be delivered.
+type arrival struct {
+	src mailSource
+	// queued: over LMTP. The front server has taken the message already,
+	// so what its site sent is counted, but never refused here: that would
+	// only keep the message in the front server's queue.
+	queued   bool
+	admitted bool  // the policy server admitted it and counted everything
+	own      int64 // the room it reserved for it
+}
+
+// arrivalRoom checks the limits of a message that has arrived, unless the
+// policy server admitted it: only the room in the cache can still defer
+// that one.
+func (o *Office) arrivalRoom(ctx context.Context, t mailTarget, need int64, in arrival, now time.Time) *smtpd.Reply {
+	if in.admitted {
+		return nil
+	}
+	if r := o.hourRoom(t, in.src.network, now); r != nil || in.queued {
+		return r
+	}
+	free, err := o.oldMailFree(ctx, in.own)
+	if err != nil {
+		return &replyLocal
+	}
+	return o.siteFits(in.src.site, need, free, now)
+}
+
+// countArrival counts a delivered message in those limits.
+func (o *Office) countArrival(t mailTarget, need int64, in arrival, now time.Time) {
+	if in.admitted {
+		return
+	}
+	o.countHour(t.hour, in.src.network, now)
+	if in.src.site != "" {
+		o.om.siteBytes.add(in.src.site, need, now)
+	}
+}
+
 // deliverOldEmail seals a message to the devices of a local address and
 // hands it over like an envelope: directly to a connected device, else to
 // the cache. The envelope id is derived from the recipient, the envelope
 // sender and the message, and delivered messages are remembered for a
 // day, so a message its sending server retries is delivered only once.
-// own is the room reserved for the message. A message the policy server
-// admitted (admitted) is not held to the hourly and network limits again:
-// only the room in the cache can defer it. The limits are counted only
-// once the message is delivered, and the address's lock is held only to
-// check room and store, not while waiting to seal.
-func (o *Office) deliverOldEmail(ctx context.Context, to string, from smtpd.Path, fromText, raw, digest []byte, network string, own int64, admitted bool) smtpd.Reply {
+// The limits (arrivalRoom) are counted only once the message is
+// delivered, and the address's lock is held only to check room and store,
+// not while waiting to seal.
+func (o *Office) deliverOldEmail(ctx context.Context, t mailTarget, from smtpd.Path, fromText, raw, digest []byte, in arrival) smtpd.Reply {
 	now := o.cfg.Now()
+	to := t.to
 	mailFrom := string(dearpost.SanitizeHeaderText([]byte(from.Address())))
 	// By person, so that a message retried across a change of address is
 	// still the same one.
@@ -758,14 +798,9 @@ func (o *Office) deliverOldEmail(ctx context.Context, to string, from smtpd.Path
 	if int64(len(raw)) > o.om.cfg.MaxMessageBytes+traceBytes || len(raw) > dearpost.MaxOldEmailMessage {
 		return replyTooBig
 	}
-	limits := !admitted
-	if limits {
-		if _, blocked := o.om.recipients.blocked(o.oldMailKey(ctx, to), now); blocked {
-			return replyFlood
-		}
-		if network != "" && !o.om.netBytes.peekN(network, float64(len(raw)), int(o.om.cfg.NetworkBytesPerDay), now) {
-			return replyNetwork
-		}
+	need := int64(len(raw)) + envelopeOverhead
+	if r := o.arrivalRoom(ctx, t, need, in, now); r != nil {
+		return *r
 	}
 	rec, err := o.mailboxRecord(ctx, to)
 	if noMailbox(err) {
@@ -775,10 +810,14 @@ func (o *Office) deliverOldEmail(ctx context.Context, to string, from smtpd.Path
 		return replyLocal
 	}
 	to = rec.Address // changed since it was decided on
-	need := int64(len(raw)) + envelopeOverhead
+	t.to = to
 	// A first look at the room, so that nothing is sealed in vain; it is
 	// checked again under the lock before the message is stored.
-	if r := o.oldMailFits(ctx, to, need, own); r != nil {
+	free, err := o.oldMailFree(ctx, in.own)
+	if err != nil {
+		return replyLocal
+	}
+	if r := o.oldMailFits(t, need, in.own, free, now); r != nil {
 		return *r
 	}
 	// Sealing copies the message a few times. That memory is a budget of
@@ -801,7 +840,7 @@ func (o *Office) deliverOldEmail(ctx context.Context, to string, from smtpd.Path
 		<-o.om.sealers
 		o.om.sealMemory.Release(mem)
 		if errors.Is(err, store.ErrNotFound) {
-			return replyUnavailable // no device can take it now
+			return replyMailboxFull // no device can take it now
 		}
 		return replyLocal
 	}
@@ -828,15 +867,10 @@ func (o *Office) deliverOldEmail(ctx context.Context, to string, from smtpd.Path
 	// The sealed envelope and its stored form stay within the budget until
 	// the message is handed over.
 	defer o.om.sealMemory.Release(mem)
-	if refused := o.storeOldEmail(ctx, rec, env, need, own, now); refused != nil {
+	if refused := o.storeOldEmail(ctx, rec, t, env, need, in.own, now); refused != nil {
 		return *refused
 	}
-	if limits {
-		o.om.recipients.allow(o.oldMailKey(ctx, to), now)
-		if network != "" {
-			o.om.netBytes.takeN(network, float64(len(raw)), int(o.om.cfg.NetworkBytesPerDay), now)
-		}
-	}
+	o.countArrival(t, need, in, now)
 	if err := o.store.MarkOldEmailDelivered(ctx, seen, now.Add(deliveredFor)); err != nil {
 		o.log.Warn("remember old email", "err", err)
 	}
@@ -846,11 +880,15 @@ func (o *Office) deliverOldEmail(ctx context.Context, to string, from smtpd.Path
 // storeOldEmail stores sealed old email in the cache. Room is checked
 // and taken under the address's lock, so that messages delivered at the
 // same time cannot together take more than there is.
-func (o *Office) storeOldEmail(ctx context.Context, rec dearpost.AddressRecord, env dearpost.Envelope, need, own int64, now time.Time) *smtpd.Reply {
+func (o *Office) storeOldEmail(ctx context.Context, rec dearpost.AddressRecord, t mailTarget, env dearpost.Envelope, need, own int64, now time.Time) *smtpd.Reply {
 	mu := o.om.lock(rec.Address)
 	mu.Lock()
 	defer mu.Unlock()
-	if r := o.oldMailFits(ctx, rec.Address, need, own); r != nil {
+	free, err := o.oldMailFree(ctx, own)
+	if err != nil {
+		return &replyLocal
+	}
+	if r := o.oldMailFits(t, need, own, free, now); r != nil {
 		return r
 	}
 	// All old email together is charged to one party, as a sending domain
@@ -859,11 +897,12 @@ func (o *Office) storeOldEmail(ctx context.Context, rec dearpost.AddressRecord, 
 	q := store.Quota{DomainShare: share, SenderDomain: store.OldEmailParty, Tags: share / store.ChargeOf(0)}
 	switch err := o.putOldEmail(ctx, rec, env, now, q); {
 	case err == nil:
+		o.om.addrBytes.add(t.share, need, now)
 		return nil
 	case errors.Is(err, store.ErrCacheFull), errors.Is(err, store.ErrTooLarge):
 		return &replyCacheFull
 	case errors.Is(err, errNoDevices):
-		return &replyUnavailable
+		return &replyMailboxFull
 	default:
 		o.log.Warn("store old email", "err", err)
 		return &replyLocal
@@ -918,12 +957,14 @@ func (o *Office) PolicyHandler() smtpd.PolicyHandler {
 	}
 }
 
-func (o *Office) policyNetwork(attrs map[string]string) string {
-	ip, err := netip.ParseAddr(attrs["client_address"])
-	if err != nil {
-		return ""
+// policySource is where a message comes from, unknown if the front server
+// itself hands it in: its web mail, for example, writes for many people.
+func (o *Office) policySource(attrs map[string]string) mailSource {
+	ip, _ := netip.ParseAddr(attrs["client_address"])
+	if ip.IsLoopback() {
+		return mailSource{}
 	}
-	return keyedName(o.sec.memory, "network", smtpd.ClientNetwork(ip.Unmap()).String())
+	return o.sourceOf(ip)
 }
 
 func policySize(attrs map[string]string) int64 {
@@ -944,151 +985,136 @@ func (o *Office) policyRcpt(ctx context.Context, attrs map[string]string) string
 	}
 	from := smtpd.ParseSender(attrs["sender"])
 	now := o.cfg.Now()
-	network := o.policyNetwork(attrs)
-	size := policySize(attrs)
+	src := o.policySource(attrs)
 	inst := keyedName(o.sec.memory, "instance", attrs["instance"])
-	if network != "" {
-		// A network that tried too many unknown addresses waits for every
-		// address that could be a DearPost address, so that the answers do
-		// not tell which exist. The front server's own mailboxes, kept
-		// under reserved names, are not ours to defer.
-		if _, blocked := o.om.harvest.blocked(network, now); blocked && o.oldMailDomain(to.Domain) && !o.isRole(to) && !o.frontMailbox(to) {
-			return smtpd.PolicyReply(replyHarvest)
-		}
+	// A network that tried too many unknown addresses waits for every
+	// address that could be a DearPost address, so that the answers do
+	// not tell which exist. The front server's own mailboxes, kept under
+	// reserved names, are not ours to defer.
+	if o.harvesting(src, from, now) && o.oldMailDomain(to.Domain) && !o.isRole(to) && !o.frontMailbox(to) {
+		return smtpd.PolicyReply(*o.overLimit("oldmail-harvest", replyHarvest))
 	}
-	res := o.decideRcpt(ctx, from, to, size, roomCheck{})
-	if res.reply.Code == 0 || res.role {
-		if attrs["instance"] != "" {
-			o.om.instances.add(inst, "", now)
-		}
-		return smtpd.PolicyDunno // not ours: the mail server decides
-	}
-	if res.unknown && network != "" {
-		o.om.harvest.allow(network, now)
-	}
-	if !res.reply.OK() {
+	res := o.decideRcpt(ctx, from, to, policySize(attrs), roomCheck{src: src, others: o.om.instances.recipients(inst)})
+	o.countRcpt(src, from, res, now)
+	if res.reply.Code != 0 && !res.reply.OK() {
 		return smtpd.PolicyReply(res.reply)
 	}
-	if network != "" && !o.om.netBytes.peekN(network, float64(size), int(o.om.cfg.NetworkBytesPerDay), now) {
-		return smtpd.PolicyReply(replyNetwork)
-	}
 	if attrs["instance"] != "" {
-		o.om.instances.add(inst, res.to, now)
+		o.om.instances.add(inst, res.mailTarget, now)
 	}
-	return smtpd.PolicyDunno
+	return smtpd.PolicyDunno // accepted, or not ours: the mail server decides
 }
 
-// policyEndOfMessage admits a message with DearPost recipients once it is
-// there, with its real size: for each address it checks the hourly limit
-// and the room, and reserves the room until the front server hands the
-// message over by LMTP; then it counts the hour and the bytes of the
-// client network, and remembers the admitted recipients by the front
-// server's queue id, so that LMTP does not apply those limits again. It
-// refuses only when every recipient is a DearPost address: the front
-// server's own mailboxes are not ours to refuse for. A recipient of a
-// mixed message that does not fit now is not admitted and is decided at
-// LMTP.
+// policyEndOfMessage admits a message with DearPost recipients, role
+// addresses included, once it is there, with its real size: it counts the
+// hours and the bytes of the site that sends, reserves the room of each
+// address until the front server hands the message over by LMTP, and
+// remembers the admitted recipients by the front server's queue id, so
+// that LMTP does not apply those limits again. A site over its share waits
+// with the whole message. Otherwise it refuses only when every recipient
+// is a DearPost address: the front server's own mailboxes are not ours to
+// refuse for, and a recipient of a mixed message that does not fit now is
+// decided at LMTP.
 func (o *Office) policyEndOfMessage(ctx context.Context, attrs map[string]string) string {
 	now := o.cfg.Now()
 	in := o.om.instances.take(keyedName(o.sec.memory, "instance", attrs["instance"]), now)
-	if in == nil || len(in.addrs) == 0 {
+	if in == nil || len(in.targets) == 0 {
 		return smtpd.PolicyDunno
 	}
 	all := in.others == 0
-	size := policySize(attrs)
-	network := o.policyNetwork(attrs)
-	if size > o.om.cfg.MaxMessageBytes {
+	refuse := func(r smtpd.Reply) string {
 		if all {
-			return smtpd.PolicyReply(replyTooBig)
+			return smtpd.PolicyReply(r)
 		}
 		return smtpd.PolicyDunno
 	}
-	limit := int(o.om.cfg.NetworkBytesPerDay)
-	if network != "" && !o.om.netBytes.peekN(network, float64(size*int64(len(in.addrs))), limit, now) {
-		if all {
-			return smtpd.PolicyReply(replyNetwork)
-		}
-		return smtpd.PolicyDunno
+	size := policySize(attrs)
+	if size > o.om.cfg.MaxMessageBytes {
+		return refuse(replyTooBig)
+	}
+	free, err := o.oldMailFree(ctx, 0)
+	if err != nil {
+		return refuse(replyLocal)
 	}
 	var queue string
 	if id := attrs["queue_id"]; id != "" && len(id) <= 64 && isQueueIDText(id) {
 		queue = keyedName(o.sec.memory, "queue", id)
 	}
-	ad := &admission{network: network, addrs: map[string]struct{}{}, expires: now.Add(admittedFor)}
+	ad := &admission{src: o.policySource(attrs), need: size + envelopeOverhead, hours: map[string]string{}, expires: now.Add(admittedFor)}
+	// The bytes are taken before the rest is checked, so that messages of
+	// one site that end at the same time cannot together pass its share.
+	site := ad.src.site
+	if site != "" && !o.om.siteBytes.take(site, ad.need*int64(len(in.targets)), o.oldMailPart(o.om.cfg.NetworkBytes, free), now) {
+		return smtpd.PolicyReply(*o.overLimit("oldmail-network-share", replyNetwork))
+	}
 	var refusal *smtpd.Reply
-	for _, addr := range in.addrs {
-		if r := o.admitOldEmail(ctx, queue, addr, network, size, now); r != nil {
+	for _, t := range in.targets {
+		if r := o.admitOldEmail(ctx, queue, t, ad, now); r != nil {
 			if refusal == nil {
 				refusal = r
 			}
+			o.om.siteBytes.give(site, ad.need)
 			continue
 		}
-		ad.addrs[addr] = struct{}{}
+		ad.hours[t.to] = t.hour
 	}
-	if refusal != nil && all {
-		for addr := range ad.addrs {
-			o.om.holds.release(holdKey(queue, addr))
-		}
+	switch {
+	case refusal != nil && all:
+		o.giveBack(queue, ad)
 		return smtpd.PolicyReply(*refusal)
-	}
-	if len(ad.addrs) == 0 || queue == "" {
+	case queue == "":
 		// Without a queue id LMTP cannot know the message admitted, so
 		// it applies and counts the limits itself.
-		return smtpd.PolicyDunno
+		o.giveBack(queue, ad)
+	case len(ad.hours) > 0:
+		o.om.admitted.add(queue, ad)
 	}
-	for addr := range ad.addrs {
-		o.om.recipients.allow(o.oldMailKey(ctx, addr), now)
-	}
-	if network != "" {
-		ad.bytes = float64(size * int64(len(ad.addrs)))
-		o.om.netBytes.takeN(network, ad.bytes, limit, now)
-	}
-	o.om.admitted.add(queue, ad)
 	return smtpd.PolicyDunno
 }
 
-// admitOldEmail checks, under the address's lock, that a message of size
-// bytes may go to address now, and reserves its room for the queued
+// admitOldEmail checks, under the address's lock, that a message may go to
+// t now, counts it in the hour, and reserves its room for the queued
 // message.
-func (o *Office) admitOldEmail(ctx context.Context, queue, address, network string, size int64, now time.Time) *smtpd.Reply {
-	mu := o.om.lock(address)
+func (o *Office) admitOldEmail(ctx context.Context, queue string, t mailTarget, ad *admission, now time.Time) *smtpd.Reply {
+	mu := o.om.lock(t.to)
 	mu.Lock()
 	defer mu.Unlock()
-	if _, blocked := o.om.recipients.blocked(o.oldMailKey(ctx, address), now); blocked {
-		return &replyFlood
-	}
-	need := size + envelopeOverhead
-	if r := o.oldMailFits(ctx, address, need, 0); r != nil {
+	if r := o.hourRoom(t, ad.src.network, now); r != nil {
 		return r
 	}
-	if queue == "" {
-		return nil
+	if t.share != "" { // role mail forwarded elsewhere takes no room
+		free, err := o.oldMailFree(ctx, 0)
+		if err != nil {
+			return &replyLocal
+		}
+		if r := o.oldMailFits(t, ad.need, 0, free, now); r != nil {
+			return r
+		}
+		if queue != "" && !o.om.holds.reserve(holdKey(queue, t.to), t.to, ad.need, now.Add(holdTTL), now) {
+			return &replyResources
+		}
 	}
-	// The holds of one client network stay within its daily bytes also
-	// when its messages end at the same time: the daily count is taken
-	// only after the holds.
-	if !o.om.holds.reserve(holdKey(queue, address), address, network, need, size, o.om.cfg.NetworkBytesPerDay, now.Add(holdTTL), now) {
-		return &replyResources
-	}
+	o.countHour(t.hour, ad.src.network, now)
 	return nil
+}
+
+// giveBack returns what an admission reserved and counted.
+func (o *Office) giveBack(queue string, ad *admission) {
+	for addr, hour := range ad.hours {
+		o.om.holds.release(holdKey(queue, addr))
+		o.giveHour(hour, ad.src.network)
+		o.om.siteBytes.give(ad.src.site, ad.need)
+	}
 }
 
 // releaseMessage gives back what the policy server reserved and counted
 // for a queued message that was refused or aborted after all.
-func (o *Office) releaseMessage(ctx context.Context, queue string) {
+func (o *Office) releaseMessage(queue string) {
 	if queue == "" {
 		return
 	}
-	ad := o.om.admitted.take(queue)
-	if ad == nil {
-		return
-	}
-	for addr := range ad.addrs {
-		o.om.holds.release(holdKey(queue, addr))
-		o.om.recipients.refund(o.oldMailKey(ctx, addr))
-	}
-	if ad.network != "" {
-		o.om.netBytes.give(ad.network, ad.bytes)
+	if ad := o.om.admitted.take(queue); ad != nil {
+		o.giveBack(queue, ad)
 	}
 }
 
@@ -1110,7 +1136,7 @@ func (o *Office) MilterHandler() smtpd.MilterHandler {
 func (o *Office) MilterAbort() func(queueID string) {
 	return func(queueID string) {
 		if isQueueIDText(queueID) {
-			o.releaseMessage(context.Background(), keyedName(o.sec.memory, "queue", queueID))
+			o.releaseMessage(keyedName(o.sec.memory, "queue", queueID))
 		}
 	}
 }
@@ -1139,12 +1165,7 @@ func (o *Office) milterEnd(ctx context.Context, m *smtpd.MilterMessage) smtpd.Re
 		reply := res.reply
 		switch {
 		case !reply.OK():
-		case res.role:
-			// Role addresses take everything within the size limit.
-			if m.Size > o.om.cfg.MaxMessageBytes {
-				reply = replyTooBig
-			}
-		case content != nil:
+		case content != nil && !res.role: // role addresses take any content
 			reply = *content
 		case queue != "" && o.om.admitted.has(queue, res.to, now):
 			// Admitted at the end of data, with its room reserved.
@@ -1162,10 +1183,10 @@ func (o *Office) milterEnd(ctx context.Context, m *smtpd.MilterMessage) smtpd.Re
 	}
 	switch {
 	case temp != nil:
-		o.releaseMessage(ctx, queue)
+		o.releaseMessage(queue)
 		return *temp // the sending server tries the whole message again
 	case perm != nil && !delivered:
-		o.releaseMessage(ctx, queue)
+		o.releaseMessage(queue)
 		return *perm
 	}
 	// Delivered to some recipients and refused for others, which happens

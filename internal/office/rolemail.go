@@ -64,10 +64,10 @@ func (o *Office) writtenTo(p smtpd.Path) string {
 // forwardRoleMail seals role mail for the service address at its post
 // office and delivers it there. The envelope id and the remembered
 // deliveries work as for old email delivered here (deliverOldEmail), and
-// so do the hourly limit of the address and the daily volume of the
-// client network, which a message the policy server admitted (admitted)
-// already passed. Nothing is stored here: there is no cache room to check.
-func (o *Office) forwardRoleMail(ctx context.Context, writtenTo string, from smtpd.Path, fromText, raw, digest []byte, network string, admitted bool) smtpd.Reply {
+// so do the hourly number of role mail and the share of the site that
+// sends (arrivalRoom). Nothing is stored here: there is no cache room to
+// check.
+func (o *Office) forwardRoleMail(ctx context.Context, t mailTarget, writtenTo string, from smtpd.Path, fromText, raw, digest []byte, in arrival) smtpd.Reply {
 	now := o.cfg.Now()
 	to := o.om.cfg.Postmaster
 	mailFrom := string(dearpost.SanitizeHeaderText([]byte(from.Address())))
@@ -81,15 +81,9 @@ func (o *Office) forwardRoleMail(ctx context.Context, writtenTo string, from smt
 	if int64(len(raw)) > o.om.cfg.MaxMessageBytes+traceBytes || len(raw) > dearpost.MaxOldEmailMessage {
 		return replyTooBig
 	}
-	key := o.oldMailKey(ctx, to)
-	limits := !admitted
-	if limits {
-		if _, blocked := o.om.recipients.blocked(key, now); blocked {
-			return replyFlood
-		}
-		if network != "" && !o.om.netBytes.peekN(network, float64(len(raw)), int(o.om.cfg.NetworkBytesPerDay), now) {
-			return replyNetwork
-		}
+	need := int64(len(raw)) + envelopeOverhead
+	if r := o.arrivalRoom(ctx, t, need, in, now); r != nil {
+		return *r
 	}
 	// The claim waits for the other post office before a sealer or its
 	// memory is taken, so that a slow one holds up no other old email.
@@ -134,12 +128,7 @@ func (o *Office) forwardRoleMail(ctx context.Context, writtenTo string, from smt
 	if r := o.postRoleMail(ctx, writtenTo, env); r != nil {
 		return *r
 	}
-	if limits {
-		o.om.recipients.allow(key, now)
-		if network != "" {
-			o.om.netBytes.takeN(network, float64(len(raw)), int(o.om.cfg.NetworkBytesPerDay), now)
-		}
-	}
+	o.countArrival(t, need, in, now)
 	if err := o.store.MarkOldEmailDelivered(ctx, seen, now.Add(deliveredFor)); err != nil {
 		o.log.Warn("remember old email", "err", err)
 	}
@@ -280,7 +269,9 @@ func (o *Office) roleMailFor(ctx context.Context, domain, from, address string) 
 // takesRoleMail. It is stored as old email: no acceptance, no report tag
 // and no first-letter budget, deleted after the old email TTL and never
 // returned, charged to the sending domain like its letters, and counted
-// in the hourly limit of old email for the address (section 12.6).
+// in an hourly number of its own per forwarding post office, the one that
+// post office holds it to (section 12.10): a flood of ordinary mail to the
+// service address does not keep complaints waiting.
 func (o *Office) deliverRoleMail(w http.ResponseWriter, r *http.Request, u *store.Upload, info dearpost.EnvelopeInfo, keys sealedTo, snd envelopeSender, sum []byte) {
 	ctx := r.Context()
 	if !o.takesRoleMail(w, ctx, snd.domain, snd.address, info.To) {
@@ -307,9 +298,10 @@ func (o *Office) deliverRoleMail(w http.ResponseWriter, r *http.Request, u *stor
 		return
 	}
 	now := o.cfg.Now()
-	key := o.oldMailKey(ctx, rec.Address)
+	key := o.roleHour(snd.domain)
 	if wait, blocked := o.om.recipients.blocked(key, now); blocked {
 		u.Discard(ctx)
+		o.metrics.hitLimit("oldmail-role-hour")
 		o.tooMany(w, dearpost.ErrCodeRateLimited, wait, "too much old email for this address now")
 		return
 	}

@@ -155,6 +155,15 @@ const siteFactor = 4
 // ClientNetwork is clientNetwork for callers that rate-limit by client.
 func ClientNetwork(ip netip.Addr) netip.Prefix { return clientNetwork(ip) }
 
+// ClientSite is the widest network one client may hold whole: the address
+// itself for IPv4, the /48 for IPv6.
+func ClientSite(ip netip.Addr) netip.Prefix {
+	if p := clientSite(ip); p.IsValid() {
+		return p
+	}
+	return clientNetwork(ip)
+}
+
 func (l *listener) isTrusted(ip netip.Addr) bool {
 	if !ip.IsValid() || !l.restricted {
 		return true // a unix socket, or a listener open to everyone

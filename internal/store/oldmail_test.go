@@ -261,17 +261,16 @@ func TestOldEmailBookkeeping(t *testing.T) {
 	put("o2", "anna@b.test", "", 50)
 	put("o3", "bob@b.test", "", 7)
 	put("l1", "anna@b.test", "alice@a.test", 1000) // a letter
-	mine, all, err := s.OldEmailBytes(ctx, "anna@b.test")
-	if want := ChargeOf(100) + ChargeOf(50) + ChargeOf(7); err != nil || mine != 150 || all != want {
-		t.Fatalf("%d %d %v, want 150 and %d", mine, all, err, want)
+	all, err := s.OldEmailBytes(ctx)
+	if want := ChargeOf(100) + ChargeOf(50) + ChargeOf(7); err != nil || all != want {
+		t.Fatalf("%d %v, want %d", all, err, want)
 	}
-	// Taken, it is no longer cached for its address, and its charge lasts
-	// until it expires.
+	// Taken, its charge lasts until it expires.
 	if err := s.Ack(ctx, KindEnvelope, []byte("o1"), []byte("d")); err != nil {
 		t.Fatal(err)
 	}
-	if mine, all2, err := s.OldEmailBytes(ctx, "anna@b.test"); err != nil || mine != 50 || all2 != all {
-		t.Fatalf("after a pickup: %d %d %v", mine, all2, err)
+	if after, err := s.OldEmailBytes(ctx); err != nil || after != all {
+		t.Fatalf("after a pickup: %d %v", after, err)
 	}
 	h := []byte("delivered")
 	if ok, _ := s.OldEmailDelivered(ctx, h, now); ok {

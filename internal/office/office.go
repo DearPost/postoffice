@@ -473,7 +473,7 @@ func New(cfg Config) (*Office, error) {
 		st.Close()
 		return nil, err
 	}
-	om, err := newOldMail(cfg.OldMail, cfg.Domains, cfg.CacheBytes)
+	om, err := newOldMail(cfg.OldMail, cfg.Domains)
 	if err != nil {
 		st.Close()
 		return nil, err

@@ -16,33 +16,28 @@ import (
 
 // roomHolds is cache room reserved for old email, per queued message and
 // recipient, so that messages admitted at the same time cannot together
-// take more room than there is. Past maxHolds, or past the cap of one
-// client network, nothing more is reserved and the recipient waits.
+// take more room than there is. Past maxHolds nothing more is reserved and
+// the recipient waits.
 type roomHolds struct {
 	mu      sync.Mutex
 	byKey   map[string]*roomHold
 	perAddr map[string]map[string]struct{}
-	perNet  map[string]int64
 	total   int64
 }
 
 type roomHold struct {
 	address string
-	network string
-	bytes   int64 // room in the cache
-	sent    int64 // bytes the network sent, as its daily volume counts them
+	bytes   int64
 	expires time.Time
 }
 
 func newRoomHolds() *roomHolds {
-	return &roomHolds{byKey: map[string]*roomHold{}, perAddr: map[string]map[string]struct{}{}, perNet: map[string]int64{}}
+	return &roomHolds{byKey: map[string]*roomHold{}, perAddr: map[string]map[string]struct{}{}}
 }
 
-// reserve holds bytes of room for address under key until expires, for a
-// message of sent bytes from network. The messages one client network has
-// holds for stay within netCap together. A key that holds room already is
-// renewed.
-func (h *roomHolds) reserve(key, address, network string, bytes, sent, netCap int64, expires, now time.Time) bool {
+// reserve holds bytes of room for address under key until expires. A key
+// that holds room already is renewed.
+func (h *roomHolds) reserve(key, address string, bytes int64, expires, now time.Time) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.releaseLocked(key)
@@ -52,20 +47,11 @@ func (h *roomHolds) reserve(key, address, network string, bytes, sent, netCap in
 			return false
 		}
 	}
-	if network != "" && h.perNet[network]+sent > netCap {
-		h.cleanupLocked(now)
-		if h.perNet[network]+sent > netCap {
-			return false
-		}
-	}
-	h.byKey[key] = &roomHold{address: address, network: network, bytes: bytes, sent: sent, expires: expires}
+	h.byKey[key] = &roomHold{address: address, bytes: bytes, expires: expires}
 	if h.perAddr[address] == nil {
 		h.perAddr[address] = map[string]struct{}{}
 	}
 	h.perAddr[address][key] = struct{}{}
-	if network != "" {
-		h.perNet[network] += sent
-	}
 	h.total += bytes
 	return true
 }
@@ -88,11 +74,6 @@ func (h *roomHolds) releaseLocked(key string) {
 		delete(m, key)
 		if len(m) == 0 {
 			delete(h.perAddr, r.address)
-		}
-	}
-	if r.network != "" {
-		if h.perNet[r.network] -= r.sent; h.perNet[r.network] <= 0 {
-			delete(h.perNet, r.network)
 		}
 	}
 }
@@ -135,11 +116,11 @@ func (h *roomHolds) cleanupLocked(now time.Time) {
 
 // admission is a message the policy server admitted at the end of data,
 // by the front server's queue id: its admitted recipients and what was
-// taken for them, given back if the message is refused after all.
+// counted for them, given back if the message is refused after all.
 type admission struct {
-	network string
-	bytes   float64             // bytes taken from the network's daily budget
-	addrs   map[string]struct{} // admitted DearPost addresses
+	src     mailSource
+	need    int64             // bytes counted for the site, per recipient
+	hours   map[string]string // admitted DearPost address -> the hour it counts in
 	expires time.Time
 }
 
@@ -169,7 +150,7 @@ func (a *admissions) has(key, address string, now time.Time) bool {
 	if ad == nil || !ad.expires.After(now) {
 		return false
 	}
-	_, ok := ad.addrs[address]
+	_, ok := ad.hours[address]
 	return ok
 }
 
@@ -187,8 +168,8 @@ func (a *admissions) done(key, address string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if ad := a.m[key]; ad != nil {
-		delete(ad.addrs, address)
-		if len(ad.addrs) == 0 {
+		delete(ad.hours, address)
+		if len(ad.hours) == 0 {
 			delete(a.m, key)
 		}
 	}
@@ -223,9 +204,9 @@ type instanceSet struct {
 }
 
 type instance struct {
-	others int      // recipients that are not DearPost addresses
-	addrs  []string // DearPost addresses, each once
-	at     time.Time
+	others  int          // recipients that are not DearPost addresses
+	targets []mailTarget // those that are, role addresses included, each address once
+	at      time.Time
 }
 
 // maxInstanceRcpts bounds the DearPost recipients followed per message.
@@ -235,9 +216,19 @@ func newInstanceSet(ttl time.Duration) *instanceSet {
 	return &instanceSet{ttl: ttl, m: map[string]*instance{}}
 }
 
+// recipients is how many DearPost recipients an instance has so far.
+func (s *instanceSet) recipients(key string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if in := s.m[key]; in != nil {
+		return len(in.targets)
+	}
+	return 0
+}
+
 // add records a recipient of an instance: a DearPost address, or another
-// recipient (address "").
-func (s *instanceSet) add(key, address string, now time.Time) {
+// recipient (a target without an address).
+func (s *instanceSet) add(key string, t mailTarget, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	in := s.m[key]
@@ -249,17 +240,17 @@ func (s *instanceSet) add(key, address string, now time.Time) {
 		s.m[key] = in
 	}
 	switch {
-	case address == "":
+	case t.to == "":
 		in.others++
-	case len(in.addrs) >= maxInstanceRcpts:
+	case len(in.targets) >= maxInstanceRcpts:
 		in.others++ // not followed: decided at LMTP
 	default:
-		for _, a := range in.addrs {
-			if a == address {
-				return
+		for _, old := range in.targets {
+			if old.to == t.to {
+				return // the message goes there once
 			}
 		}
-		in.addrs = append(in.addrs, address)
+		in.targets = append(in.targets, t)
 	}
 }
 

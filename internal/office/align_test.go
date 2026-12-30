@@ -42,7 +42,9 @@ const (
 )
 
 // fedWorld adds b.test, whose answers to a.test's deliveries and whose
-// descriptor wait for the times the test sets, and xavier@b.test.
+// descriptor wait for the times the test sets, and xavier@b.test. Mallory
+// runs b.test, so it takes as many letters from her as she likes: each
+// gives its place among the first letters of a day back (section 13.2).
 func (p *stepProbe) fedWorld() {
 	p.b = p.w.offices["b.test"]
 	inner := *p.b.handler.Load()
@@ -52,6 +54,7 @@ func (p *stepProbe) fedWorld() {
 			body, _ := io.ReadAll(r.Body)
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			sleepUntil(p.fwdRelease.Load())
+			defer p.b.ab.domains.give("a.test", 1)
 		case r.Method == http.MethodGet && r.URL.Path == "/.well-known/dearpost":
 			sleepUntil(p.descRelease.Load())
 		}
@@ -78,12 +81,37 @@ func (p *stepProbe) letterAt(at time.Time) <-chan error {
 	return done
 }
 
-// settle waits for the letter to bob and for bob's device to take it.
-func (p *stepProbe) settle(letter <-chan error) {
-	if err := <-letter; err != nil {
-		p.t.Fatal(err)
+// inFlight reports whether an envelope is on its way into a.test.
+func (p *stepProbe) inFlight(envelope []byte) bool {
+	sum := sha256.Sum256(envelope)
+	p.a.twins.mu.Lock()
+	defer p.a.twins.mu.Unlock()
+	for k := range p.a.twins.inFly {
+		if strings.HasSuffix(k, string(sum[:])) {
+			return true
+		}
 	}
-	time.Sleep(150 * time.Millisecond)
+	return false
+}
+
+// claimFromB claims bob's prekeys for xavier, as b.test does for its
+// people (section 10.3).
+func (p *stepProbe) claimFromB(t *testing.T) {
+	t.Helper()
+	ans, err := p.b.fed.call(context.Background(), "a.test", outbound{
+		method: http.MethodPost, path: "/v0/federation/address/bob@a.test/prekeys", signer: "b.test",
+		small: dearpost.MustMarshal(dearpost.ClaimRequest{From: "xavier@b.test"}), limit: maxLookupAnswer,
+	})
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer ans.release()
+	if ans.status != http.StatusOK {
+		var e dearpost.ErrorResponse
+		dearpost.Unmarshal(ans.data, &e)
+		t.Errorf("claim of b.test answered %d %s", ans.status, e.Error)
+	}
 }
 
 // The answer of the recipient's post office to a forwarded envelope comes
@@ -91,8 +119,7 @@ func (p *stepProbe) settle(letter <-chan error) {
 // answers a step less alignMargin after the end of her body, and her
 // letter to bob ends just before. The step counts from that answer.
 func TestForwardAnswerHidesRecipient(t *testing.T) {
-	timingProbe(t)
-	for _, hold := range []time.Duration{40 * time.Millisecond, 5 * time.Millisecond} {
+	for _, hold := range probeHolds {
 		t.Run(hold.String(), func(t *testing.T) {
 			p := newStepProbeWith(t, hold, probeOpts{fed: true})
 			p.probeConditions("forward answer", 20, func() []time.Duration {
@@ -100,7 +127,7 @@ func TestForwardAnswerHidesRecipient(t *testing.T) {
 				head := signedFor(t, "/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
 				c := rawPost(t, p.a, "/v0/envelopes", len(body), head)
 				defer c.Close()
-				time.Sleep(5 * time.Millisecond) // the headers are in
+				p.pause(5 * time.Millisecond) // the headers are in
 				sent := time.Now()
 				d := probeStep - alignMargin
 				p.fwdRelease.Store(sent.Add(d).UnixNano())
@@ -122,8 +149,7 @@ func TestForwardAnswerHidesRecipient(t *testing.T) {
 // whose body mallory ends when she likes, and is then answered as its
 // retry without its body. It is answered with the first copy.
 func TestTwinCopyHidesRecipient(t *testing.T) {
-	timingProbe(t)
-	for _, hold := range []time.Duration{40 * time.Millisecond, 5 * time.Millisecond} {
+	for _, hold := range probeHolds {
 		t.Run(hold.String(), func(t *testing.T) {
 			p := newStepProbe(t, hold)
 			i := 0
@@ -133,7 +159,7 @@ func TestTwinCopyHidesRecipient(t *testing.T) {
 				head := signedFor(t, "/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
 				first := rawPost(t, p.a, "/v0/envelopes", len(body), head)
 				defer first.Close()
-				time.Sleep(10 * time.Millisecond) // the first copy is in flight
+				eventually(t, "the first copy in flight", func() bool { return p.inFlight(body) })
 				head2 := signedFor(t, "/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
 				second := rawPost(t, p.a, "/v0/envelopes", len(body), head2) // its body never comes
 				defer second.Close()
@@ -168,29 +194,20 @@ func TestTwinCopyHidesRecipient(t *testing.T) {
 // alignMargin after its request arrived, here a claim of bob's prekeys,
 // which takes the writer. The step counts from the check.
 func TestDescriptorFetchHidesRecipient(t *testing.T) {
-	timingProbe(t)
-	for _, hold := range []time.Duration{40 * time.Millisecond, 5 * time.Millisecond} {
+	for _, hold := range probeHolds {
 		t.Run(hold.String(), func(t *testing.T) {
 			p := newStepProbeWith(t, hold, probeOpts{fed: true})
-			ctx := context.Background()
 			p.probeConditions("descriptor fetch", 20, func() []time.Duration {
 				p.a.resolver.Forget("b.test") // a domain new to a.test
 				start := time.Now()
 				d := probeStep - alignMargin
 				p.descRelease.Store(start.Add(d).UnixNano())
 				letter := p.letterAt(start.Add(d - alignLead))
-				ans, err := p.b.fed.call(ctx, "a.test", outbound{
-					method: http.MethodPost, path: "/v0/federation/address/bob@a.test/prekeys",
-					signer: "b.test", limit: maxLookupAnswer,
-				})
+				p.claimFromB(t)
 				took := time.Since(start)
 				p.descRelease.Store(0)
-				if err != nil {
-					t.Fatal(err)
-				}
-				ans.release()
-				if ans.status != http.StatusOK {
-					t.Fatalf("claim answered %d", ans.status)
+				if t.Failed() {
+					t.FailNow()
 				}
 				p.settle(letter)
 				return []time.Duration{took}
@@ -206,22 +223,21 @@ func TestDescriptorFetchHidesRecipient(t *testing.T) {
 // disk stall, fit in the sender's share and the cache.
 const probeChunks = 16
 
-var probeReadDelay = (probeStep - 32*time.Millisecond) / probeChunks
+var probeReadDelay = max(0, probeStep-32*time.Millisecond) / probeChunks
 
 // An envelope's size is the sender's: whatever the office does in
 // proportion to it comes before the step's anchor.
 func TestEnvelopeSizeHidesRecipient(t *testing.T) {
-	timingProbe(t)
-	for _, hold := range []time.Duration{40 * time.Millisecond, 5 * time.Millisecond} {
+	for _, hold := range probeHolds {
 		t.Run(hold.String(), func(t *testing.T) {
-			p := newStepProbeWith(t, hold, probeOpts{readDelay: probeReadDelay})
+			p := newStepProbeWith(t, hold, probeOpts{large: true})
 			p.w.user("carol@a.test") // never online: the large envelopes stay
 			p.probeConditions("envelope size", 20, func() []time.Duration {
 				body := dearpost.MustMarshal(fakeEnvelope("carol@a.test", probeChunks*64<<10-256))
 				head := signedFor(t, "/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
 				c := rawPost(t, p.a, "/v0/envelopes", len(body), head)
 				defer c.Close()
-				time.Sleep(5 * time.Millisecond)
+				p.pause(5 * time.Millisecond)
 				sent := time.Now()
 				// Reading it back would take about this long.
 				letter := p.letterAt(sent.Add(time.Duration(probeChunks)*probeReadDelay - 10*time.Millisecond))
@@ -244,10 +260,9 @@ func TestEnvelopeSizeHidesRecipient(t *testing.T) {
 // then read back and checked as a whole: work in proportion to a size the
 // sender chose, so it too comes before the anchor.
 func TestUploadSizeHidesRecipient(t *testing.T) {
-	timingProbe(t)
-	for _, hold := range []time.Duration{40 * time.Millisecond, 5 * time.Millisecond} {
+	for _, hold := range probeHolds {
 		t.Run(hold.String(), func(t *testing.T) {
-			p := newStepProbeWith(t, hold, probeOpts{readDelay: probeReadDelay})
+			p := newStepProbeWith(t, hold, probeOpts{large: true})
 			p.w.user("carol@a.test")
 			p.probeConditions("upload size", 20, func() []time.Duration {
 				env := fakeEnvelope("carol@a.test", probeChunks*64<<10-256)
@@ -269,7 +284,7 @@ func TestUploadSizeHidesRecipient(t *testing.T) {
 				head := signedRequest(t, http.MethodPut, path, body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
 				c := rawRequest(t, p.a, http.MethodPut, path, len(body), head)
 				defer c.Close()
-				time.Sleep(5 * time.Millisecond)
+				p.pause(5 * time.Millisecond)
 				sent := time.Now()
 				letter := p.letterAt(sent.Add(time.Duration(probeChunks)*probeReadDelay - 10*time.Millisecond))
 				if _, err := c.Write(body); err != nil {

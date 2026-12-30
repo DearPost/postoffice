@@ -26,7 +26,9 @@ Set `DEARPOST_FAIR_ACCOUNTS` to run more, for example 3000 with `DEARPOST_FAIR_S
 
 ## Timing probes
 
-The probes that judge answers by when they come (that no answer shows a recipient's device or a block in its timing) are skipped unless `DEARPOST_TIMING=1` is set: on a busy machine the scheduler decides those times as much as the office does. Run them on a quiet machine, without the race detector:
+Some tests ask whether the time of an answer shows a recipient's device or a block (`Hide` in their names). They always send all their requests and fail when one is not answered as it should be: a probe whose requests are refused would compare refusals and find nothing. `TestProbedRequestsTakeWriter` also checks that these requests wait for the database's writer, which is what could show the device.
+
+The times themselves are judged only with `DEARPOST_TIMING=1`: on a busy machine the scheduler decides them as much as the office does. Run this on a quiet machine, without the race detector:
 
 ```bash
 DEARPOST_TIMING=1 go test -count=1 -run 'Hide|StepCounts' ./internal/office

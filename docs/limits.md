@@ -65,6 +65,7 @@ A request signed with the body hash is counted against its device (32) and its a
 | Messages from one network to one of these | a third: 20 an hour | `451 4.7.1` | `oldmail-network-hour` |
 | Bytes to one person | half of what is free of old email's share, and always two of the largest messages | `452 4.2.2` | `oldmail-address-share` |
 | Bytes from one network | the same | `451 4.7.1` | `oldmail-network-share` |
+| Bytes from one network to one person | a third of what the person may hold, and always one message | `451 4.7.1` | `oldmail-network-address-share` |
 | Bytes of all old email | its share, a quarter of the cache | `452 4.3.1` | `oldmail-share` |
 | Recipients that do not exist | 10 a day for one sender in a network; 200 a day for a network, and one more for every 5 addresses that exist it wrote to that day | `450 4.7.1` | `oldmail-harvest` |
 
@@ -75,10 +76,14 @@ The office counts each refusal in `dearpost_limit_refused_total{limit="..."}`. A
 - **A network** is one IPv4 address or an IPv6 /64, and for bytes an IPv6 /48.
 - All these counts but the share of all old email are in memory, under keyed hashes, and start again with the office.
 
+What a person may receive, or a network send, until it expires:
+
 | Cache | Share of old email | One alone | With the share half used | At least |
 |---|---|---|---|---|
 | 8 GiB | 2 GiB | 680 MiB | 512 MiB | 50 MiB |
 | 15 GiB | 3.75 GiB | 1.25 GiB | 960 MiB | 50 MiB |
+
+One network to one person: 290 MiB alone, 170 MiB with the share half used and at least 25 MiB with a cache of 8 GiB; 550, 320 and 25 MiB with 15 GiB.
 
 ## Abuse resistance
 

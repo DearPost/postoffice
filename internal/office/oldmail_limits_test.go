@@ -3,6 +3,7 @@ package office
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -77,7 +78,7 @@ func TestRoleMailLimitsInTheSession(t *testing.T) {
 			o := w.offices[domain]
 			f := o.front(t)
 			var first string
-			for i := range defaultPerRecipientHour / networkHourPart {
+			for i := range defaultPerRecipientHour / networkPart {
 				a, queue := f.message("198.51.100.7", "x@example.org", 2000, "abuse@"+domain)
 				f.taken("role mail "+strconv.Itoa(i), a)
 				if i == 0 {
@@ -126,7 +127,7 @@ func TestRoleMailLimitsAtEndOfData(t *testing.T) {
 	w.user("bob@b.test")
 	o := w.offices["b.test"]
 	f := o.front(t)
-	part := defaultPerRecipientHour / networkHourPart
+	part := defaultPerRecipientHour / networkPart
 	for i := range part + 1 {
 		f.taken("RCPT", f.ask("RCPT", "i"+strconv.Itoa(i), "", "198.51.100.7", "x@example.org", "abuse@b.test", 2000))
 	}
@@ -316,6 +317,49 @@ func TestFullMailboxTellsNoPickup(t *testing.T) {
 	anna.UploadPrekeys(context.Background(), 1, true)
 	a, _ = f.message("192.0.2.1", "friend@example.org", 20<<10, "anna@b.test")
 	f.taken("once it has expired", a)
+}
+
+// What one network sends to an address leaves most of its room to others,
+// as with the hour: room comes back only when messages expire, so a
+// mailbox one network could fill would stay full for days.
+func TestOneNetworkCannotFillAMailbox(t *testing.T) {
+	w := newWorldMod(t, func(_ *world, c *Config) { c.CacheBytes = 4 << 30 }, "b.test")
+	w.user("anna@b.test")
+	w.user("bob@b.test")
+	o := w.offices["b.test"] // old email may take 1 GiB
+	f := o.front(t)
+	const photos = 20 << 20
+	n := 0
+	for ; n < 20; n++ {
+		if a, _ := f.message("198.51.100.7", "x@example.org", photos, "anna@b.test"); a != smtpd.PolicyDunno {
+			f.refused("one network", a, "451 4.7.1")
+			break
+		}
+	}
+	// A friend sends 140 MB of photos in one go; the network that went on
+	// has a seventh of the share.
+	if n != 7 {
+		t.Fatalf("%d messages of 20 MiB from one network", n)
+	}
+	o.countsLimit(t, "oldmail-network-address-share")
+	for i := range 5 {
+		a, _ := f.message("192.0.2.1", "friend@example.org", photos, "anna@b.test")
+		f.taken("photos of a friend elsewhere, message "+strconv.Itoa(i), a)
+	}
+	a, _ := f.message("198.51.100.7", "x@example.org", photos, "bob@b.test")
+	f.taken("the network to somebody else", a)
+	// What was refused or aborted gives its bytes back.
+	a, queue := f.message("203.0.113.1", "friend@example.org", photos, "bob@b.test")
+	f.taken("one more", a)
+	src := o.sourceOf(netip.MustParseAddr("203.0.113.1"))
+	key := src.site + o.targetOf(context.Background(), "bob@b.test").share
+	if n := o.om.siteBytes.sum(key, w.clk.Now()); n != photos+envelopeOverhead {
+		t.Fatalf("counted %d", n)
+	}
+	o.releaseMessage(keyedName(o.sec.memory, "queue", queue))
+	if n := o.om.siteBytes.sum(key, w.clk.Now()) + o.om.siteBytes.sum(src.site, w.clk.Now()); n != 0 {
+		t.Fatalf("kept %d after the message was refused", n)
+	}
 }
 
 // A person away for more than a week, whose devices have no valid prekey,

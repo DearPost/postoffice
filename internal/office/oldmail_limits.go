@@ -20,10 +20,10 @@ import (
 // all old email is charged in the database.
 
 const (
-	// networkHourPart: one client network may use a third of the hour of
-	// an address, so that a flood from one network leaves two thirds to
-	// everybody else.
-	networkHourPart = 3
+	// networkPart: one client network may use a third of the hour of an
+	// address, and of the bytes it may hold, so that a flood from one
+	// network leaves the rest to everybody else.
+	networkPart = 3
 	// freePart: one address, or one sending site, may hold half of what is
 	// free of the share of old email. Alone it takes at most a third of
 	// the share, and eight together leave a fifth of it free. A fixed
@@ -113,18 +113,27 @@ func (o *Office) hourRoom(t mailTarget, network string, now time.Time) *smtpd.Re
 	return nil
 }
 
-// countHour counts a message in an hour; giveHour gives it back.
-func (o *Office) countHour(hour, network string, now time.Time) {
-	o.om.recipients.allow(hour, now)
-	if network != "" {
-		o.om.netHours.allow(network+hour, now)
+// countFor counts a message of need bytes for t, and what its source may
+// still send to t; giveFor gives it back. The bytes of the site for all
+// addresses are counted apart, and those of the address when they are
+// stored.
+func (o *Office) countFor(t mailTarget, src mailSource, need int64, now time.Time) {
+	o.om.recipients.allow(t.hour, now)
+	if src.network != "" {
+		o.om.netHours.allow(src.network+t.hour, now)
+	}
+	if src.site != "" && t.share != "" {
+		o.om.siteBytes.add(src.site+t.share, need, now)
 	}
 }
 
-func (o *Office) giveHour(hour, network string) {
-	o.om.recipients.refund(hour)
-	if network != "" {
-		o.om.netHours.refund(network + hour)
+func (o *Office) giveFor(t mailTarget, src mailSource, need int64) {
+	o.om.recipients.refund(t.hour)
+	if src.network != "" {
+		o.om.netHours.refund(src.network + t.hour)
+	}
+	if src.site != "" && t.share != "" {
+		o.om.siteBytes.give(src.site+t.share, need)
 	}
 }
 
@@ -172,6 +181,19 @@ func (o *Office) oldMailFits(t mailTarget, need, own, free int64, now time.Time)
 func (o *Office) siteFits(site string, need, free int64, now time.Time) *smtpd.Reply {
 	if site != "" && o.om.siteBytes.sum(site, now)+need > o.oldMailPart(o.om.cfg.NetworkBytes, free) {
 		return o.overLimit("oldmail-network-share", replyNetwork)
+	}
+	return nil
+}
+
+// siteFitsAddress checks that a site may send need more bytes to t: a part
+// of what t may hold (networkPart), and always one message.
+func (o *Office) siteFitsAddress(site string, t mailTarget, need, free int64, now time.Time) *smtpd.Reply {
+	if site == "" || t.share == "" {
+		return nil
+	}
+	limit := max(o.om.cfg.MaxMessageBytes+envelopeOverhead, o.oldMailPart(o.om.cfg.AddressBytes, free)/networkPart)
+	if o.om.siteBytes.sum(site+t.share, now)+need > limit {
+		return o.overLimit("oldmail-network-address-share", replyNetwork)
 	}
 	return nil
 }

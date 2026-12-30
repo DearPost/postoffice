@@ -119,8 +119,8 @@ func (h *roomHolds) cleanupLocked(now time.Time) {
 // counted for them, given back if the message is refused after all.
 type admission struct {
 	src     mailSource
-	need    int64             // bytes counted for the site, per recipient
-	hours   map[string]string // admitted DearPost address -> the hour it counts in
+	need    int64                 // bytes counted for the site, per recipient
+	targets map[string]mailTarget // by admitted DearPost address
 	expires time.Time
 }
 
@@ -150,7 +150,7 @@ func (a *admissions) has(key, address string, now time.Time) bool {
 	if ad == nil || !ad.expires.After(now) {
 		return false
 	}
-	_, ok := ad.hours[address]
+	_, ok := ad.targets[address]
 	return ok
 }
 
@@ -168,8 +168,8 @@ func (a *admissions) done(key, address string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if ad := a.m[key]; ad != nil {
-		delete(ad.hours, address)
-		if len(ad.hours) == 0 {
+		delete(ad.targets, address)
+		if len(ad.targets) == 0 {
 			delete(a.m, key)
 		}
 	}

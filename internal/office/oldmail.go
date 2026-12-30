@@ -61,7 +61,7 @@ type OldMailConfig struct {
 	// message of MaxMessageBytes. Default 128 MiB.
 	SealMemory *smtpd.Budget
 	// PerRecipientHour bounds old email to one address per hour. One
-	// client network may use a third of it (networkHourPart).
+	// client network may use a third of it (networkPart).
 	PerRecipientHour int
 	// AddressBytes and NetworkBytes bound the old email that one address
 	// receives, and that one client network sends, within the TTL. By
@@ -217,7 +217,7 @@ func newOldMail(cfg OldMailConfig, served []string) (*oldMail, error) {
 	if cfg.Sealers <= 0 {
 		cfg.Sealers = min(4, max(1, runtime.GOMAXPROCS(0)/2))
 	}
-	netHour := max(1, cfg.PerRecipientHour/networkHourPart)
+	netHour := max(1, cfg.PerRecipientHour/networkPart)
 	return &oldMail{
 		cfg:          cfg,
 		bulk:         cfg.Bulk,
@@ -512,6 +512,9 @@ func (o *Office) oldMailRoom(ctx context.Context, t mailTarget, rec *dearpost.Ad
 			return &replyLocal
 		}
 	}
+	if r := o.siteFitsAddress(rc.src.site, t, need, free, now); r != nil {
+		return r
+	}
 	return o.siteFits(rc.src.site, need*int64(rc.others+1), free, now)
 }
 
@@ -757,6 +760,9 @@ func (o *Office) arrivalRoom(ctx context.Context, t mailTarget, need int64, in a
 	if err != nil {
 		return &replyLocal
 	}
+	if r := o.siteFitsAddress(in.src.site, t, need, free, now); r != nil {
+		return r
+	}
 	return o.siteFits(in.src.site, need, free, now)
 }
 
@@ -765,7 +771,7 @@ func (o *Office) countArrival(t mailTarget, need int64, in arrival, now time.Tim
 	if in.admitted {
 		return
 	}
-	o.countHour(t.hour, in.src.network, now)
+	o.countFor(t, in.src, need, now)
 	if in.src.site != "" {
 		o.om.siteBytes.add(in.src.site, need, now)
 	}
@@ -1041,7 +1047,7 @@ func (o *Office) policyEndOfMessage(ctx context.Context, attrs map[string]string
 	if id := attrs["queue_id"]; id != "" && len(id) <= 64 && isQueueIDText(id) {
 		queue = keyedName(o.sec.memory, "queue", id)
 	}
-	ad := &admission{src: o.policySource(attrs), need: size + envelopeOverhead, hours: map[string]string{}, expires: now.Add(admittedFor)}
+	ad := &admission{src: o.policySource(attrs), need: size + envelopeOverhead, targets: map[string]mailTarget{}, expires: now.Add(admittedFor)}
 	// The bytes are taken before the rest is checked, so that messages of
 	// one site that end at the same time cannot together pass its share.
 	site := ad.src.site
@@ -1057,7 +1063,7 @@ func (o *Office) policyEndOfMessage(ctx context.Context, attrs map[string]string
 			o.om.siteBytes.give(site, ad.need)
 			continue
 		}
-		ad.hours[t.to] = t.hour
+		ad.targets[t.to] = t
 	}
 	switch {
 	case refusal != nil && all:
@@ -1067,14 +1073,14 @@ func (o *Office) policyEndOfMessage(ctx context.Context, attrs map[string]string
 		// Without a queue id LMTP cannot know the message admitted, so
 		// it applies and counts the limits itself.
 		o.giveBack(queue, ad)
-	case len(ad.hours) > 0:
+	case len(ad.targets) > 0:
 		o.om.admitted.add(queue, ad)
 	}
 	return smtpd.PolicyDunno
 }
 
 // admitOldEmail checks, under the address's lock, that a message may go to
-// t now, counts it in the hour, and reserves its room for the queued
+// t now, counts it for t, and reserves its room for the queued
 // message.
 func (o *Office) admitOldEmail(ctx context.Context, queue string, t mailTarget, ad *admission, now time.Time) *smtpd.Reply {
 	mu := o.om.lock(t.to)
@@ -1091,19 +1097,22 @@ func (o *Office) admitOldEmail(ctx context.Context, queue string, t mailTarget, 
 		if r := o.oldMailFits(t, ad.need, 0, free, now); r != nil {
 			return r
 		}
+		if r := o.siteFitsAddress(ad.src.site, t, ad.need, free, now); r != nil {
+			return r
+		}
 		if queue != "" && !o.om.holds.reserve(holdKey(queue, t.to), t.to, ad.need, now.Add(holdTTL), now) {
 			return &replyResources
 		}
 	}
-	o.countHour(t.hour, ad.src.network, now)
+	o.countFor(t, ad.src, ad.need, now)
 	return nil
 }
 
 // giveBack returns what an admission reserved and counted.
 func (o *Office) giveBack(queue string, ad *admission) {
-	for addr, hour := range ad.hours {
+	for addr, t := range ad.targets {
 		o.om.holds.release(holdKey(queue, addr))
-		o.giveHour(hour, ad.src.network)
+		o.giveFor(t, ad.src, ad.need)
 		o.om.siteBytes.give(ad.src.site, ad.need)
 	}
 }

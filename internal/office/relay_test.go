@@ -290,6 +290,15 @@ func TestAnswersWithImpossibleNumbers(t *testing.T) {
 		t.Fatalf("log: %d", status)
 	}
 	head := log.Head.Head
+	made, err := alice.Device.MakePrekeys(1, false, w.clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	numbered := func(id uint64) dearpost.PrekeyBundle {
+		k := made[0]
+		k.PrekeyID = id
+		return dearpost.PrekeyBundle{Record: found.Record, KTProof: found.KTProof, Prekeys: []dearpost.Prekey{k}}
+	}
 
 	for _, c := range []struct {
 		what, method, path string
@@ -301,8 +310,7 @@ func TestAnswersWithImpossibleNumbers(t *testing.T) {
 			f.KTProof = &k
 			return f
 		}()},
-		{"claim", http.MethodPost, "/v0/address/" + anna + "/prekeys", dearpost.PrekeyBundle{Record: found.Record, KTProof: found.KTProof, Prekeys: []dearpost.Prekey{{PrekeyID: 1<<53 - 1}}},
-			dearpost.PrekeyBundle{Record: found.Record, KTProof: found.KTProof, Prekeys: []dearpost.Prekey{{PrekeyID: 1 << 53}}}},
+		{"claim", http.MethodPost, "/v0/address/" + anna + "/prekeys", numbered(1<<53 - 1), numbered(1 << 53)},
 		{"log", http.MethodGet, "/v0/kt/log/b.test", log, func() dearpost.KTLogResponse {
 			l := log
 			l.Head.Head.Time = math.MaxUint64

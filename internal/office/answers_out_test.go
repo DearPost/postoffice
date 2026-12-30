@@ -190,14 +190,13 @@ func TestPassedOnAnswersAreCounted(t *testing.T) {
 	alice, carol := w.user("alice@a.test"), w.user("carol@a.test")
 	a, b := w.offices["a.test"], w.offices["b.test"]
 	real := *b.handler.Load()
-	long := dearpost.MustMarshal(dearpost.ErrorResponse{Error: "something-new", Message: strings.Repeat("x", 600<<10)})
+	var long []byte // a record with a proof of 600 KiB
 	var h http.Handler = http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/v0/federation/address/") {
 			real.ServeHTTP(rw, r)
 			return
 		}
 		io.Copy(io.Discard, r.Body)
-		rw.WriteHeader(http.StatusForbidden)
 		rw.Write(long)
 	})
 	b.handler.Store(&h)
@@ -232,6 +231,12 @@ func TestPassedOnAnswersAreCounted(t *testing.T) {
 	if found.Code != http.StatusOK || a.sendMem.inUse() != 0 {
 		t.Fatalf("lookup: %d, then %d bytes counted", found.Code, a.sendMem.inUse())
 	}
+	var lr dearpost.LookupResponse
+	if err := dearpost.Unmarshal(found.Body.Bytes(), &lr); err != nil || lr.KTProof == nil {
+		t.Fatal(err)
+	}
+	lr.KTProof.Path.Siblings = make([]byte, 600<<10)
+	long = dearpost.MustMarshal(lr)
 	b.handler.Store(&h)
 
 	most := int(smallCap(a.sendMem) >> 20) // each answer takes 1 MiB
@@ -257,7 +262,7 @@ func TestPassedOnAnswersAreCounted(t *testing.T) {
 		<-e
 	}
 	for _, s := range append(held, other) {
-		if s.Code != http.StatusForbidden || s.Body.Len() != len(long) {
+		if s.Code != http.StatusOK || s.Body.Len() != len(long) {
 			t.Errorf("passed on: %d, %d of %d bytes", s.Code, s.Body.Len(), len(long))
 		}
 	}

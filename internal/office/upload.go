@@ -858,7 +858,7 @@ func (o *Office) forward(w http.ResponseWriter, r *http.Request, u *store.Upload
 	timeout := 30*time.Second + time.Duration(size)*time.Second/time.Duration(minOfficeRate)
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	_, ok = o.remoteSeen(w, r, cctx, domain, outbound{
+	_, ok = o.remoteSeen(w, r, cctx, domain, info.To, outbound{
 		method: http.MethodPost,
 		path:   "/v0/federation/envelopes",
 		signer: fromDomain,

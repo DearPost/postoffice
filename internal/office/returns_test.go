@@ -271,3 +271,39 @@ func TestReturnsHaveMemoryOfTheirOwn(t *testing.T) {
 		t.Fatalf("with senders' and pickups' memory held, alice got %v", got)
 	}
 }
+
+// Return notices are taken, repeated and refused alike whether or not
+// somebody has the address, so neither an answer nor what is left of the
+// cap tells it.
+func TestReturnsTellNoAddress(t *testing.T) {
+	w := newWorldCfg(t, func(c *Config) { c.CacheBytes, c.DomainShare = 64<<20, 0.02 }, "a.test")
+	ctx := context.Background()
+	w.user("alice@a.test")
+	a := w.offices["a.test"]
+	notice := func() dearpost.ReturnNotice {
+		return dearpost.ReturnNotice{EnvelopeID: dearpost.RandomBytes(dearpost.EnvelopeIDSize), Reason: dearpost.ReturnExpired}
+	}
+	for to, from := range map[string]string{"alice@a.test": "b.test", "ghost@a.test": "c.test"} {
+		most := a.returnQuota(from).DomainItems
+		first, taken := notice(), int64(1)
+		if err := a.deliverReturn(ctx, to, first, from); err != nil {
+			t.Fatal(err)
+		}
+		var full *store.FullError
+		for ; taken <= most; taken++ {
+			err := a.deliverReturn(ctx, to, notice(), from)
+			if errors.As(err, &full) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if taken != most || full == nil {
+			t.Errorf("%s: %d notices taken, the cap is %d", to, taken, most)
+		}
+		if err := a.deliverReturn(ctx, to, first, from); err != nil {
+			t.Errorf("%s: a notice sent again past the cap: %v", to, err)
+		}
+	}
+}

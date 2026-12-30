@@ -134,23 +134,20 @@ func returnItem(sender string, rn dearpost.ReturnNotice, now time.Time) store.It
 // for the wake-up, and handleFedReturn answers on the step, like an
 // envelope, so the answer does not show whether the sender is online.
 func (o *Office) deliverReturn(ctx context.Context, sender string, rn dearpost.ReturnNotice, fromDomain string) error {
+	now := o.cfg.Now()
 	rec, err := o.mailboxRecord(ctx, sender)
-	if noMailbox(err) {
-		return nil // sender address is gone or closed; nothing to do
-	}
-	if err != nil {
+	switch {
+	case noMailbox(err):
+		// Nobody has the address: the notice goes the same way, and the
+		// store drops it (putInline).
+		rec = dearpost.AddressRecord{Address: sender}
+	case err != nil:
 		return err
 	}
-	now := o.cfg.Now()
 	devices := activeDeviceIDs(rec, now)
-	if len(devices) == 0 {
-		return nil // no active device left
-	}
 	err = o.store.PutInline(ctx, returnItem(rec.Address, rn, now), devices, o.returnQuota(fromDomain))
 	var full *store.FullError
 	switch {
-	case errors.Is(err, store.ErrNotFound):
-		return nil // the devices left meanwhile
 	case errors.Is(err, store.ErrRepeat):
 		return nil // taken before; the answer to it was lost
 	case errors.As(err, &full):
@@ -498,6 +495,7 @@ func (o *Office) housekeeping(ctx context.Context) {
 	o.settlePeople(ctx)
 	o.expireReturns(ctx)
 	o.nonces.cleanup(now)
+	o.fedLimit.cleanup(now)
 	o.ab.cleanup(now)
 	o.om.cleanup(now)
 	o.acceptKeys.cleanup(now)

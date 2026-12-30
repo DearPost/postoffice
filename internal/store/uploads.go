@@ -112,10 +112,10 @@ func extentsLen(exts []extent) (n int64) {
 // BeginUpload reserves room for a body of spec.Size bytes and charges it to
 // the sender at once; for a resumable upload it only checks that there is
 // room now and takes one block, and Reserve takes the room of each part. It
-// returns a *FullError when the cache or a share
-// cannot take it now, ErrTooLarge when it never can, and ErrAreaBroken when
-// the area cannot store safely. The caller must end the upload with Commit,
-// Discard or, for a resumable upload, Close.
+// returns a *FullError when the cache or a share cannot take it now,
+// ErrTooLarge when it never can, and ErrAreaBroken when the area cannot
+// store safely. The caller must end the upload with Commit, Discard or, for
+// a resumable upload, Close.
 //
 // A one-request upload is reserved in memory, without the database
 // writer, so a request may begin it before its body is read. A resumable

@@ -33,9 +33,11 @@ Every flag except `-restored`, `-peer` and `-print-header-checks` can also be se
 | Flag | Meaning |
 |---|---|
 | `-domains` | Served domains, comma-separated. The first one is primary. |
-| `-api` | Public base URL of this office. |
+| `-api` | Public base URL of this office. Apps sign every request for its host, so it must be the one they reach the office at, whatever a proxy makes of the `Host` header. |
+| `-api-others` | Further base URLs the API answers at, comma-separated, such as those it had before ([Changing the name of the API](deploy.md#changing-the-name-of-the-api)). |
+| `-require-signed-host` | Refuse requests that do not name the post office they are made for. Off by default while test versions of the apps make such requests ([Requests without a host](operations.md#requests-without-a-host)). |
 | `-listen` | HTTP address (default `:8080`). Behind a reverse proxy on the same host, listen on loopback, for example `127.0.0.1:8080`. |
-| `-acme` | Serve HTTPS on :443 with Let's Encrypt instead. |
+| `-acme` | Serve HTTPS on :443 with Let's Encrypt instead, for `-domains` and the hosts of `-api` and `-api-others`. |
 | `-trusted-proxy` | The address of the reverse proxy in front of the office, for example `127.0.0.1` (several proxies: their addresses, comma-separated; ranges are refused). Only on connections from it does the office believe `X-Forwarded-For`, and it takes the client's address from the last entry, the one the proxy appended. See [Behind a reverse proxy](deploy.md#behind-a-reverse-proxy). |
 | `-data` | Data directory: keys, database and cache. See [Data, backups, upgrades and restores](data.md) for what to back up. |
 | `-metrics-listen` | Private address for `/metrics`, `/healthz` and `/readyz`: `host:port`, for example `127.0.0.1:9090`, or `unix:/path` for a socket that only the office's user and its group can open. If it cannot be opened, the office logs an error and runs without it. |

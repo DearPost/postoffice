@@ -279,6 +279,7 @@ func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *ap
 	}
 	// The old devices hear about it now, not at their delivery hour.
 	o.hub.wakeAddress(rec.Address)
+	o.hub.recordChanged(rec.Address, rec.Version)
 	o.pokePush() // the store queued their wake-ups with the alert
 	return nil
 }
@@ -359,6 +360,7 @@ func (o *Office) cancelRebind(w http.ResponseWriter, r *http.Request, cur dearpo
 	}
 	o.hub.dropDevices(rec.Address, remove)
 	o.hub.wakeAddress(rec.Address)
+	o.hub.recordChanged(rec.Address, rec.Version)
 	o.writeOwnProof(w, r.Context(), rec.Address, since)
 }
 

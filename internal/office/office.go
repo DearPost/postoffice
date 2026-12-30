@@ -349,6 +349,7 @@ type Office struct {
 	domainStats domainStats
 	fair        fairQueue // shares the hosted domain checks out between accounts
 	checks      domainCheckLimits
+	running     context.Context // done once Close stops the office; streams live in it
 	stop        context.CancelFunc
 	background  sync.WaitGroup
 	metrics     *metrics
@@ -558,7 +559,7 @@ func New(cfg Config) (*Office, error) {
 	o.retFed = &fedClient{resolver: res, client: o.fed.client, key: key, now: cfg.Now, gate: newOutGate(returnWorkers, 2), mem: o.retMem, keyCounts: o.domainKeyCounts}
 	o.ktFed = &fedClient{resolver: res, client: o.fed.client, key: key, now: cfg.Now, gate: newOutGate(ktOutGlobal, ktOutPerDomain), mem: newBudget(ktOutMemory), keyCounts: o.domainKeyCounts}
 	ctx, stop := context.WithCancel(context.Background())
-	o.stop = stop
+	o.running, o.stop = ctx, stop
 	if err := o.loadHosted(ctx); err != nil {
 		stop()
 		o.acks.close()

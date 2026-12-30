@@ -1,9 +1,14 @@
 package office
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -18,6 +23,14 @@ const (
 	streamPageItems = 32
 	streamPageBytes = 1 << 62 // listed items cost nothing; inline ones one at a time
 	streamMemWait   = 2 * time.Minute
+)
+
+// The buffers of an open stream, which it holds for hours. A device sends
+// acknowledgements of about 70 bytes, and what does not fit passes the
+// buffer by; a fragment and its frame's head go out in one write.
+const (
+	streamReadBuffer  = 512
+	streamWriteBuffer = 2<<10 + 16
 )
 
 // writeTimeout bounds writing n bytes to a device under the floors.
@@ -53,22 +66,70 @@ func writeMessage(ctx context.Context, c *websocket.Conn, data []byte, fragments
 	return mw.Close()
 }
 
-// handleStream serves GET /v0/stream (PROTOCOL.md, section 9.6): stored items
-// first, then new ones as they arrive. The device acknowledges each item
-// after it has stored it.
+// streamUpgrade hands the connection of a stream over from net/http with
+// buffers of its own: those of net/http, 4 KiB each, would stay for as long
+// as the stream.
+type streamUpgrade struct{ http.ResponseWriter }
+
+func (u streamUpgrade) Unwrap() http.ResponseWriter { return u.ResponseWriter }
+
+func (u streamUpgrade) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	c, old, err := http.NewResponseController(u.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	if n := old.Reader.Buffered(); n > 0 {
+		// The device sent its first messages right behind the handshake.
+		early, _ := old.Reader.Peek(n)
+		c = &earlyConn{Conn: c, early: bytes.Clone(early)}
+	}
+	return c, bufio.NewReadWriter(bufio.NewReaderSize(c, streamReadBuffer), bufio.NewWriterSize(c, streamWriteBuffer)), nil
+}
+
+// earlyConn is a connection of which some bytes were read already: Read
+// returns them first.
+type earlyConn struct {
+	net.Conn
+	early []byte
+}
+
+func (c *earlyConn) Read(p []byte) (int, error) {
+	if len(c.early) == 0 {
+		return c.Conn.Read(p)
+	}
+	n := copy(p, c.early)
+	if c.early = c.early[n:]; len(c.early) == 0 {
+		c.early = nil
+	}
+	return n, nil
+}
+
+// handleStream serves GET /v0/stream (PROTOCOL.md, section 9.6). It only
+// opens the stream, which then runs in a goroutine of its own
+// (serveStream): a stream stays open for hours, and once this handler has
+// returned, net/http lets go of the request, its headers and its buffers,
+// about two thirds of what a stream took.
+//
+// What the middleware counts ends with the handler. For a stream it counts
+// nothing that has to last as long as the stream: the hub allows a device
+// two of them, and a listener that limits connections per network
+// (LimitListener) counts one until it is closed.
 func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 	if o.draining.Load() {
 		retryAfter(w, 30*time.Second)
 		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeOfficeDown, "restarting")
 		return
 	}
+	if r.ContentLength != 0 {
+		// No handshake has a body. net/http would wait for this one before
+		// it answers, for as long as the client likes.
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "a stream request has no body")
+		return
+	}
 	a := o.requireDevice(w, r, nil)
 	if a == nil {
 		return
 	}
-	// A stream stays open for hours: it keeps the names of its device, not
-	// the whole address record they were checked against (about 34 KB).
-	a = &deviceAuth{address: a.address, person: a.person, deviceID: a.deviceID}
 	// The WebSocket library matches a subprotocol in any case and answers
 	// with the device's spelling. Only the exact name counts, and the
 	// answer names it as the protocol spells it.
@@ -79,11 +140,12 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("Sec-WebSocket-Protocol", dearpost.StreamFragments)
 		opts.Subprotocols = []string{dearpost.StreamFragments}
 	}
-	c, err := websocket.Accept(w, r, opts)
+	c, err := websocket.Accept(streamUpgrade{w}, r, opts)
 	if err != nil {
 		return
 	}
-	fragments := c.Subprotocol() == dearpost.StreamFragments
+	// The stream keeps the names of its device, not the whole address
+	// record they were checked against (about 34 KB).
 	sc := &streamConn{
 		address:  a.address,
 		deviceID: a.deviceID,
@@ -95,30 +157,45 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 		c.Close(websocket.StatusGoingAway, "restarting")
 		return
 	}
+	go o.serveStream(sc, c)
+}
+
+// endStreamPanic, deferred, keeps a panic in a goroutine of a stream from
+// taking the whole office down: it logs it, as logPanics does for requests
+// and as silent about whose stream it was, and only the stream ends.
+func (o *Office) endStreamPanic() {
+	if v := recover(); v != nil {
+		o.log.Error("stream panicked", "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+	}
+}
+
+// serveStream runs an open stream: stored items first, then new ones as
+// they arrive. The device acknowledges each item after it has stored it.
+func (o *Office) serveStream(sc *streamConn, c *websocket.Conn) {
 	defer o.hub.done() // last: the stream has ended
+	defer o.endStreamPanic()
 	defer c.CloseNow()
 	defer o.hub.remove(sc)
+	fragments := c.Subprotocol() == dearpost.StreamFragments
 	c.SetReadLimit(64 << 10)
 	o.metrics.streams.Add(1)
 	defer o.metrics.streams.Add(-1)
 
-	ctx, cancel := context.WithCancel(r.Context())
+	ctx, cancel := context.WithCancel(o.running)
 	defer cancel()
 
 	// Acknowledgements are written in batches with other devices' (acks.go),
-	// at most streamAcks of this stream waiting at once; their results
-	// are taken in order by a goroutine of their own.
-	acked := make(chan *ackReq, streamAcks)
-	go func() {
-		for req := range acked {
-			if err := <-req.done; err != nil && !errors.Is(err, errAcksClosed) && !errors.Is(err, context.Canceled) {
-				o.log.Warn("stream ack", "err", err)
-			}
+	// at most streamAcks of this stream waiting at once.
+	waiting := make(chan struct{}, streamAcks)
+	written := func(err error) {
+		<-waiting
+		if err != nil {
+			o.log.Warn("stream ack", "err", err)
 		}
-	}()
+	}
 	go func() {
 		defer cancel()
-		defer close(acked)
+		defer o.endStreamPanic()
 		var dropped time.Time
 		for {
 			_, data, err := c.Read(ctx)
@@ -140,14 +217,13 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 			if dearpost.Unmarshal(data, &m) != nil || m.T != dearpost.StreamAck || m.Ack == nil {
 				continue
 			}
-			req := &ackReq{acks: ackRefs(a, []dearpost.Ack{*m.Ack}), done: make(chan error, 1)}
 			select {
-			case acked <- req:
+			case waiting <- struct{}{}:
 			case <-ctx.Done():
 				return
 			}
-			if err := o.acks.submit(ctx, req); err != nil {
-				req.done <- err
+			if err := o.acks.submit(ctx, &ackReq{acks: ackRefs(sc.deviceID, []dearpost.Ack{*m.Ack}), done: written}); err != nil {
+				<-waiting // the stream or the office is closing
 				continue
 			}
 			o.metrics.acked.Add(1)
@@ -179,8 +255,10 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 	// twice on one connection.
 	var cursor int64
 	flush := func() error {
+		var held *memHold // for the item being sent
+		defer func() { held.release() }()
 		for {
-			page, err := o.store.PendingPage(ctx, a.deviceID, cursor, streamPageItems, streamPageBytes)
+			page, err := o.store.PendingPage(ctx, sc.deviceID, cursor, streamPageItems, streamPageBytes)
 			if err != nil {
 				return err
 			}
@@ -189,8 +267,7 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 			for i := range page {
 				s := &page[i]
-				held, err := o.pickMem.hold(ctx, memFor(inlineSize(s)), streamMemWait)
-				if err != nil {
+				if held, err = o.pickMem.hold(ctx, memFor(inlineSize(s)), streamMemWait); err != nil {
 					return err
 				}
 				it, ok, err := o.loadItem(ctx, s)
@@ -204,12 +281,26 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 				cursor = s.Seq
 			}
 		}
-		if n, err := o.store.OneTimeCount(ctx, a.deviceID); err == nil && n < lowPrekeys {
+		if n, err := o.store.OneTimeCount(ctx, sc.deviceID); err == nil && n < lowPrekeys {
 			return send(dearpost.StreamMessage{T: dearpost.StreamPrekeysLow, Count: n}, nil)
 		}
 		return nil
 	}
 	if err := flush(); err != nil {
+		return
+	}
+	// The record may have changed while the device was away: a confirmation
+	// or a revocation leaves no item. The hub has known the stream since
+	// before this reads the version, so any later change comes through
+	// recordAt.
+	if v, err := o.store.RecordVersion(ctx, sc.deviceID); err == nil {
+		if err := send(dearpost.StreamMessage{T: dearpost.StreamRecord, Version: v}, nil); err != nil {
+			return
+		}
+	}
+	// The device need not ask the inbox as well. This comes last, so that
+	// a device that then closes the stream knows all.
+	if err := send(dearpost.StreamMessage{T: dearpost.StreamInboxSent}, nil); err != nil {
 		return
 	}
 	ping := time.NewTicker(45 * time.Second)

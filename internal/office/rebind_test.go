@@ -204,10 +204,25 @@ func TestRebindCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	phone := tcpStream(t, w.offices["a.test"], alice)
+	if v := nextRecord(t, phone); v != 1 {
+		t.Fatalf("alice's record is version %d", v)
+	}
+	if _, _, err := phone.Read(ctx); err != nil { // inbox-sent
+		t.Fatal(err)
+	}
 	// Someone who took over Alice's Apple account starts a rebind.
 	thief := w.newClient("alice@a.test")
 	if _, err := thief.Rebind(ctx, p.ios(w.clk, "alice-apple"), 5); err != nil {
 		t.Fatal(err)
+	}
+	// An open stream tells the change of the record, as any other; the
+	// device on hold hears the version when it opens its own.
+	if v := nextRecord(t, phone); v != 2 {
+		t.Fatalf("alice's stream told version %d of the rebind, want 2", v)
+	}
+	if v := nextRecord(t, tcpStream(t, w.offices["a.test"], thief)); v != 2 {
+		t.Fatalf("the device on hold heard of version %d, want 2", v)
 	}
 	// The thief's device cannot cancel or change anything.
 	cur, err := thief.Lookup(ctx, "alice@a.test")
@@ -228,6 +243,9 @@ func TestRebindCancel(t *testing.T) {
 	}
 	if rec.Rebind != nil || rec.Version != 3 || !rec.IdentityKey.Equal(alice.Device.Identity.Public()) {
 		t.Fatalf("cancel record: %+v", rec)
+	}
+	if v := nextRecord(t, phone); v != 3 {
+		t.Fatalf("alice's stream told version %d of the cancel, want 3", v)
 	}
 	if _, err := thief.Inbox(ctx); errCode(err) != dearpost.ErrCodeUnauthorized {
 		t.Fatalf("thief's device after the cancel: %v", err)

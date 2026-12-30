@@ -307,15 +307,56 @@ func TestStreamSlowLinkLargeItem(t *testing.T) {
 	}
 }
 
+// nextRecord reads the stream up to its next record message and returns
+// the version it tells.
+func nextRecord(t *testing.T, ws *websocket.Conn) uint64 {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for {
+		_, data, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatalf("no record message: %v", err)
+		}
+		var m dearpost.StreamMessage
+		if err := dearpost.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		if m.T == dearpost.StreamInboxSent {
+			t.Fatal("inbox-sent came before the record")
+		}
+		if m.T == dearpost.StreamRecord {
+			return m.Version
+		}
+	}
+}
+
+// tcpStream opens c's stream over a connection of its own.
+func tcpStream(t *testing.T, o *testOffice, c *client.Client) *websocket.Conn {
+	t.Helper()
+	return dialStream(t, c, func() net.Conn {
+		conn, err := net.Dial("tcp", o.srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	})
+}
+
 // A new device that waits for confirmation holds its stream open; when
 // the phone confirms it, the post office tells it at once with a record
 // message carrying the new version (PROTOCOL.md 9.6), so the device stops
-// showing that it waits without looking up its record on a timer.
+// showing that it waits without looking up its record on a timer. A device
+// whose stream was down then hears the version when it opens the next one:
+// a confirmation leaves no item.
 func TestStreamTellsTheRecordChanged(t *testing.T) {
 	w := newWorld(t, 64<<20, "a.test")
 	ctx := context.Background()
 	bob := w.user("bob@a.test")
 	o := w.offices["a.test"]
+	if v := nextRecord(t, tcpStream(t, o, bob)); v != 1 {
+		t.Fatalf("the first record is version %d", v)
+	}
 	mac, _ := dearpost.NewDevice("bob@a.test", bob.Device.Identity, w.clk.Now().Add(24*time.Hour))
 	mc := client.New(o.base, mac)
 	mc.Now = w.clk.Now
@@ -324,23 +365,12 @@ func TestStreamTellsTheRecordChanged(t *testing.T) {
 	if err := mc.UpdateRecord(ctx, waiting); err != nil {
 		t.Fatal(err)
 	}
-	ws := dialStream(t, mc, func() net.Conn {
-		c, err := net.Dial("tcp", o.srv.Listener.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return c
-	})
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		o.hub.mu.Lock()
-		n := len(o.hub.of("bob@a.test"))
-		o.hub.mu.Unlock()
-		if n == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the stream did not open")
-		}
+	ws := tcpStream(t, o, mc)
+	if v := nextRecord(t, ws); v != 2 {
+		t.Fatalf("the device that waits heard of version %d, want 2", v)
+	}
+	if _, _, err := ws.Read(ctx); err != nil { // inbox-sent
+		t.Fatal(err)
 	}
 	// The phone confirms the Mac with one tap.
 	devices[1].ActiveFrom = uint64(w.clk.Now().Unix())
@@ -351,22 +381,41 @@ func TestStreamTellsTheRecordChanged(t *testing.T) {
 	if err := bob.UpdateRecord(ctx, confirmed); err != nil {
 		t.Fatal(err)
 	}
-	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	for {
-		_, data, err := ws.Read(rctx)
-		if err != nil {
-			t.Fatalf("no record message: %v", err)
-		}
-		var m dearpost.StreamMessage
-		if err := dearpost.Unmarshal(data, &m); err != nil {
-			t.Fatal(err)
-		}
-		if m.T == dearpost.StreamRecord {
-			if m.Version != 3 {
-				t.Fatalf("record message for version %d, want 3", m.Version)
-			}
-			return
-		}
+	if v := nextRecord(t, ws); v != 3 {
+		t.Fatalf("record message for version %d, want 3", v)
+	}
+	if v := nextRecord(t, tcpStream(t, o, mc)); v != 3 {
+		t.Fatalf("the next stream told version %d, want 3", v)
+	}
+}
+
+// The record changes while a stream is opening: here while its first item
+// is still on its way over a slow link. The device hears of the change
+// before inbox-sent, or right after it, and never only of the old version.
+func TestStreamTellsARecordThatChangesMeanwhile(t *testing.T) {
+	w := newWorld(t, 64<<20, "a.test")
+	ctx := context.Background()
+	a := w.offices["a.test"]
+	l := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+	srv := &http.Server{Handler: a.Office.Handler()}
+	go srv.Serve(l)
+	defer srv.Close()
+	alice, bob := w.user("alice@a.test"), w.user("bob@a.test")
+	if err := alice.Post(ctx, fakeEnvelope("bob@a.test", 60<<10)); err != nil {
+		t.Fatal(err)
+	}
+	ws := dialStream(t, bob, func() net.Conn {
+		s, c := net.Pipe() // nothing passes until the test reads
+		l.conns <- loopbackConn{s}
+		return c
+	})
+	eventually(t, "the stream is known", func() bool { return a.hub.connected("bob@a.test") })
+	added, _ := dearpost.NewDevice("bob@a.test", bob.Device.Identity, w.clk.Now().Add(24*time.Hour))
+	rec, _ := dearpost.NewRecord(bob.Device.Identity, "bob@a.test", 2, []dearpost.DeviceCertificate{bob.Device.Cert, added.Cert}, nil)
+	if err := bob.UpdateRecord(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if v := nextRecord(t, ws); v != 2 {
+		t.Fatalf("the stream told version %d after the record changed to 2", v)
 	}
 }

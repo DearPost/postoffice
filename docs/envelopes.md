@@ -38,7 +38,7 @@ The office remembers each letter it accepted or passed on for those 7 days, unde
 
 ## The answer step
 
-Every request that writes to the database, from a device or another post office, is answered on a step, whatever the answer. These are letters, uploads, deliveries, return notices, acknowledgements, prekeys and claims of them, blocks, address records, push handles and registrations. A requester cannot end its part where the step falls, so the office's other writes, a recipient's device included, do not show in when it is answered.
+Every request that writes to the database, from a device or another post office, is answered on a step, whatever the answer. These are letters, uploads, deliveries, return notices, acknowledgements, prekeys and claims of them, blocks, address records, push handles, settings, reports, cosignatures and registrations. A requester cannot end its part where the step falls, so the office's other writes, a recipient's device included, do not show in when it is answered.
 
 Nothing the office does with a request before its body has been read waits for the database writer, which devices' acknowledgements take as well: a letter's room is checked and reserved in memory and written together with the letter, and a request writes to the database only after its body has been read.
 
@@ -80,7 +80,7 @@ Stream messages go out in fragments of 2 KiB to devices that offer the `dearpost
 
 ## Returns
 
-An envelope nobody picked up in 7 days is deleted, and the sender gets a notice with only the envelope id. The notice is queued in the same transaction that deletes the envelope and retried for 7 days, so a restart or an unreachable post office never loses it. Notices from other post offices are kept apart from the envelope cache, so a full cache still takes them.
+An envelope nobody picked up in 7 days is deleted, and the sender gets a notice with only the envelope id. The notice is queued in the same transaction that deletes the envelope and retried for 7 days, so a restart or an unreachable post office never loses it. Notices from other post offices are kept apart from the envelope cache, so a full cache still takes them. A notice for an address nobody has, or has any more, is taken, counted against the post office that sent it and remembered like any other, and then dropped: neither the answer nor what is left of its allowance says whether the address exists.
 
 ## Sizing the cache
 

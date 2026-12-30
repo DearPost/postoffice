@@ -49,6 +49,8 @@ It works while the office runs, writes a new file that only its owner can read, 
 
 Do not back up `postoffice.db` itself: a copy of a running office's database can be inconsistent, and it holds what the office forgets after delivery. The backup leaves that out: waiting letters, returns, reports, uploads, push signals and everything else that says who wrote to whom. It also leaves out the one-time prekeys, which must never be handed out twice. So letters that waited for pickup when a server was lost are lost with it, and their senders are not told.
 
+One thing in a backup does say something about two people: the blocks. For each address the backup holds the SHA-256 of every sender it blocked. That is no secret to somebody who has the file and can guess the blocked address: they can hash it and look. Without the blocks a restored office would let everybody through again whom people have blocked, so they stay. Encrypt the backups, and keep them where only you can read them.
+
 A backup still holds the addresses that their people deleted after it was taken, and a restore brings them back: keep backups for days, not for years.
 
 ## Upgrades

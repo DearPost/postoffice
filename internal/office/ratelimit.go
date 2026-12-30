@@ -157,11 +157,24 @@ func (n *nonceCache) room(signer string, now time.Time) (bool, time.Duration) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.rotate(now)
-	total := len(n.cur.seen) + len(n.old.seen)
-	if total < n.max && (total < n.max/4*3 || n.cur.of[signer]+n.old.of[signer] < manyNonces) {
+	if n.fits(signer, &n.cur, &n.old) {
 		return true, 0
 	}
-	return false, max(time.Second, n.rotated.Add(n.ttl).Sub(now))
+	wait := n.rotated.Add(n.ttl).Sub(now)
+	if !n.fits(signer, &n.cur) {
+		wait += n.ttl // dropping the older generation does not suffice
+	}
+	return false, max(time.Second, wait)
+}
+
+// fits reports whether signer may add a nonce to what the generations hold.
+func (n *nonceCache) fits(signer string, gens ...*nonces) bool {
+	total, own := 0, 0
+	for _, g := range gens {
+		total += len(g.seen)
+		own += g.of[signer]
+	}
+	return total < n.max && (total < n.max/4*3 || own < manyNonces)
 }
 
 // use records a nonce and reports false if it was seen before.

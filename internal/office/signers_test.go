@@ -175,8 +175,8 @@ func TestNonceMemoryIsBounded(t *testing.T) {
 	busy := 0
 	for ; busy < 10*n.max; busy++ {
 		if ok, wait := n.room("busy", now); !ok {
-			if wait <= 0 || wait > nonceTTL {
-				t.Fatalf("wait %v", wait)
+			if wait != 2*nonceTTL {
+				t.Fatalf("wait %v for nonces that all came just now", wait)
 			}
 			break
 		}
@@ -215,8 +215,8 @@ func TestNonceMemoryIsBounded(t *testing.T) {
 		}
 	}
 	_, wait := n.room("busy", now)
-	if ok, _ := n.room("busy", now.Add(2*wait)); !ok || size() != 0 {
-		t.Fatalf("after %v: room %v, %d nonces kept", 2*wait, ok, size())
+	if ok, _ := n.room("busy", now.Add(wait)); !ok || size() != 0 {
+		t.Fatalf("after %v: room %v, %d nonces kept", wait, ok, size())
 	}
 }
 

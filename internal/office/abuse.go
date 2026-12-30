@@ -465,6 +465,7 @@ func (o *Office) admitRemoteLetter(w http.ResponseWriter, ctx context.Context, f
 	key, target := keyedName(o.sec.memory, "remote-first", from), keyedHash64(o.sec.memory, o.person(ctx, to))
 	if ok, wait := o.ab.firstLetters.begin(key, target, remoteFirstLetters, now); !ok {
 		o.ab.domains.giveDom(d)
+		o.metrics.hitLimit("sender-letters")
 		o.tooMany(w, dearpost.ErrCodeFirstLetterLimit, wait, "too many first letters from this sender today")
 		return false, nil, false
 	}
@@ -483,6 +484,7 @@ func (o *Office) admitLookup(w http.ResponseWriter, requester, target string) bo
 	now := o.cfg.Now()
 	key := keyedName(o.sec.memory, "lookup", requester)
 	if ok, wait := o.ab.lookups.take(key, keyedHash64(o.sec.memory, target), lookupTargets, now); !ok {
+		o.metrics.hitLimit("lookups")
 		o.tooMany(w, dearpost.ErrCodeRateLimited, wait, "too many different addresses today")
 		return false
 	}
@@ -563,6 +565,7 @@ func (o *Office) takeFedMiss(w http.ResponseWriter, domain, writer string, histo
 	}
 	now := o.cfg.Now()
 	if ok, wait := o.ab.writerMisses.allow(m.key, now); !ok {
+		o.metrics.hitLimit("writer-misses")
 		o.tooMany(w, dearpost.ErrCodeRateLimited, wait, "")
 		return nil, false
 	}
@@ -571,12 +574,14 @@ func (o *Office) takeFedMiss(w http.ResponseWriter, domain, writer string, histo
 		m.budget = true
 	} else if _, used := o.ab.writerMissDay.blocked(m.key, writerMissFloor, now); used {
 		o.ab.writerMisses.refund(m.key)
+		o.metrics.hitLimit("domain-misses")
 		o.tooMany(w, dearpost.ErrCodeRateLimited, wait, "")
 		return nil, false
 	} else if ok, _ := o.ab.floorMisses.takeDom(d, own, limit, now); ok {
 		m.floor = true
 	} else {
 		o.ab.writerMisses.refund(m.key)
+		o.metrics.hitLimit("domain-misses")
 		o.tooMany(w, dearpost.ErrCodeRateLimited, wait, "")
 		return nil, false
 	}

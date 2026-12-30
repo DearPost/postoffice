@@ -67,6 +67,7 @@ func (o *Office) handleStream(w http.ResponseWriter, r *http.Request) {
 	check := o.checkCaps(r, "hd:")
 	if !takeAll(1, check...) {
 		o.metrics.refusedNetwork.Add(1)
+		o.metrics.hitLimit("stream-check")
 		o.tooMany(w, dearpost.ErrCodeRateLimited, busyRetry, busyNetwork)
 		return
 	}

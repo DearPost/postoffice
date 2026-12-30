@@ -85,6 +85,32 @@ func (o *Office) networkCaps() (narrow, wide int64) {
 	return max(o.unauthMem.total/16, maxSmallBody), max(o.unauthMem.total/8, 2*maxSmallBody)
 }
 
+// openSmall is the size of a body that every registration, rebind and
+// device adding itself stays below: a registration takes about 70 KB and
+// its attestation at most 64 KiB, a record of ten devices about 100 KB.
+// Larger ones together get a quarter of the unauthenticated pool, so they
+// never keep these out.
+const openSmall = 256 << 10
+
+// openCaps are the caps of an unauthenticated body of n bytes. The small
+// ones of a network count apart from its large ones, and get half as much:
+// it takes 12 networks (/24 or /48) at their cap to fill the rest of the
+// pool.
+func (o *Office) openCaps(r *http.Request, n int64) []capKey {
+	narrow, wide := networkKeys(o.clientAddr(r), false)
+	nc, wc := o.networkCaps()
+	if n <= openSmall {
+		return []capKey{{&o.inNetwork, narrow, nc / 2}, {&o.inNetwork, "w:" + wide, wc / 2}}
+	}
+	return []capKey{{&o.inNetwork, "l:" + narrow, nc}, {&o.inNetwork, "lw:" + wide, wc}, {&o.inNetwork, "large", o.unauthMem.total / 4}}
+}
+
+// pressedRate is the floor of unauthenticated bodies while more than half
+// of their pool is taken: 32 kbit/s, half of a 64 kbit/s link. A body of
+// openSmall then holds its memory for a minute and a half at most, not
+// five. A variable for tests.
+var pressedRate int64 = 4 << 10
+
 // smallCap bounds the small-body memory of a budget that one party (an
 // address, or another post office) holds at once.
 func smallCap(b *budget) int64 {
@@ -296,6 +322,9 @@ func (o *Office) readCharged(w http.ResponseWriter, r *http.Request, n, rate int
 			more := newCap - int64(cap(data))
 			if !takeAll(more, caps...) {
 				o.metrics.refusedNetwork.Add(1)
+				if b == o.unauthMem {
+					o.metrics.hitLimit("open-bodies")
+				}
 				retryAfter(w, busyRetry)
 				writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 				return nil, false
@@ -316,6 +345,10 @@ func (o *Office) readCharged(w http.ResponseWriter, r *http.Request, n, rate int
 			grown := make([]byte, len(data), newCap)
 			copy(grown, data)
 			data = grown
+		}
+		fr.rate = rate
+		if b == o.unauthMem && b.inUse() > b.total/2 {
+			fr.rate = max(rate, pressedRate)
 		}
 		k, err := fr.Read(data[len(data):cap(data)])
 		data = data[:len(data)+k]
@@ -347,10 +380,7 @@ func (o *Office) readOpen(w http.ResponseWriter, r *http.Request, rate int64) ([
 	if !ok {
 		return nil, false
 	}
-	narrow, wide := networkKeys(o.clientAddr(r), false)
-	nc, wc := o.networkCaps()
-	return o.readCharged(w, r, n, rate, o.unauthMem,
-		capKey{&o.inNetwork, narrow, nc}, capKey{&o.inNetwork, "w:" + wide, wc})
+	return o.readCharged(w, r, n, rate, o.unauthMem, o.openCaps(r, n)...)
 }
 
 // readSigned reads the small body of a request authenticated from its

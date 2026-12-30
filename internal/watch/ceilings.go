@@ -213,7 +213,11 @@ func (r *refusals) note(now time.Time, cur map[string]float64) (fresh, within ma
 
 // quiet are the limits whose refusals are everyday work, not a sign that
 // something fills up: the weekly letter counts them, and no other does.
-var quiet = []string{"office-oldmail-harvest"} // spammers who guess addresses
+var quiet = []string{
+	"office-oldmail-harvest", // spammers who guess addresses
+	"office-broken-answers",  // another post office's fault, and no limit
+	"office-push-tokens",     // tokens of apps that were removed
+}
 
 // refused makes one result of the limits that refuse again and again. from
 // is how many networks met those of one counter, 0 if it cannot say.

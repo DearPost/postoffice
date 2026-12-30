@@ -203,7 +203,7 @@ func TestPassedOnAnswersAreCounted(t *testing.T) {
 	let := make(chan struct{})
 	w.user("bob@b.test")
 	ask := func(c *client.Client, method, path string) (*stuckWriter, chan struct{}) {
-		req := httptest.NewRequest(method, path, http.NoBody)
+		req := httptest.NewRequest(method, c.Base+path, http.NoBody)
 		if err := dearpost.SignRequest(req, nil, dearpost.HeaderDevice, dearpost.B64(c.Device.ID), c.Device.Key, w.clk.Now()); err != nil {
 			t.Fatal(err)
 		}

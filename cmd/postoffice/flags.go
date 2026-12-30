@@ -30,6 +30,7 @@ type options struct {
 
 	domains, api, listen, data, cache string
 	cachePath, metricsListen          string
+	proxyListen                       string
 	registration, reserved            string
 	push                              string
 	acme, restored                    bool
@@ -131,6 +132,7 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.StringVar(&o.domains, "domains", env("DEARPOST_DOMAINS", ""), "comma-separated domains served by this office; the first is primary")
 	fs.StringVar(&o.api, "api", env("DEARPOST_API", ""), "public base URL of the API, e.g. https://post.example.org")
 	fs.StringVar(&o.listen, "listen", env("DEARPOST_LISTEN", ":8080"), "HTTP listen address (behind a reverse proxy)")
+	fs.StringVar(&o.proxyListen, "proxy-listen", env("DEARPOST_PROXY_LISTEN", ""), "unix:/path of a socket for the reverse proxy on the same host, besides -listen; whoever can open it (the office's user and group) is trusted as -trusted-proxy is")
 	fs.StringVar(&o.data, "data", env("DEARPOST_DATA", "/var/lib/dearpost"), "data directory")
 	fs.StringVar(&o.metricsListen, "metrics-listen", env("DEARPOST_METRICS_LISTEN", ""), "private listen address for /metrics, /healthz and /readyz: host:port, e.g. 127.0.0.1:9090, or unix:/path; empty: no metrics")
 	fs.StringVar(&o.cache, "cache", env("DEARPOST_CACHE", "5GiB"), "envelope cache size, reserved on disk at start, e.g. 500MiB or 5GiB (at least 64MiB)")
@@ -334,6 +336,12 @@ func (o *options) config() (office.Config, error) {
 			return cfg, errors.New("-dns-lookup-resolver must be another resolver than -dns-resolver")
 		}
 		cfg.LookupDNS = r
+	}
+	// A socket only: on a network address anybody who reaches it could name
+	// any client. With a full path, since a name without one is open to
+	// every user of the host.
+	if o.proxyListen != "" && !strings.HasPrefix(o.proxyListen, "unix:/") {
+		return cfg, fmt.Errorf("-proxy-listen: %q is not unix:/path", o.proxyListen)
 	}
 	// Addresses only, no ranges: a range would trust every host of a
 	// shared network, such as a Docker bridge, to name its clients.

@@ -201,6 +201,14 @@ func run(opts *options, log *slog.Logger) error {
 	} else {
 		go func() { errc <- srv.Serve(l) }()
 	}
+	if opts.proxyListen != "" {
+		if ln, err := listen(opts.proxyListen); err != nil {
+			// -listen still serves everybody, and the proxy may know it too.
+			log.Error("the socket for the reverse proxy cannot be opened; the post office serves without it", "err", err)
+		} else {
+			go func() { errc <- srv.Serve(office.ProxyListener(ln)) }()
+		}
+	}
 	if opts.metricsListen != "" {
 		mux := http.NewServeMux()
 		mux.Handle("GET /metrics", o.MetricsHandler())

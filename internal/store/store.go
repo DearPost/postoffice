@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -59,7 +58,7 @@ type Store struct {
 	opt  Options
 	now  func() time.Time
 
-	wmu      sync.Mutex // serialises writer transactions; guards the fields below
+	wmu      writerLock // serialises writer transactions; guards the fields below
 	area     *area
 	target   int64 // configured area size
 	size     int64 // area file size; above target while a shrink drains

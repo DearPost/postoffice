@@ -17,7 +17,7 @@ Health checks, metrics, logs and shutdown of a running post office.
 - returns;
 - cache usage: held, charged to shares, and freed since the top of the hour;
 - memory by pool (`dearpost_memory_in_use_bytes{pool="senders"|"pickups"|"returns"|"unauthenticated"}`);
-- the database writer: `dearpost_writer_p999_seconds`, the answer step it sets in `dearpost_answer_step_seconds`, and `dearpost_ack_batches_total`;
+- the database writer: `dearpost_writer_p999_seconds`, the time it was busy in `dearpost_writer_busy_seconds_total` (a second in each second is all it can do), the answer step it sets in `dearpost_answer_step_seconds`, and `dearpost_ack_batches_total`;
 - requests by route and status class.
 
 No addresses, no IP addresses, no per-sender or per-domain figures, nothing per user.

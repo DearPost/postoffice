@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -101,6 +102,28 @@ func (l *latency) quantile(now time.Time, q float64) (time.Duration, int64) {
 	}
 	return bucketTop(latencyBuckets - 1), n
 }
+
+// writerLock is the mutex of the database writer. It adds up how long it was
+// held: all writing goes through it, so the office can take no more when it
+// is held all the time.
+type writerLock struct {
+	mu   sync.Mutex
+	from time.Time // under mu
+	busy atomic.Int64
+}
+
+func (l *writerLock) Lock() {
+	l.mu.Lock()
+	l.from = time.Now()
+}
+
+func (l *writerLock) Unlock() {
+	l.busy.Add(int64(time.Since(l.from)))
+	l.mu.Unlock()
+}
+
+// WriterBusy returns how long the database writer was busy since the start.
+func (s *Store) WriterBusy() time.Duration { return time.Duration(s.wmu.busy.Load()) }
 
 // WriterLatency returns the q-quantile of the time a writer transaction
 // took, from the call to the end of its commit, or a truncation of the

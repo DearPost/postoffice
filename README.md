@@ -22,7 +22,7 @@ This repository also has the push gateway, a separate program that wakes devices
 
 - Go 1.26.1 or later to build it (see `go.mod`), or Docker.
 - Linux for production; macOS for development ([Durability and lost files](docs/data.md#durability-and-lost-files)).
-- A domain, and HTTPS in front of the office: a reverse proxy such as Apache 2.4.47 or later, or `-acme` for Let's Encrypt on port 443.
+- A domain, and HTTPS in front of the office: a reverse proxy such as nginx or Apache 2.4.47 or later, or `-acme` for Let's Encrypt on port 443.
 - For domains hosted for their owners: BIND as the counting resolver ([Setting up BIND](docs/hosted-domains.md#setting-up-bind)).
 - For old email: Postfix 3.0 or later in front of the office, or the office as the MX ([Old email](docs/old-email.md)).
 - For push signals: a push gateway. The default is the one of the DearPost apps, which only it can wake.

@@ -125,11 +125,15 @@ type Limits struct {
 	Errors          int      `json:"errors"`         // 5xx answers in five rounds, and
 	ErrorsPercent   int      `json:"errors_percent"` // their share of all answers
 	CachePercent    int      `json:"cache_percent"`
-	Writer          Duration `json:"writer"`  // the database writer's 99.9th percentile over an hour: on a quiet office its slowest write
-	Returns         Duration `json:"returns"` // the oldest return that waits
-	Queue           int      `json:"queue"`   // messages in the Postfix queue
-	QueueAge        Duration `json:"queue_age"`
-	BackupAge       Duration `json:"backup_age"`
+	// Streams is how many open apps the server is meant to carry, which only
+	// its operator can know (docs/deploy.md); 0: they are not counted.
+	Streams        int      `json:"streams"`
+	StreamsPercent int      `json:"streams_percent"`
+	Writer         Duration `json:"writer"`  // the database writer's 99.9th percentile over an hour: on a quiet office its slowest write
+	Returns        Duration `json:"returns"` // the oldest return that waits
+	Queue          int      `json:"queue"`   // messages in the Postfix queue
+	QueueAge       Duration `json:"queue_age"`
+	BackupAge      Duration `json:"backup_age"`
 }
 
 func defaultLimits() Limits {
@@ -137,7 +141,7 @@ func defaultLimits() Limits {
 	return Limits{
 		CertificateDays: 14, HeadAge: Duration(75 * time.Minute),
 		DiskPercent: 85, DiskFullPercent: 95, MemoryPercent: 6, ClockOffset: Duration(30 * time.Second),
-		Errors: 20, ErrorsPercent: 10, CachePercent: 80, Writer: Duration(5 * time.Second), Returns: 48 * h,
+		Errors: 20, ErrorsPercent: 10, CachePercent: 70, StreamsPercent: 70, Writer: Duration(5 * time.Second), Returns: 48 * h,
 		Queue: 200, QueueAge: h, BackupAge: 48 * h,
 	}
 }

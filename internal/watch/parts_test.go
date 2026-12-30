@@ -218,14 +218,14 @@ func TestMetrics(t *testing.T) {
 			fmt.Fprintf(rw, "# HELP x y\n%s %g\n", k, v)
 		}
 	})
-	x := newInside(t, func(c *Config) { c.Inside = &Inside{Metrics: "unix:" + addr} })
+	x := newInside(t, func(c *Config) { c.Inside = &Inside{Metrics: "unix:" + addr}; c.Limits.Streams = 1000 })
 	ok, bad := `dearpost_http_requests_total{route="a",status="2xx"}`, `dearpost_http_requests_total{route="a",status="5xx"}`
 	calm := func() {
 		clear(m)
 		m[ok], m[bad], m["dearpost_cache_capacity_bytes"], m["dearpost_kt_published_epoch"] = 1000, 500, 100, 7
 	}
 	calm()
-	all := []string{checkMetrics, checkErrors, checkCache, checkWriter, checkReturns, checkLog}
+	all := []string{checkMetrics, checkErrors, checkCache, checkStreams, checkWriter, checkReturns, checkLog}
 	for _, c := range all {
 		x.want(t, c, OK, "") // errors of before the watcher began say nothing
 	}
@@ -243,8 +243,14 @@ func TestMetrics(t *testing.T) {
 	x.want(t, checkErrors, OK, "")
 	m[ok], m[bad] = 5, 0 // a restart
 	x.want(t, checkErrors, OK, "")
-	m["dearpost_cache_used_bytes"], m["dearpost_cache_held_bytes"] = 50, 31
-	x.want(t, checkCache, Fail, "81")
+	m["dearpost_cache_used_bytes"], m["dearpost_cache_held_bytes"] = 50, 19
+	x.want(t, checkCache, OK, "")
+	m["dearpost_cache_held_bytes"] = 20
+	x.want(t, checkCache, Fail, "70")
+	m["dearpost_streams_open"] = 699
+	x.want(t, checkStreams, OK, "")
+	m["dearpost_streams_open"] = 700
+	x.want(t, checkStreams, Fail, "700 из 1000")
 	m["dearpost_writer_p999_seconds"] = 6
 	x.want(t, checkWriter, Fail, "")
 	m["dearpost_returns_oldest_pending_seconds"] = 49 * 3600
@@ -259,6 +265,7 @@ func TestMetrics(t *testing.T) {
 	down = true
 	x.want(t, checkMetrics, Fail, "503")
 	x.want(t, checkCache, Unknown, "")
+	x.want(t, checkStreams, Unknown, "")
 }
 
 // The disk of this machine has blocks and inodes.

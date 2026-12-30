@@ -33,6 +33,7 @@ const (
 	checkQueue       = "queue"
 	checkErrors      = "errors"
 	checkCache       = "cache"
+	checkStreams     = "streams"
 	checkRestarts    = "restarts"
 	checkPush        = "push"
 	checkSignals     = "signals"
@@ -61,7 +62,7 @@ var texts = []text{
 	{checkNetwork, "у сервера %s нет сети", "у сервера %s не было сети",
 		"панель хостинга: сеть и правила для исходящих соединений. На сервере: ip a, ping, resolvectl status."},
 	{checkServer, "сервер %s не отвечает", "сервер %s не отвечал",
-		"панель хостинга: работает ли сервер. Затем ssh; если пускает: systemctl status apache2, df -h, journalctl -p err -n 50."},
+		"панель хостинга: работает ли сервер. Затем ssh; если пускает: systemctl status nginx, df -h, journalctl -p err -n 50."},
 	{checkOffice, "отделение на %s не работает", "отделение на %s не работало",
 		"docker ps и docker logs --tail 50 контейнера отделения; если контейнер работает, то веб-сервер перед ним и DNS домена."},
 	{checkContainer, "на %s не запущен контейнер", "на %s не был запущен контейнер",
@@ -86,6 +87,8 @@ var texts = []text{
 		"docker logs --tail 100 отделения."},
 	{checkCache, "на %s заполняется кэш писем", "на %s заполнялся кэш писем",
 		"метрики dearpost_cache_ и docs/envelopes.md: кто его занимает и хватает ли размера."},
+	{checkStreams, "на %s открыто почти столько приложений, сколько он выдержит", "на %s было открыто почти столько приложений, сколько он выдержит",
+		"docs/deploy.md, раздел о размере сервера: free -m и метрика dearpost_streams_open. Пора брать сервер больше."},
 	{checkRestarts, "контейнер на %s перезапускается", "контейнер на %s перезапускался",
 		"docker logs --tail 100 этого контейнера; dmesg | grep -i oom, если ему не хватило памяти."},
 	{checkPush, "шлюз уведомлений на %s не отвечает", "шлюз уведомлений на %s не отвечал",
@@ -95,7 +98,7 @@ var texts = []text{
 	{checkSite, "на %s не открывается сайт", "на %s не открывался сайт",
 		"открыть его в браузере; настройки сайта в веб-сервере и файлы сайта."},
 	{checkMemory, "на %s кончается память", "на %s кончалась память",
-		"ps aux --sort=-rss | head: кто её занял."},
+		"ps aux --sort=-rss | head: кто её занял. Если это открытые приложения (dearpost_streams_open), пора брать сервер больше."},
 	{checkWriter, "на %s медленно пишет база отделения", "на %s медленно писала база отделения",
 		"iostat -x 5 3: занят ли диск и чем."},
 	{checkReturns, "на %s не уходят возвраты", "на %s не уходили возвраты",
@@ -527,6 +530,9 @@ func seenErrors(n, all int) string {
 	return fmt.Sprintf("за пять минут ошибкой сервера кончились %d из %s", n, count(all, "ответа", "ответов", "ответов"))
 }
 func seenCache(p int) string { return fmt.Sprintf("занято %d%%", p) }
+func seenStreams(n, limit int) string {
+	return fmt.Sprintf("открыто %d из %d, это %d%%", n, limit, n*100/limit)
+}
 func seenWriter(d time.Duration) string {
 	return "самые долгие записи ждут " + seconds(d.Round(time.Second))
 }

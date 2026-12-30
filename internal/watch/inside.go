@@ -307,7 +307,7 @@ func (w *Watcher) lookAtMetrics(ctx context.Context, now time.Time) []Result {
 	m, err := win.read(ctx, w.cfg.Inside.Metrics)
 	if err != nil {
 		take(checkMetrics, plainError(err))
-		for _, c := range []string{checkErrors, checkCache, checkWriter, checkReturns} {
+		for _, c := range []string{checkErrors, checkCache, checkStreams, checkWriter, checkReturns} {
 			take(c, "").Outcome = Unknown
 		}
 		return out
@@ -345,6 +345,11 @@ func (w *Watcher) lookAtMetrics(ctx context.Context, now time.Time) []Result {
 		}
 		take(checkCache, detail).Certain = p >= 95
 	}
+	detail = ""
+	if n := int(m["dearpost_streams_open"]); lim.Streams > 0 && n*100 >= lim.Streams*lim.StreamsPercent {
+		detail = seenStreams(n, lim.Streams)
+	}
+	take(checkStreams, detail)
 	detail = ""
 	if d := time.Duration(m["dearpost_writer_p999_seconds"] * float64(time.Second)); d > time.Duration(lim.Writer) {
 		detail = seenWriter(d)

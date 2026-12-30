@@ -38,10 +38,11 @@ From inside, every minute, on its own server:
 | Check | Wrong when |
 |---|---|
 | `disk` | 85 % of the blocks or inodes are used; from 95 % at once |
-| `memory` | less than 6 % is available |
+| `memory` | less than 6 % is available. A server that only runs the office can ask for more, for example 30 (`limits.memory_percent`), to be told in time that it gets too small |
 | `container`, `restarts` | a container does not run; Docker started it again by itself in the last 10 minutes |
 | `errors` | at least 20 answers of the office in 5 minutes were 5xx, and at least 10 % of all |
-| `cache`, `writer`, `returns` | the envelope cache is 80 % full; the slowest thousandth of the database transactions of the last hour took over 5 seconds; a return has waited for 48 hours |
+| `cache`, `writer`, `returns` | the envelope cache is 70 % full, from 95 % at once; the slowest thousandth of the database transactions of the last hour took over 5 seconds; a return has waited for 48 hours |
+| `streams` | 70 % of the open apps the server is meant to carry (`limits.streams`) are connected. Not set: not looked at. See [How many open apps](deploy.md#how-many-open-apps) |
 | `queue` | Postfix does not answer, its queue has 200 messages, or one for the post office is an hour old |
 | `backup` | the last one is older than 48 hours |
 | `signals` | Apple and Google refused more signals of the push gateway in 10 minutes than they took |
@@ -72,10 +73,10 @@ With two servers a watcher runs on each. **One writes** (`mail` in its configura
 
 Both know a secret of at least 32 characters. The path of the findings and the token in the request are both derived from it, and the secret itself is never sent. Without the right path and token the answer is 404. `dearpost-watch path SECRETFILE` prints the path for the web server in front:
 
-```apache
-<Location "/watch-0123...">
-    ProxyPass "http://127.0.0.1:8095/watch-0123..." retry=0
-</Location>
+```nginx
+location = /watch-0123... {
+    proxy_pass http://127.0.0.1:8095;
+}
 ```
 
 While the server that writes is down, **no email can come**. The other watcher remembers what it saw, and the first email after the outage says from when to when the server was down. If you want to know during the outage, check that server from a third place.

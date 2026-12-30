@@ -6,8 +6,10 @@ This page takes an operator from a first start to a post office that people can 
 - [Pointing a domain at the office](#pointing-a-domain-at-the-office)
 - [Clock](#clock)
 - [Behind a reverse proxy](#behind-a-reverse-proxy)
+  - [nginx](#nginx)
   - [Apache](#apache)
   - [Other proxies](#other-proxies)
+- [How many open apps](#how-many-open-apps)
 - [Docker](#docker)
 
 ## Steps
@@ -45,6 +47,62 @@ Without it every client seems to be the proxy, and the limits per client address
 With it, on connections from that address only, the client is the last `X-Forwarded-For` entry, the one the proxy appended. What a client puts in the header itself comes before it and is ignored, and from any other address the header means nothing.
 
 When the office runs in Docker with its port published on loopback (`-p 127.0.0.1:8080:8080`), it sees the proxy's connections coming from the gateway of its Docker network ([Docker](#docker)).
+
+### nginx
+
+nginx is the better choice: every open app holds a connection, and nginx needs far less for each than Apache ([How many open apps](#how-many-open-apps)). With the office listening on loopback (`-listen 127.0.0.1:8080 -trusted-proxy 127.0.0.1`), nginx 1.25.1 or later:
+
+```nginx
+worker_rlimit_nofile 65536;
+# A reload lets the streams of open apps go on for this long.
+worker_shutdown_timeout 10m;
+events { worker_connections 8192; }
+
+http {
+    # No client addresses: nginx writes one into every error of a request.
+    access_log off;
+    error_log /dev/null crit;
+
+    map $http_upgrade $connection_upgrade {
+        default "";
+        ~*^websocket$ upgrade;
+    }
+
+    server {
+        listen 443 ssl;
+        listen [::]:443 ssl;
+        http2 on;
+        server_name post.example.org;
+        # ssl_certificate and ssl_certificate_key as for any site
+        large_client_header_buffers 4 16k;
+
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_pass_header Date;
+        # Letters pass through and are never kept in files.
+        proxy_request_buffering off;
+        proxy_buffering off;
+
+        location /.well-known/dearpost { proxy_pass http://127.0.0.1:8080; }
+        location /v0/ {
+            proxy_pass http://127.0.0.1:8080;
+            client_max_body_size 34m;   # envelopes up to 32 MiB with their framing
+            proxy_read_timeout 300s;
+        }
+        location = /v0/stream {
+            proxy_pass http://127.0.0.1:8080;
+            proxy_buffer_size 8k;
+            proxy_read_timeout 120s;    # the office pings every 45 seconds
+        }
+    }
+}
+```
+
+- `proxy_pass_header Date` keeps the time of the office, which apps correct their clocks by.
+- An open app takes two connections of nginx, one from the app and one to the office, so each worker carries half of `worker_connections`.
 
 ### Apache
 
@@ -84,9 +142,18 @@ Any other proxy is set up the same way:
 - pass `/.well-known/dearpost` and `/v0/` through;
 - allow WebSocket upgrades on `/v0/stream`;
 - append the client's address to `X-Forwarded-For`;
-- allow request bodies of 34 MiB (for nginx, `client_max_body_size 34m`);
+- allow request bodies of 34 MiB;
 - keep `Content-Length`;
 - turn off its access log for the office.
+
+## How many open apps
+
+An app holds one stream to the office while it is open: on a phone for minutes, on a computer all day. Around delivery hours many are open at once, so this number, and not the number of people, is what a small server runs out of first.
+
+- With nginx in front, count 160 KB of memory for each open app: about 100 KB in nginx and the kernel, about 55 KB in the office. 500 MB of free memory carry about 3,000.
+- Apache gives a thread or a process to every stream. With its usual limits, 150 with `mpm_event` and fewer with `mpm_prefork`, it stops answering anybody once that many apps are open.
+
+`dearpost_streams_open` in the [metrics](operations.md#metrics) says how many are open now. Put the number your server is meant to carry into `limits.streams` of the [watcher](watch.md), and it writes at 70 %.
 
 ## Docker
 

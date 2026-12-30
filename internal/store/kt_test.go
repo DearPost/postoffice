@@ -39,7 +39,7 @@ func openKT(t *testing.T, admit bool) *Store {
 }
 
 func testAdmission() KTAdmission {
-	return KTAdmission{Index: idxOf, PerEpoch: 2, NewPerEpoch: 1, MaxWaiting: 4, Ahead: 6, FormerFor: time.Hour}
+	return KTAdmission{Index: idxOf, PerEpoch: 2, NewPerEpoch: 1, MaxWaiting: 4, MaxChanges: 4, MaxSelfAdds: 4, Ahead: 6, FormerFor: time.Hour}
 }
 
 func epochOf(t *testing.T, s *Store, address string, version uint64) uint64 {

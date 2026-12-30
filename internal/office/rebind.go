@@ -179,7 +179,7 @@ func (o *Office) writeOwnProof(w http.ResponseWriter, ctx context.Context, addre
 func (o *Office) commitRebind(ctx context.Context, c *dearpost.RebindCommit) *apiError {
 	now := o.cfg.Now()
 	rec := c.Record
-	if err := rec.Verify(); err != nil {
+	if err := o.recordError(rec.Verify()); err != nil {
 		return refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
 	}
 	if rec.Rebind == nil || len(rec.Devices) != 1 || len(rec.Revoked) != 0 || rec.TakesUsedDevice() {
@@ -312,7 +312,7 @@ func (o *Office) cancelRebind(w http.ResponseWriter, r *http.Request, cur dearpo
 	if !decode(w, body, &rec) {
 		return
 	}
-	if err := rec.Verify(); err != nil {
+	if err := o.recordError(rec.Verify()); err != nil {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
 		return
 	}

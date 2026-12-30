@@ -517,7 +517,7 @@ func (o *Office) housekeeping(ctx context.Context) {
 	for _, l := range []*limiter{o.sendLimit, o.lookupLimit, o.fedLimit, o.domainLimit, o.changeLimit, o.partLimit, o.replaceLimit, o.streamOpens, o.ownLookups, o.returnLimit, o.newDomainKeys} {
 		l.cleanup(now)
 	}
-	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit, o.identityFailures, o.strangers.failures} {
+	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit, o.selfAddLimit, o.identityFailures, o.strangers.failures} {
 		l.cleanup(now)
 	}
 	o.logStats(now)

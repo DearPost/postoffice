@@ -188,13 +188,14 @@ type KTProofData struct {
 	Leaf     *kt.Leaf
 	Path     dearpost.KTPath
 	Versions []KTVersion // kept versions from since or the leaf, whichever is lower, oldest first
-	Records  [][]byte    // with records: the record of each of Versions, nil where pruned
+	Sizes    []int64     // with the history: the size of the record of each of Versions, 0 where pruned
 }
 
 // Proof reads the data for a proof of address at index idx, with the kept
 // versions from the leaf's or from since, whichever is lower (since 0
 // means from the leaf's for a lookup). For the owner's history (history true) it also
-// reads the stored records of those versions.
+// reads the sizes of the stored records of those versions; the records
+// themselves are for RecordAt.
 //
 // The proof is for the latest published head, unless quorum is above 0,
 // that head has fewer cosignatures and the one before has enough: then it
@@ -255,9 +256,9 @@ func (r KTReader) Proof(ctx context.Context, address string, idx kt.Index, since
 	if !history {
 		return d, nil
 	}
-	d.Records = make([][]byte, len(d.Versions))
+	d.Sizes = make([]int64, len(d.Versions))
 	for i, v := range d.Versions {
-		err := r.q.QueryRowContext(ctx, `SELECT record FROM record_history WHERE address = ? AND version = ?`, address, v.Version).Scan(&d.Records[i])
+		err := r.q.QueryRowContext(ctx, `SELECT LENGTH(record) FROM record_history WHERE address = ? AND version = ?`, address, v.Version).Scan(&d.Sizes[i])
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return d, err
 		}
@@ -343,14 +344,20 @@ type KTAdmission struct {
 	// of them that are new addresses, so that changes of existing
 	// addresses always find room.
 	PerEpoch, NewPerEpoch int
-	// MaxWaiting is the most versions of one address waiting for the tree.
-	MaxWaiting int
+	// MaxWaiting is the most versions of one address waiting for the tree,
+	// for one that secures the address (RecordSecured). Other changes are
+	// refused once MaxChanges wait, and devices that add themselves once
+	// MaxSelfAdds do, so that a place is left for securing it.
+	MaxWaiting, MaxChanges, MaxSelfAdds int
 	// Ahead is the furthest epoch beyond the published one a version may
 	// be assigned to (kt.AssignAhead).
 	Ahead uint64
 	// FormerFor is how long a device removed from an address may still
-	// read its history.
+	// read its history, as long as replaced versions of a record are kept.
 	FormerFor time.Duration
+	// HistoryBytes is how much the replaced versions of one person's
+	// records may take (roomForRecord); 0 for no limit.
+	HistoryBytes int64
 }
 
 // KTSetAdmission makes every stored record version enter the log in the
@@ -410,29 +417,42 @@ func (s *Store) KTSync(ctx context.Context) error {
 // remembers the devices it removes. Every write of a record version
 // (CreateAddress, Register, UpdateRecord, StartRebind, CancelRebind) calls
 // it right after it stores the version. If the version cannot enter the log,
-// the record is not stored either.
-func (s *Store) ktRecordAdded(ctx context.Context, tx *sql.Tx, address string, version uint64, record []byte, now time.Time) error {
+// or finds no room among the versions kept, the record is not stored either.
+func (s *Store) ktRecordAdded(ctx context.Context, tx *sql.Tx, address string, version uint64, record []byte, change RecordChange, now time.Time) error {
 	a := s.kt.admission.Load()
 	if a == nil {
 		return nil // no log yet: the version waits in kt_inbox
 	}
 	idx := a.Index(address)
 	rh := kt.RecordHashBytes(record)
-	if _, err := s.ktAdmitTx(ctx, tx, address, idx[:], version, rh[:], *a); err != nil {
+	limits := *a
+	switch change {
+	case RecordChanged:
+		limits.MaxWaiting = a.MaxChanges
+	case RecordSelfAdd:
+		limits.MaxWaiting = a.MaxSelfAdds
+	}
+	if _, err := s.ktAdmitTx(ctx, tx, address, idx[:], version, rh[:], limits); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM kt_inbox WHERE address = ? AND version = ?`, address, version); err != nil {
 		return err
 	}
-	return ktRememberFormer(ctx, tx, address, version, record, now.Add(a.FormerFor))
+	var next dearpost.AddressRecord
+	if version < 2 || dearpost.Unmarshal(record, &next) != nil {
+		return nil // the office stores only records it verified
+	}
+	if change != RecordSecured && a.HistoryBytes > 0 {
+		if err := roomForRecord(ctx, tx, address, int64(len(record))*securing(next, now), a.HistoryBytes, a.FormerFor, now); err != nil {
+			return err
+		}
+	}
+	return ktRememberFormer(ctx, tx, address, version, next, now.Add(a.FormerFor))
 }
 
 // ktRememberFormer records the devices that version removes from the
 // previous one, so that they can read the history (section 16.8).
-func ktRememberFormer(ctx context.Context, tx *sql.Tx, address string, version uint64, record []byte, until time.Time) error {
-	if version < 2 {
-		return nil
-	}
+func ktRememberFormer(ctx context.Context, tx *sql.Tx, address string, version uint64, next dearpost.AddressRecord, until time.Time) error {
 	var prevData []byte
 	err := tx.QueryRowContext(ctx, `SELECT record FROM record_history WHERE address = ? AND version = ?`, address, version-1).Scan(&prevData)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -441,9 +461,9 @@ func ktRememberFormer(ctx context.Context, tx *sql.Tx, address string, version u
 	if err != nil {
 		return err
 	}
-	var prev, next dearpost.AddressRecord
-	if dearpost.Unmarshal(prevData, &prev) != nil || dearpost.Unmarshal(record, &next) != nil {
-		return nil // the office stores only records it verified
+	var prev dearpost.AddressRecord
+	if dearpost.Unmarshal(prevData, &prev) != nil {
+		return nil // as above
 	}
 	for _, d := range prev.Devices {
 		if prev.IsRevoked(d.DeviceID) {

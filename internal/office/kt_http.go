@@ -1,6 +1,7 @@
 package office
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net/http"
@@ -255,6 +256,7 @@ func (o *Office) handleKTHistory(w http.ResponseWriter, r *http.Request) {
 	id, err := o.authHistoryDevice(r, address)
 	if errors.Is(err, errUnauthorized) {
 		if ok, wait := o.kt.historyFailures.allow(o.clientAddr(r), o.cfg.Now()); !ok {
+			o.metrics.hitLimit("history-network")
 			retryAfter(w, wait)
 			writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 			return
@@ -271,11 +273,19 @@ func (o *Office) handleKTHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ok, wait := o.kt.historyDevices.allow(string(id), o.cfg.Now()); !ok {
+		o.metrics.hitLimit("history-device")
 		retryAfter(w, wait)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return
 	}
-	h, err := o.kt.history(r.Context(), address, since)
+	done, ok := o.pickupSlot(w, "history:"+string(id), historiesPerDevice)
+	if !ok {
+		o.metrics.hitLimit("history-device")
+		return
+	}
+	defer done()
+	ctx := r.Context()
+	h, err := o.kt.history(ctx, address, since)
 	if errors.Is(err, store.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, dearpost.ErrCodeNoSuchAddress, "")
 		return
@@ -284,7 +294,40 @@ func (o *Office) handleKTHistory(w http.ResponseWriter, r *http.Request) {
 		o.internal(w, err)
 		return
 	}
-	writeCBOR(w, http.StatusOK, h)
+	head, before, size, err := h.parts()
+	if err != nil {
+		o.internal(w, err)
+		return
+	}
+	for n := size / historyToken; n > 0; n-- {
+		o.kt.historyDevices.charge(string(id), o.cfg.Now())
+	}
+	if n := h.largest(); n > 0 { // the daily check carries no record and needs no memory
+		held, err := o.pickMem.hold(ctx, memFor(n), memWait)
+		if err != nil {
+			o.metrics.hitLimit("history-memory")
+			retryAfter(w, busyRetry+o.spread(busyRetry))
+			writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeUnavailable, "")
+			return
+		}
+		defer held.release()
+	}
+	w.Header().Set("Content-Type", dearpost.ContentType)
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.WriteHeader(http.StatusOK)
+	fw := newFlowWriter(w, minDeviceRate)
+	defer fw.done()
+	bw := bufio.NewWriterSize(fw, 32<<10) // the parts between records are a few bytes
+	err = o.kt.writeHistory(ctx, bw, h, head, before)
+	if err == nil {
+		err = bw.Flush()
+	}
+	if err != nil {
+		// The device stopped taking it, or a version was pruned meanwhile:
+		// cut the connection, so the device sees a short body and asks
+		// again.
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func (o *Office) handleKTLog(w http.ResponseWriter, r *http.Request) {

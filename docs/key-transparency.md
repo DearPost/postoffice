@@ -17,6 +17,10 @@ The office's public log of address records (protocol section 16): how it is kept
 
 Every version of every address record goes into a public log, a sparse Merkle tree keyed by a VRF of the address, with a signed head every hour. Every lookup and prekey claim carries a proof. A new version enters the log in the transaction that stores it and is answered at once with a signed promise. The tree is updated in O(log n) per change and kept in SQLite. The log is always on.
 
+At most 6 versions of an address wait for the log, one for each of the next epochs. The last place is only for a change that secures the address, and devices that add themselves leave two: a revocation never waits for more than one epoch ([Limits](limits.md#the-owner-always-gets-through)).
+
+An owner's device asks for the versions of the last 30 days (`/v0/kt/history/{address}`) every day, with the version it checked last, so the answer usually holds none. A new device asks for all of them. The office sends them in one answer, reading one record at a time, and keeps at most 24 MiB of them for a person, since apps refuse an answer of more than 33 MiB.
+
 The flags are in [Configuration](configuration.md#key-transparency).
 
 ## Keys and files
@@ -27,7 +31,7 @@ The office keeps its log in `postoffice.db` and signs it with `domain.key` and `
 
 ## Size
 
-Measured with one million addresses (`DEARPOST_KT_STORAGE_N=1000000 go test -run TestKTStorage -v ./internal/office`): the tree takes 167 bytes per address, each change 117 bytes for 30 days and 478 bytes of witness update for 8 days. Heads take about 1.1 MB per year.
+Measured with one million addresses (`DEARPOST_KT_STORAGE_N=1000000 go test -run TestKTStorage -v ./internal/office`): the tree takes 167 bytes per address, each change 117 bytes and the record it replaced for 30 days, and 478 bytes of witness update for 8 days. Heads take about 1.1 MB per year.
 
 ## Witnesses
 

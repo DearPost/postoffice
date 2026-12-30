@@ -90,7 +90,7 @@ func (s *Store) ComeBack(ctx context.Context, r Return, now time.Time) error {
 				return err
 			}
 		}
-		if err := s.ktRecordAdded(ctx, tx, r.Address, r.Version, r.Record, now); err != nil {
+		if err := s.ktRecordAdded(ctx, tx, r.Address, r.Version, r.Record, RecordChanged, now); err != nil {
 			return err
 		}
 		old, err := devicesTx(ctx, tx, last.Address)

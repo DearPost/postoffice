@@ -492,7 +492,7 @@ func (o *Office) register(ctx context.Context, req *dearpost.RegisterRequest) (d
 			return dearpost.AddressRecord{}, e
 		}
 	}
-	if err := rec.Verify(); err != nil {
+	if err := o.recordError(rec.Verify()); err != nil {
 		return dearpost.AddressRecord{}, refuse(http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
 	}
 	// An app that lost the bytes of a request whose answer it never got

@@ -128,7 +128,7 @@ func (o *Office) handleLookup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := lr.Record.Verify(); err != nil || lr.Record.Address != address {
+	if err := o.recordError(lr.Record.Verify()); err != nil || lr.Record.Address != address {
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "remote record does not verify")
 		return
 	}
@@ -180,7 +180,7 @@ func (o *Office) handleClaim(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	err := b.Record.Verify() // as long as the other post office makes it
+	err := o.recordError(b.Record.Verify()) // as long as the other post office makes it
 	anchor(r)
 	if err != nil || b.Record.Address != address {
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "remote record does not verify")
@@ -379,7 +379,15 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	var a *deviceAuth
 	var body []byte
 	var ok bool
-	if p.BodyHashed() && o.knownDevice(r.Context(), p.Signer) {
+	known := o.knownDevice(r.Context(), p.Signer)
+	if !known && !o.limitNetwork(w, r, o.selfAddLimit) {
+		// Anybody can sign such a request with a key of their own, so they
+		// are limited like rebinds, before anything is read. A device of
+		// an address is not: revoking one never waits for others.
+		o.metrics.hitLimit("self-add-network")
+		return
+	}
+	if p.BodyHashed() && known {
 		// A device of the address (adding, revoking or replacing
 		// devices): authenticated from the headers, its body read
 		// within its own cap, so revoking a stolen device never waits
@@ -399,10 +407,6 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, body, &rec) {
 		return
 	}
-	if err := rec.Verify(); err != nil {
-		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
-		return
-	}
 	if rec.Rebind != nil {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "rebinds go through /v0/rebind")
 		return
@@ -415,6 +419,14 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		if a = o.verifyDeviceOrFail(w, r, p, &rec); a == nil {
 			return
 		}
+	}
+	// One signature shows whether the record comes from the identity key it
+	// names. Its devices are checked once it is known to be the next record
+	// of the address, and then only what the address does not have yet
+	// (VerifyDevices below).
+	if err := rec.VerifySignature(); err != nil {
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
+		return
 	}
 	// A device that is in no record yet signed with the record it sent, which
 	// anybody can make. Only the identity key shows that it is the person's.
@@ -463,6 +475,10 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		writeWaiting(w, c)
 		return
 	}
+	if err := o.recordError(rec.VerifyDevices(&old)); err != nil {
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
+		return
+	}
 	// Whoever signs it, the record keeps what the device ids of the old one
 	// stand for (PROTOCOL.md 6.4): otherwise the holder of the identity key
 	// could give the id of an active device to a key of their own.
@@ -470,7 +486,13 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, err.Error())
 		return
 	}
+	adds, secures := recordChange(old, rec, now)
+	change := store.RecordChanged
+	if secures && !adds {
+		change = store.RecordSecured
+	}
 	if _, known := old.Device(a.deviceID); !known || old.IsRevoked(a.deviceID) {
+		change = store.RecordSelfAdd
 		// A device adds itself without confirmation from an existing device:
 		// it changes nothing else, and it waits 24 hours (PROTOCOL.md 6.5).
 		if err := old.CheckAddsItself(rec, a.deviceID); err != nil {
@@ -483,6 +505,12 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	before, _ := waitingDevices(old, now)
+	if n, next := waitingDevices(rec, now); n > max(before, maxWaitingDevices) {
+		o.metrics.hitLimit("devices-waiting")
+		o.tooMany(w, dearpost.ErrCodeRateLimited, next.Sub(now), "too many devices of the address wait to become active; confirm or revoke one")
+		return
+	}
 	var ids [][]byte
 	for _, d := range rec.Devices {
 		if !rec.IsRevoked(d.DeviceID) {
@@ -494,6 +522,7 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	o.kt.indexOf(rec.Address)
 	anchor(r) // checking the record took as long as its devices
 	news := deviceNews(old, rec, now)
+	news.Change = change
 	err = o.store.UpdateRecordTelling(r.Context(), rec.Address, old.Version, rec.Version, dearpost.MustMarshal(rec), ids, news, now)
 	if errors.Is(err, store.ErrDeviceInUse) {
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "device id in use")
@@ -509,6 +538,9 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		o.internal(w, err)
 		return
+	}
+	if !known {
+		o.selfAddLimit.refund(o.clientAddr(r)) // it was the person's device
 	}
 	var gone [][]byte
 	for _, d := range old.Devices {
@@ -529,6 +561,58 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 		since = s
 	}
 	o.writeOwnProof(w, r.Context(), rec.Address, since)
+}
+
+// maxWaitingDevices is the most devices of a record that wait for their 24
+// hours while another is added. Whoever has the identity key can add
+// devices, and the owner has those 24 hours to see and revoke them: this
+// keeps them few. A person who sets up a phone again and again has four
+// tries a day, and any number once another device confirms them.
+const maxWaitingDevices = 4
+
+// waitingDevices returns how many devices of a record are neither active
+// nor revoked, and when the first of them becomes active.
+func waitingDevices(rec dearpost.AddressRecord, now time.Time) (n int, next time.Time) {
+	for _, d := range rec.Devices {
+		if rec.IsRevoked(d.DeviceID) || !notActive(d, now) {
+			continue
+		}
+		n++
+		if at := time.Unix(int64(min(d.ActiveFrom, 1<<62)), 0); next.IsZero() || at.Before(next) {
+			next = at
+		}
+	}
+	return n, next
+}
+
+// recordChange reports whether the next version of a record adds devices,
+// and whether it secures the address: it revokes a device that was not
+// revoked, or makes one active that was waiting.
+func recordChange(old, rec dearpost.AddressRecord, now time.Time) (adds, secures bool) {
+	for _, d := range rec.Devices {
+		if _, known := old.Device(d.DeviceID); !known {
+			adds = true
+		}
+	}
+	for _, d := range old.Devices {
+		if old.IsRevoked(d.DeviceID) {
+			continue
+		}
+		next, in := rec.Device(d.DeviceID)
+		if !in || rec.IsRevoked(d.DeviceID) || notActive(d, now) && !notActive(next, now) {
+			secures = true
+		}
+	}
+	return adds, secures
+}
+
+// recordError passes on the error of a record that does not verify, and
+// counts one that holds more than a record may (PROTOCOL.md 6.4).
+func (o *Office) recordError(err error) error {
+	if errors.Is(err, dearpost.ErrRecordTooLarge) {
+		o.metrics.hitLimit("record-size")
+	}
+	return err
 }
 
 // deviceNews is what the next version of a record tells the person's
@@ -615,6 +699,11 @@ func (o *Office) blockOp(w http.ResponseWriter, r *http.Request, block bool) {
 		if names, err = o.senderHashes(r.Context(), sender); err == nil {
 			err = o.store.Unblock(r.Context(), a.person, names...)
 		}
+	}
+	if errors.Is(err, store.ErrBlocksFull) {
+		o.metrics.hitLimit("blocks")
+		o.tooMany(w, dearpost.ErrCodeRateLimited, 24*time.Hour, "the address blocks as many senders as one may; unblock one first")
+		return
 	}
 	if err != nil {
 		o.internal(w, err)

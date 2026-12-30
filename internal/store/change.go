@@ -425,7 +425,7 @@ func (s *Store) ChangeAddress(ctx context.Context, c AddressChange, now time.Tim
 		if _, err := tx.ExecContext(ctx, `INSERT INTO record_history(address, version, record, stored) VALUES (?, ?, ?, ?)`, c.To, c.Version, c.Record, now.Unix()); err != nil {
 			return err
 		}
-		if err := s.ktRecordAdded(ctx, tx, c.To, c.Version, c.Record, now); err != nil {
+		if err := s.ktRecordAdded(ctx, tx, c.To, c.Version, c.Record, RecordChanged, now); err != nil {
 			return err
 		}
 		if err := w.moveMailbox(c.Address, c.To); err != nil {

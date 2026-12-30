@@ -5,6 +5,7 @@ What the data directory holds, what to back up and what never to back up, how up
 - [The data directory](#the-data-directory)
 - [Backups](#backups)
 - [What the limits keep](#what-the-limits-keep)
+- [The most one person stores](#the-most-one-person-stores)
 - [Upgrades](#upgrades)
 - [Going back to an older release](#going-back-to-an-older-release)
 - [Restoring](#restoring)
@@ -38,6 +39,19 @@ The limits of an account ([Limits](limits.md#what-a-person-has-and-when-more-com
 | `reg_hosted_addresses` | For each address on a hosted domain: which owner gave it out, when it was closed, and whether a change of it, once closed, did not count. | Until the address is deleted. When the owner deletes their own address, a random name takes its place here. |
 
 Backups hold these tables, so a restored office goes on counting.
+
+## The most one person stores
+
+Besides letters, which are in the envelope cache with its fixed size, the database of a person is bounded by the limits of an address ([Limits](limits.md#what-an-address-holds)):
+
+| What | With three devices | At most |
+|---|---|---|
+| The current record | 28 KB | 0.69 MB |
+| Its versions of the last 30 days | 28 KB for each change | 25 MB, and 1.4 MB for each rebind, one a week |
+| Prekeys, up to 200 for a device | 0.3 MB, as apps keep about 20 | 30 MB with 32 devices |
+| Blocks | 130 bytes each | 1.3 MB |
+
+So a person who tries takes about 57 MB and a rebind's 7 MB for as long as they go on, and an ordinary one less than 1 MB. An account has 3 addresses at a time, and 10 on domains it hosts.
 
 ## Backups
 

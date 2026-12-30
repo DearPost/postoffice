@@ -352,6 +352,7 @@ type Office struct {
 	registerLimit  *netLimiter
 	challengeLimit *netLimiter
 	rebindLimit    *netLimiter
+	selfAddLimit   *netLimiter                       // records from devices that no address knows
 	registering    inFlight                          // registrations in progress per network
 	jitter         func(time.Duration) time.Duration // random times of takeover checks
 	registerWrite  time.Duration                     // the most a registration may take to be stored (lateAgeMargin)
@@ -551,6 +552,7 @@ func New(cfg Config) (*Office, error) {
 		registerLimit:  newNetLimiter(float64(cfg.NetworkRegistrations), max(10, cfg.NetworkRegistrations/3), float64(4*cfg.NetworkRegistrations), max(30, cfg.NetworkRegistrations), 100_000),
 		challengeLimit: newNarrowLimiter(120, 30, 100_000),
 		rebindLimit:    newRebindLimit(),
+		selfAddLimit:   newNarrowLimiter(60, 30, 100_000),
 		registering:    inFlight{n: map[string]int{}},
 		jitter:         randomWithin,
 		registerWrite:  registerWriteTimeout,

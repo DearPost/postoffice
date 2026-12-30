@@ -367,7 +367,7 @@ type Office struct {
 	inNetwork inflight // unauthenticated body bytes per network
 	upCount   inflight // uploads in flight per sender, domain and network
 	upBytes   inflight // bytes reserved by uploads in flight per network
-	pickups   inflight // inbox pages and item downloads per device
+	pickups   inflight // inbox pages, item downloads and acknowledgements per device
 	requests  inflight // requests in flight per network
 
 	returnsDue chan struct{} // returns were queued

@@ -326,10 +326,20 @@ func (o *Office) handleAck(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, body, &req) {
 		return
 	}
+	queued := capKey{&o.pickups, "acks:" + string(a.deviceID), acksPerDevice}
+	if !takeAll(1, queued) {
+		o.metrics.hitLimit("acks")
+		retryAfter(w, busyRetry)
+		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "earlier acknowledgements are still being written")
+		return
+	}
+	defer giveAll(1, queued)
 	// Only items that wait for the device are affected.
-	o.metrics.acked.Add(int64(len(req.Acks)))
+	refs := ackRefs(a, req.Acks)
+	req, body = dearpost.AckRequest{}, nil
+	o.metrics.acked.Add(int64(len(refs)))
 	anchor(r)
-	if err := o.acks.write(r.Context(), ackRefs(a, req.Acks)); err != nil {
+	if err := o.acks.write(r.Context(), refs); err != nil {
 		o.internal(w, err)
 		return
 	}

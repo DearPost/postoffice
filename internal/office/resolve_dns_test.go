@@ -27,16 +27,48 @@ type fakeName struct {
 	silent bool // no answer at all
 }
 
-// udpDNS serves names over UDP on 127.0.0.1; a name not in the table
-// gets NXDOMAIN. It returns a resolver that asks only it, and gives up on
-// an unanswered query after 200 ms.
+// udpDNS serves names as serveDNS does, while the test runs. It returns a
+// resolver that asks only it, and gives up on an unanswered query after
+// 200 ms.
 func udpDNS(t *testing.T, names map[string]fakeName) *net.Resolver {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	server, stop, err := serveDNS(names)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pc.Close() })
+	t.Cleanup(stop)
+	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		c, err := d.DialContext(ctx, "udp", server)
+		if err != nil {
+			return nil, err
+		}
+		return shortConn{c.(*net.UDPConn)}, nil
+	}}
+}
+
+// noNames is a resolver for which no name exists. The tests of this
+// package use it in place of the machine's own (TestMain): they need the
+// answer that a domain has no post office, which a machine without a
+// network does not give.
+func noNames() (*net.Resolver, error) {
+	server, _, err := serveDNS(nil)
+	if err != nil {
+		return nil, err
+	}
+	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "udp", server)
+	}}, nil
+}
+
+// serveDNS serves names over UDP on 127.0.0.1 until stop is called; a
+// name not in the table gets NXDOMAIN.
+func serveDNS(names map[string]fakeName) (server string, stop func(), err error) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
 	go func() {
 		buf := make([]byte, 1500)
 		for {
@@ -80,15 +112,7 @@ func udpDNS(t *testing.T, names map[string]fakeName) *net.Resolver {
 			pc.WriteTo(msg, addr)
 		}
 	}()
-	server := pc.LocalAddr().String()
-	return &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		var d net.Dialer
-		c, err := d.DialContext(ctx, "udp", server)
-		if err != nil {
-			return nil, err
-		}
-		return shortConn{c.(*net.UDPConn)}, nil
-	}}
+	return pc.LocalAddr().String(), func() { pc.Close() }, nil
 }
 
 // shortConn waits at most 200 ms for an answer.

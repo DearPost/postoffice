@@ -326,6 +326,11 @@ func (o *Office) handleAck(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, body, &req) {
 		return
 	}
+	if len(req.Acks) > maxRequestAcks {
+		o.metrics.hitLimit("acks")
+		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "at most 1000 acknowledgements in one request")
+		return
+	}
 	// Only items that wait for the device are affected.
 	o.metrics.acked.Add(int64(len(req.Acks)))
 	anchor(r)

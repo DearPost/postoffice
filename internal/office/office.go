@@ -330,6 +330,7 @@ type Office struct {
 
 	otherOffices *officeNames // for the limits people here are held to there
 
+	signerRate     *limiter // all signed requests of a device or an identity key (signers.go)
 	replaceLimit   *limiter // prekey stock replaces per device
 	sendLimit      *limiter
 	lookupLimit    *limiter
@@ -506,6 +507,7 @@ func New(cfg Config) (*Office, error) {
 		om:           om,
 		otherOffices: newOfficeNames(),
 		// Limits are far above what a person does; they stop scripts.
+		signerRate:  newLimiter(signerPerHour, signerBurst),
 		sendLimit:   newLimiter(sendPerHour, sendBurst),
 		lookupLimit: newLimiter(300, 100),
 		fedLimit:    newOfficeRate(20000, 2000),

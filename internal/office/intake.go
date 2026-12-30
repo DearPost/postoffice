@@ -466,12 +466,23 @@ func (o *Office) officeHead(w http.ResponseWriter, r *http.Request) (*dearpost.P
 		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
 		return nil, "", false
 	}
-	if ok, wait := o.fedLimit.allow(domain, now); !ok {
-		retryAfter(w, wait)
-		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
+	// A domain that has not proved itself yet pays once it has
+	// (readOfficeBody): anyone can name it.
+	if p.BodyHashed() && !o.countOffice(w, domain) {
 		return nil, "", false
 	}
 	return p, domain, true
+}
+
+// countOffice counts a request of another post office that proved itself
+// against the rate of its domain, and answers it when that is spent.
+func (o *Office) countOffice(w http.ResponseWriter, domain string) bool {
+	ok, wait := o.fedLimit.allow(domain, o.cfg.Now())
+	if !ok {
+		o.metrics.hitLimit("office-rate")
+		o.tooMany(w, dearpost.ErrCodeRateLimited, wait, "")
+	}
+	return ok
 }
 
 // readOffice authenticates a request signed by another post office and
@@ -506,16 +517,20 @@ func (o *Office) readOfficeBody(w http.ResponseWriter, r *http.Request, p *dearp
 		return "", nil, false
 	}
 	domain, ok := o.verifyOfficeOrFail(w, r, p)
-	if !ok {
+	if !ok || !o.countOffice(w, domain) {
 		return "", nil, false
 	}
 	return domain, body, true
 }
 
 func (o *Office) authFailed(w http.ResponseWriter, err error) {
+	var later *errLater
 	switch {
 	case errors.Is(err, errUnauthorized):
 		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
+	case errors.As(err, &later):
+		o.metrics.hitLimit(later.name)
+		o.tooMany(w, dearpost.ErrCodeRateLimited, later.wait, "too many requests; try again later")
 	case errors.Is(err, store.ErrPinsBusy):
 		// Many post offices seen for the first time at once: their keys
 		// are pinned in a moment.

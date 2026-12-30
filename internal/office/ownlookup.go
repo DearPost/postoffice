@@ -88,7 +88,7 @@ func (o *Office) handleOwnLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		o.internal(w, err)
+		o.authFailed(w, err)
 		return
 	}
 	if ok, wait := o.ownLookups.allow(keyedName(o.sec.memory, "own-lookup", address), now); !ok {
@@ -141,10 +141,9 @@ func (o *Office) authIdentity(ctx context.Context, p *dearpost.ParsedRequestAuth
 	if p.Verify(key) != nil || !found {
 		return rec, errUnauthorized
 	}
-	if !o.nonces.use("identity:"+keyedName(o.sec.memory, "identity", address), p.Nonce, now, 2*dearpost.MaxClockSkew) {
-		return rec, errUnauthorized
-	}
-	return rec, nil
+	// Checked after the signature only, unlike a device: a refusal before
+	// it would tell a stranger that the address exists.
+	return rec, o.signerProved("identity:"+keyedName(o.sec.memory, "identity", address), p.Nonce, now)
 }
 
 // ownerKey is the identity key that signs for an address: the one of its
@@ -179,7 +178,7 @@ func (o *Office) handleOwnCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		o.internal(w, err)
+		o.authFailed(w, err)
 		return
 	}
 	if o.answeredLeft(w, r.Context(), cur.Address, 0) {

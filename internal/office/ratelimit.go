@@ -1,8 +1,11 @@
 package office
 
 import (
+	"crypto/sha256"
 	"sync"
 	"time"
+
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 // limiter is an in-memory token bucket per key. Keys are device ids, domains
@@ -111,31 +114,90 @@ func (l *limiter) drop(key string) {
 }
 
 // nonceCache rejects replayed request nonces within the clock-skew window.
+//
+// It keeps 16 bytes of a hash per nonce, in two generations: every ttl the
+// older one is dropped whole, so a nonce is remembered for at least ttl and
+// at most twice that. None is ever dropped early to make room: then a
+// request could be repeated. Instead a signer waits (room) when the cache
+// is full, one that has many nonces in it before the others.
 type nonceCache struct {
-	mu   sync.Mutex
-	seen map[string]time.Time
+	mu       sync.Mutex
+	seed     []byte
+	max      int
+	ttl      time.Duration
+	cur, old nonces
+	rotated  time.Time
 }
 
-func newNonceCache() *nonceCache { return &nonceCache{seen: map[string]time.Time{}} }
+type nonces struct {
+	seen map[[16]byte]struct{}
+	of   map[string]int // how many of a signer
+}
 
-// use records a nonce and reports false if it was seen before.
-func (n *nonceCache) use(signer string, nonce []byte, now time.Time, ttl time.Duration) bool {
+func newNonces() nonces { return nonces{map[[16]byte]struct{}{}, map[string]int{}} }
+
+const (
+	nonceTTL = 2 * dearpost.MaxClockSkew
+	// maxNonces is how many nonces are kept: 870 requests a second for as
+	// long as they are remembered (20 minutes), in about 50 MB. While
+	// three quarters are taken, a signer that has manyNonces waits.
+	maxNonces  = 1 << 20
+	manyNonces = 500
+)
+
+func newNonceCache() *nonceCache {
+	return &nonceCache{seed: dearpost.RandomBytes(32), max: maxNonces, ttl: nonceTTL, cur: newNonces(), old: newNonces()}
+}
+
+// room reports whether a request of signer may be checked: whether its
+// nonce would find a place. If not, it returns when one frees. It is asked
+// before the signature is checked, so requests at once may pass the bounds
+// by as many as are in flight.
+func (n *nonceCache) room(signer string, now time.Time) (bool, time.Duration) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	k := signer + "\x00" + string(nonce)
-	if exp, ok := n.seen[k]; ok && exp.After(now) {
+	n.rotate(now)
+	total := len(n.cur.seen) + len(n.old.seen)
+	if total < n.max && (total < n.max/4*3 || n.cur.of[signer]+n.old.of[signer] < manyNonces) {
+		return true, 0
+	}
+	return false, max(time.Second, n.rotated.Add(n.ttl).Sub(now))
+}
+
+// use records a nonce and reports false if it was seen before.
+func (n *nonceCache) use(signer string, nonce []byte, now time.Time) bool {
+	h := sha256.New()
+	h.Write(n.seed)
+	h.Write([]byte(signer))
+	h.Write([]byte{0})
+	h.Write(nonce)
+	k := [16]byte(h.Sum(nil))
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.rotate(now)
+	if _, ok := n.cur.seen[k]; ok {
 		return false
 	}
-	n.seen[k] = now.Add(ttl)
+	if _, ok := n.old.seen[k]; ok {
+		return false
+	}
+	n.cur.seen[k] = struct{}{}
+	n.cur.of[signer]++
 	return true
+}
+
+// rotate drops the nonces that are older than ttl. The caller holds n.mu.
+func (n *nonceCache) rotate(now time.Time) {
+	switch age := now.Sub(n.rotated); {
+	case age >= 2*n.ttl: // also the first call
+		n.cur, n.old, n.rotated = newNonces(), newNonces(), now
+	case age >= n.ttl:
+		n.cur, n.old, n.rotated = newNonces(), n.cur, now
+	}
 }
 
 func (n *nonceCache) cleanup(now time.Time) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for k, exp := range n.seen {
-		if !exp.After(now) {
-			delete(n.seen, k)
-		}
-	}
+	n.rotate(now)
 }

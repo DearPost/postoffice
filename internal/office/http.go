@@ -544,11 +544,14 @@ func (o *Office) verifyDevice(ctx context.Context, p *dearpost.ParsedRequestAuth
 	if err != nil {
 		return nil, err
 	}
+	if err := o.signerBlocked(p.Signer, o.cfg.Now()); err != nil {
+		return nil, err
+	}
 	if err := p.Verify(a.cert.DeviceKey); err != nil {
 		return nil, errUnauthorized
 	}
-	if !o.nonces.use(p.Signer, p.Nonce, o.cfg.Now(), 2*dearpost.MaxClockSkew) {
-		return nil, errUnauthorized
+	if err := o.signerProved(p.Signer, p.Nonce, o.cfg.Now()); err != nil {
+		return nil, err
 	}
 	if a.closed, err = o.addressClosed(ctx, a.address); err != nil {
 		return nil, err
@@ -723,6 +726,15 @@ func (o *Office) verifyOffice(ctx context.Context, p *dearpost.ParsedRequestAuth
 	if err != nil {
 		return "", err
 	}
+	// The caller counts the request against the rate of the domain once it
+	// is proved. One past it is refused before the work, like one of a
+	// device (signerBlocked).
+	if ok, wait := o.fedLimit.peek(domain, now); !ok {
+		return "", &errLater{"office-rate", wait}
+	}
+	if err := o.nonceRoom("office:"+domain, now); err != nil {
+		return "", err
+	}
 	d, err := o.resolver.Descriptor(ctx, domain)
 	if err != nil {
 		return "", errUnauthorized
@@ -745,7 +757,7 @@ func (o *Office) verifyOffice(ctx context.Context, p *dearpost.ParsedRequestAuth
 	if !ok {
 		return "", errKeyWaits // the key changed while the request was checked
 	}
-	if !o.nonces.use("office:"+domain, p.Nonce, now, 2*dearpost.MaxClockSkew) {
+	if !o.nonces.use("office:"+domain, p.Nonce, now) {
 		return "", errUnauthorized
 	}
 	return domain, nil
@@ -772,12 +784,7 @@ func (o *Office) requireOffice(w http.ResponseWriter, r *http.Request) (string, 
 			return "", false
 		}
 	}
-	if ok, wait := o.fedLimit.allow(domain, o.cfg.Now()); !ok {
-		retryAfter(w, wait)
-		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
-		return "", false
-	}
-	return domain, true
+	return domain, o.countOffice(w, domain)
 }
 
 func pathAddress(w http.ResponseWriter, r *http.Request) (string, bool) {

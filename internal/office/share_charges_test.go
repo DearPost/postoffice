@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -154,7 +155,7 @@ func TestLettersAtOnceTakeTheRoomAlike(t *testing.T) {
 		{"sender abroad", "a.test", strings.Repeat("y", 15<<10), uploadsPerSender, false, 8},
 		{"reused ids", "b.test", strings.Repeat("q", 1500), uploadsPerSender, true, 8},
 	}
-	run := func(m mode, block bool) int {
+	run := func(t *testing.T, m mode, block bool) int {
 		w := newWorld(t, 4<<20, "a.test", "b.test")
 		o := w.offices["b.test"]
 		s := w.user("sender@" + m.home)
@@ -184,10 +185,14 @@ func TestLettersAtOnceTakeTheRoomAlike(t *testing.T) {
 	}
 	for _, m := range modes {
 		for round := 0; round < m.rounds; round++ {
-			b, c := run(m, true), run(m, false)
-			if b != c || c == 0 {
-				t.Errorf("%s, round %d: %d letters at once at the edge of the share: blocker took %d, control %d", m.name, round, m.n, b, c)
-			}
+			// A test of its own, whose post offices are gone after it: all
+			// of them together would take 18 GB of the disk.
+			t.Run(fmt.Sprintf("%s, round %d", m.name, round), func(t *testing.T) {
+				b, c := run(t, m, true), run(t, m, false)
+				if b != c || c == 0 {
+					t.Errorf("%d letters at once at the edge of the share: blocker took %d, control %d", m.n, b, c)
+				}
+			})
 		}
 	}
 }

@@ -230,6 +230,7 @@ func TestFederatedReturnsApartFromCache(t *testing.T) {
 		t.Fatalf("return into a full cache: %v", err)
 	}
 	q := a.returnQuota("b.test")
+	a.returnLimit = newLimiter(1, 1<<30) // the cap per person has its own test
 	for i := int64(1); i < q.DomainItems; i++ {
 		rn.EnvelopeID = dearpost.RandomBytes(dearpost.EnvelopeIDSize)
 		if err := a.deliverReturn(ctx, "alice@a.test", rn, "b.test"); err != nil {
@@ -243,6 +244,50 @@ func TestFederatedReturnsApartFromCache(t *testing.T) {
 	}
 	if err := a.deliverReturn(ctx, "alice@a.test", rn, "c.test"); err != nil {
 		t.Fatalf("another office: %v", err)
+	}
+}
+
+// One other post office leaves a person returnsPerPerson notices at once.
+// It is answered as before for further ones, which are dropped, and other
+// people and other post offices are not touched by it.
+func TestReturnsPerPersonAreCapped(t *testing.T) {
+	w := newWorld(t, 64<<20, "a.test")
+	ctx := context.Background()
+	w.user("alice@a.test")
+	w.user("anna@a.test")
+	a := w.offices["a.test"]
+	db := side(t, a)
+	kept := func(to string) (n int) {
+		if err := db.QueryRow(`SELECT COUNT(*) FROM items WHERE kind = 'return' AND address = ?`, to).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	leave := func(to, from string, n int) {
+		t.Helper()
+		for range n {
+			rn := dearpost.ReturnNotice{EnvelopeID: dearpost.RandomBytes(dearpost.EnvelopeIDSize), Reason: dearpost.ReturnExpired}
+			if err := a.deliverReturn(ctx, to, rn, from); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	leave("alice@a.test", "b.test", returnsPerPerson+20)
+	if n := kept("alice@a.test"); n != returnsPerPerson {
+		t.Fatalf("%d notices kept", n)
+	}
+	if n := a.metrics.limits["returns"]; n != 20 {
+		t.Fatalf("%d drops counted", n)
+	}
+	leave("anna@a.test", "b.test", 1)
+	leave("alice@a.test", "c.test", 1)
+	if n, m := kept("anna@a.test"), kept("alice@a.test"); n != 1 || m != returnsPerPerson+1 {
+		t.Fatalf("%d for another person, %d with one of another post office", n, m)
+	}
+	w.clk.Advance(24 * time.Hour)
+	leave("alice@a.test", "b.test", 1)
+	if n := kept("alice@a.test"); n != returnsPerPerson+2 {
+		t.Fatalf("%d notices a day later", n)
 	}
 }
 

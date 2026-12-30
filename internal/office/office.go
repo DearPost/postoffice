@@ -335,6 +335,7 @@ type Office struct {
 	lookupLimit    *limiter
 	fedLimit       *limiter
 	domainLimit    *limiter
+	returnLimit    *limiter // return notices, per other post office and person (cache.go)
 	changeLimit    *limiter // changes, moves and deletions of an address, per device (change.go)
 	registerLimit  *netLimiter
 	challengeLimit *netLimiter
@@ -511,6 +512,7 @@ func New(cfg Config) (*Office, error) {
 		fedLimit:    newLimiter(20000, 2000),
 		domainLimit: newLimiter(30, 10),
 		changeLimit: newLimiter(changesPerHour, changesBurst),
+		returnLimit: newLimiter(returnsPerPerson/dearpost.ReturnNoticeTTL.Hours(), returnsPerPerson),
 		// Per network: many people share one IPv4 address behind carrier
 		// NAT, so the narrow limit leaves room for them. Rebinds have a
 		// budget of their own, so a flood of registrations from the same

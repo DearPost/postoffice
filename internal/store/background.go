@@ -84,7 +84,14 @@ func (s *Store) initJobs() {
 		if head == 0 || !s.guard.safe(uint64(head-1)) {
 			return nil
 		}
-		return s.wtx(ctx, func(w *wtx) error { return w.releaseLimbo() })
+		// The commit that freed them is flushed for those who wait for
+		// it anyway. The release itself needs no flush: the free index
+		// is made anew at every start.
+		if err := s.wal.settled(); err != nil {
+			return err
+		}
+		_, err := s.write(ctx, true, func(w *wtx) error { return w.releaseLimbo() })
+		return err
 	}
 	s.guard.idle = func() {
 		if s.limboHead.Load() != 0 {

@@ -496,7 +496,8 @@ func (s *Store) markDelivered(ctx context.Context, hash []byte, expires time.Tim
 // otherwise: the last keep are kept for claims that ClaimPrekey serves.
 func (s *Store) ClaimPrekeyKeeping(ctx context.Context, deviceID []byte, keep int, now time.Time) ([]byte, error) {
 	var data []byte
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.sharedTx(ctx, func(w *wtx) error {
+		tx := w.tx
 		var n int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM prekeys WHERE device_id = ? AND kind = 'one-time'`, deviceID).Scan(&n); err != nil {
 			return err

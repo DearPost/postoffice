@@ -40,9 +40,10 @@ var (
 	// ErrTooLarge means an item can never fit: it is larger than the
 	// whole cache or than the share its sender may hold.
 	ErrTooLarge = errors.New("store: item larger than the cache allows")
-	// ErrAreaBroken means a write to the cache area could not be made
-	// durable; the post office must restart before it stores envelopes.
-	ErrAreaBroken = errors.New("store: cache area broken, restart required")
+	// ErrAreaBroken means a write to the cache area or to the log of the
+	// database could not be made durable; the post office must restart
+	// before it stores envelopes, and in the second case anything.
+	ErrAreaBroken = errors.New("store: cannot store safely, restart required")
 )
 
 // Store is the SQLite-backed state of a post office.
@@ -85,6 +86,7 @@ type Store struct {
 
 	kt    ktState       // key transparency, kt.go
 	known *knownDevices // devices in memory, known.go
+	wal   *walSync      // the flush commits share, flush.go
 }
 
 // Options configures a store.
@@ -224,11 +226,11 @@ func Open(path string, opts ...Options) (*Store, error) {
 	a.chunkDelay = opt.ChunkDelay
 	// Durable commits (an accepted envelope survives power loss), deleted
 	// rows overwritten, the WAL kept small.
-	known := newKnownDevices()
+	known, wal := newKnownDevices(), newWALSync(path, opt.NoFullFsync)
 	db := sql.OpenDB(newWriterConnector("file:"+path+"?_txlock=immediate"+
 		"&_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)"+
 		"&_pragma=synchronous(FULL)&_pragma=secure_delete(1)&_pragma=journal_size_limit(67108864)"+
-		fullFsyncPragmas(opt.NoFullFsync), known.rowChanged))
+		fullFsyncPragmas(opt.NoFullFsync), known.rowChanged, wal.rowChanged))
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
@@ -254,7 +256,7 @@ func Open(path string, opts ...Options) (*Store, error) {
 	}
 	rdb.SetMaxOpenConns(opt.ReadConns)
 	rdb.SetMaxIdleConns(opt.ReadConns)
-	s := &Store{db: db, rdb: rdb, lock: lock, opt: opt, now: opt.Now, area: a, known: known}
+	s := &Store{db: db, rdb: rdb, lock: lock, opt: opt, now: opt.Now, area: a, known: known, wal: wal}
 	s.res.init()
 	s.pins = map[string]pendingPin{}
 	s.lost = map[int64]struct{}{}
@@ -280,6 +282,7 @@ func (s *Store) closeDB() {
 	closeAll(s.rs.defs())
 	s.rdb.Close()
 	s.db.Close()
+	s.wal.close()
 	if s.area != nil {
 		s.area.close()
 	}
@@ -295,7 +298,14 @@ func (s *Store) Close() error {
 	lerr := s.flushLost(ctx)
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
+	if err := s.wal.settled(); err != nil {
+		// Closing the database would copy the log into it, and the log
+		// may not read back as it was written. The next start checks it
+		// first. The process ends now, and closes the files.
+		return errors.Join(perr, lerr, err, s.area.close(), s.lock.Close())
+	}
 	_, cerr := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	s.wal.close()
 	closeAll(s.ws.defs())
 	closeAll(s.rs.defs())
 	return errors.Join(perr, lerr, cerr, s.rdb.Close(), s.db.Close(), s.area.close(), s.lock.Close())
@@ -350,6 +360,9 @@ const vacuumPages = 2048
 func (s *Store) Vacuum(ctx context.Context) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
+	if err := s.begin(ctx, false); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, vacuumPages))
 	return err
 }
@@ -595,7 +608,8 @@ func addPrekeysTx(ctx context.Context, tx *sql.Tx, keys []Prekey, maxOneTime int
 // deleted at once, or the newest unexpired last-resort prekey.
 func (s *Store) ClaimPrekey(ctx context.Context, deviceID []byte, now time.Time) ([]byte, error) {
 	var data []byte
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.sharedTx(ctx, func(w *wtx) error {
+		tx := w.tx
 		var id uint64
 		err := tx.QueryRowContext(ctx, `SELECT prekey_id, data FROM prekeys WHERE device_id = ? AND kind = 'one-time' ORDER BY prekey_id LIMIT 1`, deviceID).Scan(&id, &data)
 		if err == nil {

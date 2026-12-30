@@ -50,9 +50,14 @@ func prekeyStatusTx(ctx context.Context, q rowQuerier, deviceID []byte) (PrekeyS
 	return st, err
 }
 
-// PrekeyStatus returns the stock status of a device.
+// PrekeyStatus returns the stock status of a device. The device deletes
+// the prekeys that it says are gone, in time, so they must be.
 func (s *Store) PrekeyStatus(ctx context.Context, deviceID []byte) (PrekeyStatus, error) {
-	return prekeyStatusTx(ctx, s.rdb, deviceID)
+	st, err := prekeyStatusTx(ctx, s.rdb, deviceID)
+	if err == nil {
+		err = s.wal.settled()
+	}
+	return st, err
 }
 
 func raiseNextIDTx(ctx context.Context, tx *sql.Tx, deviceID []byte, next uint64) error {
@@ -127,8 +132,12 @@ func insertPrekeysTx(ctx context.Context, tx *sql.Tx, keys []Prekey) error {
 // stock status read in the same transaction. With no prekeys it only
 // returns the status.
 func (s *Store) UploadPrekeys(ctx context.Context, deviceID []byte, keys []Prekey, maxOneTime int) (PrekeyStatus, error) {
+	if len(keys) == 0 {
+		return s.PrekeyStatus(ctx, deviceID)
+	}
 	var st PrekeyStatus
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.sharedTx(ctx, func(w *wtx) error {
+		tx := w.tx
 		for _, k := range keys {
 			if !bytes.Equal(k.DeviceID, deviceID) {
 				return errors.New("store: prekey of another device")
@@ -161,17 +170,19 @@ func (s *Store) DeleteOneTimePrekeys(ctx context.Context) (int64, error) {
 // RepeatedReplace reports whether bodyHash is the hash of the last stock
 // replace applied for the device, and then its current status.
 func (s *Store) RepeatedReplace(ctx context.Context, deviceID, bodyHash []byte) (PrekeyStatus, bool, error) {
-	var st PrekeyStatus
-	var repeat bool
-	err := s.tx(ctx, func(tx *sql.Tx) error {
-		var err error
-		if repeat, err = lastReplaceIs(ctx, tx, deviceID, bodyHash); err != nil || !repeat {
-			return err
-		}
-		st, err = prekeyStatusTx(ctx, tx, deviceID)
-		return err
-	})
-	return st, repeat, err
+	tx, err := s.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return PrekeyStatus{}, false, err
+	}
+	defer tx.Rollback()
+	if repeat, err := lastReplaceIs(ctx, tx, deviceID, bodyHash); err != nil || !repeat {
+		return PrekeyStatus{}, false, err
+	}
+	st, err := prekeyStatusTx(ctx, tx, deviceID)
+	if err == nil {
+		err = s.wal.settled()
+	}
+	return st, err == nil, err
 }
 
 func lastReplaceIs(ctx context.Context, tx *sql.Tx, deviceID, bodyHash []byte) (bool, error) {
@@ -189,7 +200,8 @@ func lastReplaceIs(ctx context.Context, tx *sql.Tx, deviceID, bodyHash []byte) (
 // changed. A replace whose bodyHash is that of the last one applied changes
 // nothing and reports repeat. It returns the status after the change.
 func (s *Store) ReplacePrekeys(ctx context.Context, deviceID, bodyHash []byte, keys []Prekey, maxOneTime int) (st PrekeyStatus, repeat bool, err error) {
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.sharedTx(ctx, func(w *wtx) error {
+		tx := w.tx
 		if repeat, err = lastReplaceIs(ctx, tx, deviceID, bodyHash); err != nil {
 			return err
 		}

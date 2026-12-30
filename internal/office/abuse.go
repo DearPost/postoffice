@@ -119,19 +119,33 @@ const (
 	// together, and each requesting post office and each local writer only
 	// its own share of that. Past that, claims get the last-resort prekey:
 	// letters still go out, and nobody can empty the stock.
+	//
+	// The hourly rates are low for a stock of 10. Whoever spends the part
+	// for strangers sees when it is full again, so that the device was
+	// online (section 14), and that part is only 5: a post office gets it
+	// about once in 5 hours. No post office can take it all at once either.
+	//
+	// A device silent for weeks has no valid last-resort prekey left. Then
+	// other claims get one-time prekeys, within the same limits, down to
+	// silentReserve: only a letter that waits brings such a device back
+	// (its app may be closed, which no silent push opens), and a first
+	// letter could never be written to it. The last silentReserve stay for
+	// people the owner wrote to, whom strangers must not lock out.
 	historyReserve     = 5
+	silentReserve      = 2
 	historyPerHour     = 10
 	historyBurst       = 20
-	strangerPerHour    = 6
+	strangerPerHour    = 3
 	strangerBurst      = 12
-	domainSharePerHour = 2
+	domainSharePerHour = 1
 	domainShareBurst   = 4
 	writerSharePerHour = 1
 	writerShareBurst   = 2
 	// lowPrekeys is the stock of one-time prekeys below which a device is
 	// asked to upload more: above historyReserve, which strangers never
-	// take, so that their claims too lead to a refill.
-	lowPrekeys = historyReserve + 5
+	// take, so that their claims too lead to a refill, and well below the
+	// 10 a device keeps, so that not every letter does.
+	lowPrekeys = dearpost.LowOneTimeStock
 )
 
 // abuse holds the in-memory state of section 13.
@@ -156,7 +170,7 @@ type abuse struct {
 	floorMisses    *leakyCounts     // per remote domain: misses of writers below the floor once domainMisses is spent
 	domainHits     *decayingCounts  // per remote domain: distinct existing addresses looked up
 	hitSeen        *seenSet         // (remote domain, address) looked up today
-	pushLow        *limiter         // per device: push wake for low prekey stock
+	pushLow        *limiter         // per device: push signals for a low stock, which share its push window with letters'
 }
 
 func newAbuse() *abuse {

@@ -615,7 +615,7 @@ func TestDeviceClaimShares(t *testing.T) {
 			fedClaim(t, w.offices[d], d, "x"+strconv.Itoa(i)+"x@"+d, "bob@b.test", nil)
 		}
 	}
-	w.clk.Advance(2 * time.Hour)
+	w.clk.Advance(domainShareBurst / domainSharePerHour * time.Hour) // their shares are whole again
 	for _, d := range []string{"c.test", "d.test"} {
 		for i := 0; i < domainShareBurst; i++ {
 			fedClaim(t, w.offices[d], d, "y"+strconv.Itoa(i)+"y@"+d, "bob@b.test", nil)
@@ -650,6 +650,99 @@ func TestDeviceClaimShares(t *testing.T) {
 }
 
 // A local writer has its own share of a device too.
+// A device silent for weeks has no valid last-resort prekey: a stranger,
+// such as a friend who answers an invitation, can still write to it, from
+// what is otherwise kept for people its owner wrote to. Strangers stay
+// within their limits, and never take the last silentReserve.
+func TestSilentDeviceCanBeWrittenTo(t *testing.T) {
+	w := newWorld(t, 1<<30, "a.test", "b.test", "c.test", "d.test", "e.test")
+	ctx := context.Background()
+	bob := w.user("bob@b.test") // a stock of 10, as it stays
+	friend, stranger := w.user("friend@e.test"), w.user("stranger@d.test")
+	if _, err := bob.Send(ctx, "friend@e.test", "hello", client.SendOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	letters, items := inboxLetters(t, friend)
+	fromBob := heldFrom(friend, letters, items, "bob@b.test")
+	w.clk.Advance(21 * 24 * time.Hour)
+	b := w.offices["b.test"]
+	if _, err := b.store.LastResortPrekey(ctx, bob.Device.ID, w.clk.Now()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the last-resort prekey is still valid: %v", err)
+	}
+	stock := func() int {
+		n, _ := b.store.OneTimeCount(ctx, bob.Device.ID)
+		return n
+	}
+	claim := func(from string, i int) string {
+		body := dearpost.MustMarshal(dearpost.ClaimRequest{From: "w" + strconv.Itoa(i) + "x@" + from})
+		resp, data, err := w.offices[from].fed.do(ctx, "b.test", http.MethodPost, "/v0/federation/address/bob@b.test/prekeys", from, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode == http.StatusOK {
+			var pb dearpost.PrekeyBundle
+			if err := dearpost.Unmarshal(data, &pb); err != nil || len(pb.Prekeys) != 1 {
+				t.Fatalf("bundle %+v %v", pb, err)
+			}
+			return pb.Prekeys[0].Kind
+		}
+		var er dearpost.ErrorResponse
+		dearpost.Unmarshal(data, &er)
+		if resp.Header.Get("Retry-After") == "" {
+			t.Fatalf("%d without Retry-After", resp.StatusCode)
+		}
+		return er.Error
+	}
+	// One post office gets its share of them, and no more.
+	for i := range domainShareBurst + 2 {
+		want := dearpost.PrekeyOneTime
+		if i >= domainShareBurst {
+			want = dearpost.ErrCodeNoPrekeys
+		}
+		if k := claim("a.test", i); k != want {
+			t.Fatalf("claim %d of one post office: %s, want %s", i, k, want)
+		}
+	}
+	for i := 0; stock() > historyReserve-1; i++ {
+		claim("c.test", i)
+	}
+	// The stock is in the reserve. A letter from a stranger still goes out
+	// and waits for Bob.
+	if _, err := stranger.Send(ctx, "bob@b.test", "I got your invitation.", client.SendOptions{}); err != nil {
+		t.Fatalf("a stranger cannot write to a silent device: %v", err)
+	}
+	for i := 10; i < 10+strangerBurst; i++ {
+		claim("c.test", i)
+		claim("d.test", i)
+	}
+	if n := stock(); n != silentReserve {
+		t.Fatalf("strangers left %d one-time prekeys, want %d", n, silentReserve)
+	}
+	if k := claim("e.test", 0); k != dearpost.ErrCodeNoPrekeys {
+		t.Fatalf("a stranger got %s from the last ones", k)
+	}
+	// They are for the people Bob wrote to.
+	if k := fedClaim(t, w.offices["e.test"], "e.test", "friend@e.test", "bob@b.test", fromBob); k != dearpost.PrekeyOneTime {
+		t.Fatalf("a friend got %s", k)
+	}
+	// Bob comes back, reads the letter and has a last-resort prekey again,
+	// and strangers stop at the usual reserve.
+	if l := openAll(t, bob); len(l) != 1 || l[0].Letter.Body != "I got your invitation." {
+		t.Fatalf("bob got %+v", l)
+	}
+	if _, err := bob.ReplacePrekeys(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	w.clk.Advance(domainShareBurst / domainSharePerHour * time.Hour)
+	for i := range domainShareBurst {
+		claim("a.test", 100+i)
+		claim("c.test", 100+i)
+	}
+	if n := stock(); n != historyReserve {
+		t.Fatalf("stock %d, want the reserve %d", n, historyReserve)
+	}
+}
+
 func TestLocalWriterClaimShare(t *testing.T) {
 	w := newWorld(t, 1<<30, "a.test")
 	ctx := context.Background()

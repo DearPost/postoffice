@@ -129,10 +129,7 @@ func TestHandOverADomain(t *testing.T) {
 	if err := owner.HandOverDomain(ctx, testHostedName, "carol@"+testHostedName); err != nil {
 		t.Fatal(err)
 	}
-	if got := domainAlertsOf(t, owner); len(got) != 0 { // it has its answer
-		t.Fatalf("the device that asked hears %+v", got)
-	}
-	for i, c := range []*client.Client{mac, carol, carolMac} {
+	for i, c := range []*client.Client{owner, mac, carol, carolMac} {
 		got := domainAlertsOf(t, c)
 		if len(got) != 1 || got[0].Event != dearpost.DomainEventHandedOver || got[0].Domain != testHostedName || got[0].To != "carol@"+testHostedName || got[0].At != uint64(w.clk.Now().Unix()) {
 			t.Fatalf("device %d hears %+v", i, got)

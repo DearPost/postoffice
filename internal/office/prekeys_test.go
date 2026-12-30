@@ -455,9 +455,9 @@ func TestPrekeyLastResortNeverLapses(t *testing.T) {
 	}
 }
 
-// TestPrekeyPruneWaitsForAGoodClock: a device clock far ahead deletes no
-// private part; the post office refuses its requests until it is right.
-func TestPrekeyPruneWaitsForAGoodClock(t *testing.T) {
+// TestPrekeyPruneGoesByTheOfficesClock: a device clock far ahead deletes no
+// private part early; the upkeep goes by the post office's time.
+func TestPrekeyPruneGoesByTheOfficesClock(t *testing.T) {
 	w := newWorld(t, 1<<30, "b.test")
 	ctx := context.Background()
 	bob := w.user("bob@b.test")
@@ -478,8 +478,8 @@ func TestPrekeyPruneWaitsForAGoodClock(t *testing.T) {
 		}
 	}
 	bob.Now = func() time.Time { return w.clk.Now().Add(30 * 24 * time.Hour) }
-	if err := bob.MaintainPrekeys(ctx, 10, 5); err == nil {
-		t.Fatal("a clock 30 days ahead passed the request check")
+	if err := bob.MaintainPrekeys(ctx, 10, 5); err != nil {
+		t.Fatal(err)
 	}
 	kept(true)
 	bob.Now = w.clk.Now

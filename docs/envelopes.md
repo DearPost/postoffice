@@ -24,8 +24,11 @@ Every envelope is written to a cache of fixed size, reserved on disk at start, a
 | One sender address | 1/20, in any 7 days | `-sender-share` |
 | One other post office, with all its subdomains | 1/4, in any 7 days | `-domain-share` |
 | All other post offices together | 3/4, held | `-remote-share` |
+| All old email together | as one other post office, for the 3 days it is kept | `-domain-share` |
 
 A letter counts against the shares until its 7 days have passed, picked up or not, so that no answer shows when a recipient picks up or whom they block.
+
+How old email divides its share among addresses and senders is on [Limits](limits.md#old-email).
 
 - A full share answers `503` with a `Retry-After` at the end of its oldest letters' 7 days.
 - A full cache answers `503` with a `Retry-After` at the next full hour, when the space letters left during the hour before counts as free again.

@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net"
 	"net/mail"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -69,13 +69,36 @@ func frontQueueIDs(h smtpd.Header) []string {
 	return ids
 }
 
+// frontClient returns the client the front server took the message from:
+// the first in its Received fields that is not the front server itself
+// (frontQueueIDs). Its policy check counts a message for that client only
+// at the end of data, and does not ask then about a message with several
+// recipients where the office is asked only about its own domains, so
+// such a message is counted when it comes over LMTP. Invalid if the front
+// server's fields name no other client.
+func frontClient(h smtpd.Header) netip.Addr {
+	for i, v := range h.All("received") {
+		if i == maxFrontIDs {
+			break
+		}
+		if ip := traceClient(v); !ip.IsLoopback() {
+			return ip
+		}
+	}
+	return netip.Addr{}
+}
+
 // fromLoopback reports whether a Received field names a loopback address
-// as the client: "from name (host [127.0.0.1]) by ...". The first comment
-// holds it; a mail server never lets the client's greeting open one.
-func fromLoopback(v []byte) bool {
+// as the client.
+func fromLoopback(v []byte) bool { return traceClient(v).IsLoopback() }
+
+// traceClient returns the address of the client a Received field names:
+// "from name (host [192.0.2.1]) by ...". The first comment holds it; a
+// mail server never lets the client's greeting open one.
+func traceClient(v []byte) netip.Addr {
 	i := bytes.IndexByte(v, '(')
 	if i < 0 {
-		return false
+		return netip.Addr{}
 	}
 	comment := v[i+1:]
 	if j := bytes.IndexByte(comment, ')'); j >= 0 {
@@ -83,14 +106,14 @@ func fromLoopback(v []byte) bool {
 	}
 	open := bytes.LastIndexByte(comment, '[')
 	if open < 0 {
-		return false
+		return netip.Addr{}
 	}
 	addr, _, ok := strings.Cut(string(comment[open+1:]), "]")
 	if !ok {
-		return false
+		return netip.Addr{}
 	}
-	ip := net.ParseIP(strings.TrimPrefix(addr, "IPv6:"))
-	return ip != nil && ip.IsLoopback()
+	ip, _ := netip.ParseAddr(strings.TrimPrefix(addr, "IPv6:"))
+	return ip.Unmap()
 }
 
 // parseTrace reads one Received field.

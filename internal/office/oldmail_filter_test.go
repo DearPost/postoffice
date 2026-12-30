@@ -48,10 +48,10 @@ func TestAdmittedBeforeAFilter(t *testing.T) {
 	// A sender who copies the id of the admitted message below a field
 	// that names another client gets nothing from it.
 	forged := frontReceived(w, "4dXother1zz", time.Minute) + filteredReceived(w, "4dXfirst1zz", "4dXsecond1z")
-	if r := d.send("friend@example.org", []string{"anna@b.test"}, forged+"Subject: forged\n\nhi\n", true); !strings.HasPrefix(r[0], "451 4.7.1") {
+	if r := d.send("friend@example.org", []string{"anna@b.test"}, forged+"From: <friend@example.org>\nSubject: forged\n\nhi\n", true); !strings.HasPrefix(r[0], "451 4.7.1") {
 		t.Fatalf("forged trace: %v", r)
 	}
-	msg := filteredReceived(w, "4dXfirst1zz", "4dXsecond1z") + "Subject: photos\n\n" + strings.Repeat("x", size-1000)
+	msg := filteredReceived(w, "4dXfirst1zz", "4dXsecond1z") + "From: <friend@example.org>\nSubject: photos\n\n" + strings.Repeat("x", size-1000)
 	if r := d.send("friend@example.org", []string{"anna@b.test"}, msg, true); !strings.HasPrefix(r[0], "250 2.0.0 Delivered") {
 		t.Fatalf("admitted message after the filter: %v", r)
 	}

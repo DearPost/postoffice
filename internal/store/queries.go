@@ -45,7 +45,7 @@ type readerStmts struct {
 	record, deviceAddress, isBlocked           *sql.Stmt
 	noticesDue                                 *sql.Stmt
 	personOf, homeOf, leftPointer              *sql.Stmt
-	oneTimeCount, oldEmailOf                   *sql.Stmt
+	oneTimeCount                               *sql.Stmt
 	chargeSum, heldSum                         *sql.Stmt
 	repeatGet, uploadDone                      *sql.Stmt
 	chargeWalk, liveGet, persistSeq            *sql.Stmt
@@ -193,7 +193,6 @@ func (r *readerStmts) defs() []stmtDef {
 		{"deviceAddress", &r.deviceAddress, `SELECT address FROM devices WHERE device_id = ?`},
 		{"isBlocked", &r.isBlocked, `SELECT 1 FROM blocks WHERE address = ? AND sender_hash = ?`},
 		{"noticesDue", &r.noticesDue, `SELECT kind, address, id, sender, notice FROM items WHERE notice > 0 AND notice <= ? ORDER BY notice LIMIT ?`},
-		{"oldEmailOf", &r.oldEmailOf, `SELECT COALESCE(SUM(size), 0) FROM items WHERE kind = 'envelope' AND address = ? AND sender = '' AND state = 1`},
 		{"oneTimeCount", &r.oneTimeCount, `SELECT COUNT(*) FROM prekeys WHERE device_id = ? AND kind = 'one-time'`},
 		{"chargeSumR", &r.chargeSum, `SELECT COALESCE(SUM(bytes), 0), COALESCE(SUM(items), 0) FROM cache_charges WHERE party = ? AND until > ?`},
 		{"heldSumR", &r.heldSum, `SELECT COALESCE(SUM(bytes), 0) FROM cache_held WHERE scope = ? AND until > ?`},

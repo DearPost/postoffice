@@ -16,7 +16,7 @@ import (
 // network that never sent DATA held an address's share, and the share of
 // all old email, against everybody else. Now RCPT only looks, the room is
 // reserved at the end of data with the real size, and the holds of one
-// network stay within its daily bytes.
+// network stay within its part of the share.
 func TestReservationDoS(t *testing.T) {
 	ctx := context.Background()
 	w := newWorld(t, 1<<30, "b.test")
@@ -41,20 +41,20 @@ func TestReservationDoS(t *testing.T) {
 	if a := ask("RCPT", "friend", "", "p0x@b.test", "192.0.2.1", 20<<10); a != "DUNNO" {
 		t.Fatalf("a friend's letter is refused: %q", a)
 	}
-	// Messages that do arrive hold room per network up to half its
-	// daily bytes, and the friend still gets through.
-	netCap := o.om.cfg.NetworkBytesPerDay
-	size := int64(4 << 20)
+	// Messages that do arrive hold room per network up to its part of the
+	// share, a third of it for one alone, and the friend still gets through.
+	netCap := o.oldEmailShare() / (freePart + 1)
+	size := int64(10 << 20)
 	held := int64(0)
 	for i := 0; i < 12; i++ {
 		inst := "big" + strconv.Itoa(i)
 		addr := "p" + strconv.Itoa(i) + "x@b.test"
-		ask("RCPT", inst, "", addr, "198.51.100.7", size)
-		if ask("END-OF-MESSAGE", inst, "QD"+strconv.Itoa(i), addr, "198.51.100.7", size) == "DUNNO" {
+		if ask("RCPT", inst, "", addr, "198.51.100.7", size) == "DUNNO" &&
+			ask("END-OF-MESSAGE", inst, "QD"+strconv.Itoa(i), addr, "198.51.100.7", size) == "DUNNO" {
 			held += size + envelopeOverhead
 		}
 	}
-	if _, all := o.om.holds.held("p0x@b.test", w.clk.Now()); all != held || all > netCap {
+	if _, all := o.om.holds.held("p0x@b.test", w.clk.Now()); all != held || all > netCap || all == 0 {
 		t.Fatalf("one network holds %d, cap %d", all, netCap)
 	}
 	ask("RCPT", "friend2", "", "p11x@b.test", "192.0.2.1", 20<<10)
@@ -80,7 +80,7 @@ func TestLMTPFrontQuirks(t *testing.T) {
 		t.Fatalf("bare CR from the front: %v", r)
 	}
 	for _, from := range []string{"friend@mail_host.example.org", "a..b@example.org", "user@example.org.", "odd"} {
-		if r := d.send(from, []string{"anna@b.test"}, "Subject: from "+from+"\n\nhello\n", true); !strings.HasPrefix(r[0], "250 2.0.0 Delivered") {
+		if r := d.send(from, []string{"anna@b.test"}, "From: <friend@example.org>\nSubject: from "+from+"\n\nhello\n", true); !strings.HasPrefix(r[0], "250 2.0.0 Delivered") {
 			t.Fatalf("sender %q: %v", from, r)
 		}
 	}
@@ -137,11 +137,11 @@ func TestAdmittedSkipsLimitsAtLMTP(t *testing.T) {
 	}
 	d := dialMail(t, w.startReceiver("b.test", smtpd.LMTP, nil))
 	d.cmd("LHLO front.b.test", 250)
-	if r := d.send("friend@example.org", []string{"anna@b.test"}, frontReceived(w, "QS1", time.Minute)+"Subject: one\n\nhi\n", true); !strings.HasPrefix(r[0], "250 2.0.0 Delivered") {
+	if r := d.send("friend@example.org", []string{"anna@b.test"}, frontReceived(w, "QS1", time.Minute)+"From: <friend@example.org>\nSubject: one\n\nhi\n", true); !strings.HasPrefix(r[0], "250 2.0.0 Delivered") {
 		t.Fatalf("admitted message: %v", r)
 	}
 	// A message the policy server did not admit is held to the limit.
-	if r := d.send("friend@example.org", []string{"anna@b.test"}, frontReceived(w, "QS9", time.Minute)+"Subject: two\n\nhi\n", true); !strings.HasPrefix(r[0], "451 4.7.1") {
+	if r := d.send("friend@example.org", []string{"anna@b.test"}, frontReceived(w, "QS9", time.Minute)+"From: <friend@example.org>\nSubject: two\n\nhi\n", true); !strings.HasPrefix(r[0], "451 4.7.1") {
 		t.Fatalf("message not admitted: %v", r)
 	}
 }
@@ -158,12 +158,12 @@ func TestDeferredMessageSpendsNoLimit(t *testing.T) {
 	d := dialMail(t, w.startReceiver("b.test", smtpd.LMTP, nil))
 	d.cmd("LHLO front.b.test", 250)
 	for i := 0; i < 3; i++ {
-		if r := d.send("friend@example.org", []string{"anna@b.test"}, "Subject: hi\n\nhello\n", true); !strings.HasPrefix(r[0], "452 4.2.2") {
+		if r := d.send("friend@example.org", []string{"anna@b.test"}, "From: <friend@example.org>\nSubject: hi\n\nhello\n", true); !strings.HasPrefix(r[0], "452 4.2.2") {
 			t.Fatalf("no room: %v", r)
 		}
 	}
 	o.om.cfg.AddressBytes = 1 << 20
-	if r := d.send("friend@example.org", []string{"anna@b.test"}, "Subject: hi\n\nhello\n", true); !strings.HasPrefix(r[0], "250 2.0.0 Delivered") {
+	if r := d.send("friend@example.org", []string{"anna@b.test"}, "From: <friend@example.org>\nSubject: hi\n\nhello\n", true); !strings.HasPrefix(r[0], "250 2.0.0 Delivered") {
 		t.Fatalf("once there is room: %v", r)
 	}
 }

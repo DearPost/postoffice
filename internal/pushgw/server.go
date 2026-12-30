@@ -637,7 +637,7 @@ func (g *Gateway) Run(ctx context.Context) {
 				"notices", g.Stats.Notices.Swap(0), "notices_held", g.Stats.NoticesHeld.Swap(0),
 				"notices_unlisted", g.Stats.NoticesUnlisted.Swap(0),
 				"sig_checks", g.Stats.SigChecks.Swap(0),
-				"unproven_refused", g.Stats.UnprovenRefused.Swap(0), "unproven_invalid", g.Stats.UnprovenInvalid.Swap(0),
+				"unproven_refused", g.Stats.UnprovenRefused.Swap(0), "cut_refused", g.Stats.CutRefused.Swap(0), "unproven_invalid", g.Stats.UnprovenInvalid.Swap(0),
 				"other_master", g.Stats.OtherMaster.Swap(0),
 				"breaker_open", g.Stats.BreakerOpen.Swap(0),
 				"windows", g.send.windows.size(), "dead_tokens", g.send.dead.size(),

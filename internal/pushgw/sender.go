@@ -52,9 +52,10 @@ type Stats struct {
 	// SigChecks: request signatures checked, one per key tried.
 	SigChecks atomic.Int64
 	// Pushes to tokens no push service accepted yet: refused within the
-	// budget of their registrable domain (UnprovenRefused), and found
-	// invalid by the push service (UnprovenInvalid).
-	UnprovenRefused, UnprovenInvalid atomic.Int64
+	// budget of their registrable domain (UnprovenRefused) or because too
+	// many of its last ones were invalid (CutRefused), and found invalid by
+	// the push service (UnprovenInvalid).
+	UnprovenRefused, CutRefused, UnprovenInvalid atomic.Int64
 	// Notices a person could see, sent, and those sent as ordinary signals:
 	// above the bound of allowNotice, or asked for by a post office that
 	// the directory does not list.
@@ -95,11 +96,23 @@ type sender struct {
 	// how many of them were invalid: above invalidRatio, the domain gets
 	// cutPerHour of them (cut) until the ratio is below again. Proven
 	// tokens are never held up by either.
-	proven   *genTable
-	unproven *limiter
-	cut      *limiter
-	ratios   *ratioTable
-	held     reservations
+	//
+	// proven is lost with the process, and it is not written anywhere: it
+	// says which devices were woken. A handle made before the process
+	// started, or within restartGrace after, may be for a token that was
+	// proven, and is held up only once its domain is past graceInvalid
+	// invalid pushes. A security notice of a listed post office is not held
+	// up by the cut: it warns a person that somebody takes over the
+	// address, and that person has no part in the invalid tokens. Only
+	// invalid ones spend cutNotices, so that a cut domain cannot send
+	// notices to made-up tokens without end.
+	proven     *genTable
+	unproven   *limiter
+	cut        *limiter
+	cutNotices *limiter
+	ratios     *ratioTable
+	held       reservations
+	started    time.Time
 
 	// delivered, if set, is told of every push a push service accepted:
 	// the post office, its registrable domain, and the keyed hash of the
@@ -137,6 +150,13 @@ const (
 	minRatioAttempts = 20
 	maxRatioDomains  = 100_000
 
+	// The cut for handles older than the process, and for security
+	// notices (sender.proven): invalid pushes within the current and the
+	// previous hour, and an hour.
+	restartGrace      = 24 * time.Hour
+	graceInvalid      = 100
+	cutNoticesPerHour = 20
+
 	// noticeWindow is the time in which a post office shows a device at
 	// most as many notices of a kind as noticesPer allows.
 	noticeWindow = 24 * time.Hour
@@ -168,7 +188,10 @@ func newSender(now func() time.Time, providers map[string]Provider, concurrency,
 		proven:    newGenTable(maxDead, HandleTTL),
 		unproven:  newLimiter(unprovenPerHour, unprovenPerHour, maxRatioDomains),
 		cut:       newLimiter(cutPerHour, cutPerHour, maxRatioDomains),
+		started:   now(),
 		ratios:    newRatioTable(maxRatioDomains),
+
+		cutNotices: newLimiter(cutNoticesPerHour, cutNoticesPerHour, maxRatioDomains),
 	}
 	for p := range providers {
 		s.slots[p] = newFairSlots(concurrency, concurrency/4)
@@ -275,8 +298,7 @@ func (s *sender) signal(ctx context.Context, office string, d dom, established b
 	var paid *prepaid
 	if !isProven {
 		var wait time.Duration
-		if paid, wait = s.allowUnproven(ctx, d, established, now); wait > 0 {
-			s.stats.UnprovenRefused.Add(1)
+		if paid, wait = s.allowUnproven(ctx, d, established, issued, notice, now); wait > 0 {
 			return later(wait)
 		}
 	}
@@ -383,9 +405,19 @@ func (s *sender) signal(ctx context.Context, office string, d dom, established b
 // the push ends, or how long to wait. The share of invalid pushes, and the
 // cut that follows, are those of its registrable domain, or of its name
 // under a private suffix.
-func (s *sender) allowUnproven(ctx context.Context, d dom, established bool, now time.Time) (*prepaid, time.Duration) {
-	if s.ratios.bad(d.unit(), now) {
+func (s *sender) allowUnproven(ctx context.Context, d dom, established bool, issued time.Time, notice string, now time.Time) (*prepaid, time.Duration) {
+	least := 0
+	if issued.Before(s.started.Add(restartGrace)) {
+		least = graceInvalid
+	}
+	if s.ratios.bad(d.unit(), least, now) {
+		if notice == dearpost.NoticeSecurity {
+			if paid, _ := s.held.take(ctx, domainBill{s.cutNotices, d, "cut-notices:"}, s.now, s.slotWait); paid != nil {
+				return paid, 0
+			}
+		}
 		if ok, wait := s.cut.allow(d.unit(), 1, now); !ok {
+			s.stats.CutRefused.Add(1)
 			return nil, wait
 		}
 		return nil, 0
@@ -397,6 +429,7 @@ func (s *sender) allowUnproven(ctx context.Context, d dom, established bool, now
 	// rather than refuse the tokens of a new post office's first users.
 	paid, wait := s.held.take(ctx, domainBill{s.unproven, d, "unproven:"}, s.now, s.slotWait)
 	if paid == nil {
+		s.stats.UnprovenRefused.Add(1)
 		return nil, max(wait, laterMin)
 	}
 	return paid, 0
@@ -406,6 +439,7 @@ func (s *sender) allowUnproven(ctx context.Context, d dom, established bool, now
 func (s *sender) cleanup(now time.Time) {
 	s.unproven.cleanup(now)
 	s.cut.cleanup(now)
+	s.cutNotices.cleanup(now)
 	s.ratios.cleanup(now)
 }
 
@@ -458,8 +492,8 @@ func (t *ratioTable) add(group string, invalid bool, now time.Time) {
 }
 
 // bad reports whether group's pushes to unproven tokens were invalid too
-// often lately.
-func (t *ratioTable) bad(group string, now time.Time) bool {
+// often lately, and more than least of them.
+func (t *ratioTable) bad(group string, least int, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	r := t.m[group]
@@ -468,7 +502,7 @@ func (t *ratioTable) bad(group string, now time.Time) bool {
 	}
 	r.roll(now.Unix() / 3600)
 	n, bad := r.cur[0]+r.prev[0], r.cur[1]+r.prev[1]
-	return n >= minRatioAttempts && float64(bad) > invalidRatio*float64(n)
+	return n >= minRatioAttempts && bad > least && float64(bad) > invalidRatio*float64(n)
 }
 
 func (t *ratioTable) evict(hour int64) {

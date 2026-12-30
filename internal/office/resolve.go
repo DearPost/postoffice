@@ -360,7 +360,8 @@ func (r *Resolver) noteFailed(domain string, now time.Time, err error) {
 // connection, a status other than 404, 410 and 5xx, or a page of another
 // type is ErrNoOffice: the host is not a post office, though it does not
 // say so for the domain. At the target of an SRV record, which says the
-// domain has a post office, any failure is ErrOfficeDown.
+// domain has a post office, any failure is ErrOfficeDown, and so is a
+// descriptor that is not valid, wherever it is served.
 func (r *Resolver) fetch(ctx context.Context, domain string, now time.Time) (dearpost.OfficeDescriptor, string, error) {
 	u, own, err := r.descriptorURL(ctx, domain)
 	if err != nil {
@@ -399,13 +400,13 @@ func (r *Resolver) fetch(ctx context.Context, domain string, now time.Time) (dea
 	}
 	var d dearpost.OfficeDescriptor
 	if err := dearpost.Unmarshal(body, &d); err != nil {
-		return dearpost.OfficeDescriptor{}, "", fmt.Errorf("descriptor of %s: %w", domain, err)
+		return dearpost.OfficeDescriptor{}, "", fmt.Errorf("%w: descriptor of %s: %w", ErrOfficeDown, domain, err)
 	}
 	if d.Domain != domain {
-		return dearpost.OfficeDescriptor{}, "", fmt.Errorf("descriptor of %s names %s", domain, d.Domain)
+		return dearpost.OfficeDescriptor{}, "", fmt.Errorf("%w: descriptor of %s names %s", ErrOfficeDown, domain, d.Domain)
 	}
 	if err := d.Verify(now); err != nil {
-		return dearpost.OfficeDescriptor{}, "", err
+		return dearpost.OfficeDescriptor{}, "", fmt.Errorf("%w: descriptor of %s: %w", ErrOfficeDown, domain, err)
 	}
 	if base, ok := r.Overrides[domain]; ok {
 		d.API = base // tests run without TLS on loopback

@@ -20,7 +20,7 @@ virtual_transport = virtual
 virtual_mailbox_maps = hash:/etc/postfix/vmailbox, socketmap:inet:127.0.0.1:2527:recipient
 transport_maps = hash:/etc/postfix/dearpost_transport
 smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
-smtpd_recipient_restrictions = reject_unauth_destination, check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
+smtpd_recipient_restrictions = reject_unauth_destination, check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }, reject_unlisted_recipient
 smtpd_end_of_data_restrictions = check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
 smtpd_milters = { inet:127.0.0.1:2528, protocol=6, connect_timeout=5s, command_timeout=5s, content_timeout=15s, default_action=accept }
 maximal_queue_lifetime = 5d

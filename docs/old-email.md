@@ -52,6 +52,8 @@ transport_maps = <existing maps>, hash:/etc/postfix/dearpost_transport
 # the declared size and temporary limits are refused in the SMTP session,
 # by the sender's own server, never by a bounce from this one. If the
 # office does not answer within 3 seconds, the check is skipped at once.
+# Put it before reject_unlisted_recipient, if that is among the existing
+# restrictions (see "The policy check").
 smtpd_recipient_restrictions = <existing restrictions>, check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
 # Admit the message at the end of data, with its real size, and reserve
 # its room until Postfix hands it over. Keep any existing entries.
@@ -70,6 +72,10 @@ smtpd_milters = <existing milters>, { inet:127.0.0.1:2528, protocol=6, connect_t
 # office was down longer, makes Postfix write a notice of non-delivery to
 # its sender, who may be forged: raise the lifetime, or watch the office.
 maximal_queue_lifetime = 5d
+# With less than this many bytes free on the disk of the queue, senders'
+# servers wait and keep their mail: for all mail of the server, so set it
+# well below what the disk normally has free.
+queue_minfree = 3221225472
 # Queue ids that are not reused, by which the office knows a message it
 # admitted at the end of data.
 enable_long_queue_ids = yes
@@ -105,6 +111,10 @@ With `-oldmail-postmaster` set, the socketmap also knows `postmaster@`, `abuse@`
 
 Place the policy check after `reject_unauth_destination` and before any `permit` that could match mail from the internet.
 
+Place it before `reject_unlisted_recipient` too. Otherwise Postfix refuses recipients that do not exist by itself, and the office, which slows down whoever tries many of them, never learns of them. While the office is down, `reject_unlisted_recipient` still answers for it with a temporary error.
+
+What is over a limit of the office ([Limits](limits.md#old-email)) is refused here with a temporary error, at the recipient or at the end of data, for role addresses such as `abuse@` too. The message stays with the sender's server, which tries again, and not in the queue of yours.
+
 With these time limits an office that accepts connections but does not answer delays mail for the server's own mailboxes by about 8 seconds a session (the milter's and the policy check's time limits; measured with Postfix 3.7), not by minutes.
 
 A session for a DearPost address then waits for Postfix's fixed socketmap time limit of 100 seconds and gets a temporary error; the sender's server retries. A message for a DearPost address and one of the server's own mailboxes together waits as long, about 105 seconds in all, before Postfix accepts it for its own mailbox.
@@ -122,6 +132,7 @@ With the settings above the policy server sees the envelope of every message on 
 ```
 smtpd_restriction_classes = <existing classes>, dearpost
 dearpost = check_policy_service { inet:127.0.0.1:2526, timeout=3s, try_limit=1, default_action=DUNNO }
+# Before reject_unlisted_recipient, as above.
 smtpd_recipient_restrictions = <existing restrictions>, check_recipient_access hash:/etc/postfix/dearpost_policy
 smtpd_end_of_data_restrictions = <existing restrictions>, check_recipient_access hash:/etc/postfix/dearpost_policy
 ```
@@ -133,7 +144,7 @@ example.org          dearpost
 owner@example.org    DUNNO
 ```
 
-The office then learns nothing about other mail but the recipients none of the server's maps know, and other mail never waits for it. What the milter would have refused during the session, such as mass mail, is dropped at LMTP time instead, without a word to its sender. A message to several recipients is not admitted at the end of data: the limits apply to it at LMTP time, and it may wait in the queue.
+The office then learns nothing about other mail but the recipients none of the server's maps know, and other mail never waits for it. What the milter would have refused during the session, such as mass mail, is dropped at LMTP time instead, without a word to its sender. Postfix does not ask at the end of data about a message to several recipients, because a check by recipient has no recipient then. The office counts such a message when it comes over LMTP, for the client Postfix names in its own `Received` field, so the next recipient from that network waits if it is over its share. Over an hourly limit, such a message may wait in the queue.
 
 If people with a mailbox on the server may write to DearPost addresses, place the check before `permit_sasl_authenticated`, so that they too are told when an address takes no old email.
 
@@ -162,6 +173,8 @@ Mail for an address that was a DearPost address once and is gone is dropped like
 A recipient that was never a DearPost address, such as one of the server's own mailboxes missing from `dearpost_transport`, gets `451 4.3.0` instead, however long Postfix has held the message. The mail stays in the queue (`postqueue -p` shows the reason) until the route is fixed, or until `maximal_queue_lifetime` ends, when Postfix returns it to its sender.
 
 A recipient the policy check admitted at the end of data is not held to the hourly and network limits again; only a full cache can still defer it.
+
+A message must have exactly one `From` field with exactly one address, which is what the recipient sees as its sender. The address may not be on a domain of the office that sends no ordinary email (all of them but `-oldmail-own-senders`). Role addresses take messages without this too, as they take mass mail.
 
 ### Mail held for 3 days
 

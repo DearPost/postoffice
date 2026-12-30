@@ -6,6 +6,7 @@ How the post office bounds memory and requests in flight, and the limits that ho
   - [Why it does not pay to abuse](#why-it-does-not-pay-to-abuse)
 - [Memory](#memory)
 - [Requests in flight](#requests-in-flight)
+- [Old email](#old-email)
 - [Abuse resistance](#abuse-resistance)
 
 ## What a person has, and when more comes back
@@ -52,6 +53,32 @@ Answers of other post offices are read within caps. A body that stalls or comes 
 ## Requests in flight
 
 A request signed with the body hash is counted against its device (32) and its address (64), or against the other post office that signed it. Only requests that cannot be checked first are counted against their network, so people behind one shared address are not crowded out by one of them.
+
+## Old email
+
+[Old email](old-email.md) comes from servers that keep a message and try again after a temporary error, so every limit but the size answers with one, while the sender's server is connected. A message is late by minutes or hours then, not lost.
+
+| What is limited | How much | Answer | `limit` |
+|---|---|---|---|
+| Messages to one person | 60 an hour | `451 4.7.1` | `oldmail-hour` |
+| Messages to the role addresses (`abuse@`, `postmaster@`) | 60 an hour, apart from the person who gets them | `451 4.7.1` | `oldmail-role-hour` |
+| Messages from one network to one of these | a third: 20 an hour | `451 4.7.1` | `oldmail-network-hour` |
+| Bytes to one person | half of what is free of old email's share, and always two of the largest messages | `452 4.2.2` | `oldmail-address-share` |
+| Bytes from one network | the same | `451 4.7.1` | `oldmail-network-share` |
+| Bytes of all old email | its share, a quarter of the cache | `452 4.3.1` | `oldmail-share` |
+| Recipients that do not exist | 10 a day for one sender in a network; 200 a day for a network, and one more for every 5 addresses that exist it wrote to that day | `450 4.7.1` | `oldmail-harvest` |
+
+The office counts each refusal in `dearpost_limit_refused_total{limit="..."}`. A few are normal. Many over days, without a flood that explains them, mean that a limit has become too small for the people here.
+
+- **Bytes count until the message would expire,** 3 days, fetched or not. So "mailbox full" never tells a sender when somebody's devices were there. An address whose devices have all been away for more than a week gives the same answer.
+- **Half of what is free** means that a sender or a recipient on its own gets up to a third of the share, and that a few busy ones cannot use it up: five leave more than a quarter of it free. With a fixed number the office would refuse mail while most of the share is empty.
+- **A network** is one IPv4 address or an IPv6 /64, and for bytes an IPv6 /48.
+- All these counts but the share of all old email are in memory, under keyed hashes, and start again with the office.
+
+| Cache | Share of old email | One alone | With the share half used | At least |
+|---|---|---|---|---|
+| 8 GiB | 2 GiB | 680 MiB | 512 MiB | 50 MiB |
+| 15 GiB | 3.75 GiB | 1.25 GiB | 960 MiB | 50 MiB |
 
 ## Abuse resistance
 

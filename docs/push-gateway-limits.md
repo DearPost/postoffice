@@ -87,7 +87,7 @@ Two kinds of pushes are not held up by the second limit:
 - **Handles from before a restart.** Which tokens were accepted is in memory only: written down, it would say which devices were woken. So a handle made before the gateway started, or within a day after, is held up only once more than 100 pushes of its domain were invalid within the two hours. The time a handle was made is inside the handle, and nothing more is stored.
 - **Security notices** of a post office of the directory. They warn a person that somebody takes over the address, and must not wait because of another person's tokens. Notices to tokens that turn out invalid are bounded: 20 an hour per registrable domain, and past that they wait like the rest.
 
-The reference post office keeps its people from getting this far: a device with 3 invalid tokens in a day, or a person with 4, registers the next one later ([Limits](limits.md#push-tokens)). One person alone thus stays below a fifth of 20.
+The reference post office keeps its people from getting this far: a device with 3 invalid tokens in a day, or a person with 4, registers the next one later ([Limits](limits.md#push-tokens)). So the devices of one person alone hardly get past a fifth of 20.
 
 ## Post office keys
 

@@ -67,7 +67,7 @@ const (
 	// call invalid in a day before the next registration waits. An honest
 	// device has one in months, when its app is removed. The gateway slows
 	// the new devices of the whole post office once more than a fifth of at
-	// least 20 tokens were invalid; one person alone stays below that.
+	// least 20 tokens were invalid; one person alone hardly gets there.
 	goneTokensPerDevice = 3
 	goneTokensPerPerson = 4
 

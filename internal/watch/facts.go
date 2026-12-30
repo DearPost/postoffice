@@ -8,13 +8,18 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"os/user"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -32,6 +37,13 @@ type FactsReport struct {
 	Queue       *QueueFact      `json:"queue,omitempty"` // nil: Postfix does not answer
 	Backup      time.Time       `json:"backup,omitzero"`
 	Push        *PushFact       `json:"push,omitempty"`
+	// Refused counts what the firewall and nginx refused, by the limit,
+	// since each of them started to count, and RefusedFrom how many
+	// networks each refused in the last ten minutes.
+	Refused     map[string]uint64 `json:"refused,omitempty"`
+	RefusedFrom map[string]int    `json:"refused_from,omitempty"`
+	// NoFirewall is set if the rules that should be there are not.
+	NoFirewall bool `json:"no_firewall,omitempty"`
 }
 
 type ContainerFact struct {
@@ -41,6 +53,10 @@ type ContainerFact struct {
 	Running     bool   `json:"running"`
 	Restarts    int    `json:"restarts"`
 	OutOfMemory bool   `json:"out_of_memory,omitempty"`
+	// Memory is what the container holds and cannot give back, in bytes,
+	// without the files the kernel keeps for it; MemoryMax its limit, or 0.
+	Memory    uint64 `json:"memory,omitempty"`
+	MemoryMax uint64 `json:"memory_max,omitempty"`
 }
 
 type QueueFact struct {
@@ -57,7 +73,12 @@ type PushFact struct {
 
 // RunFacts writes the figures every minute until ctx is done.
 func RunFacts(ctx context.Context, cfg *Facts, log *slog.Logger) {
-	h := &helper{cfg: cfg, docker: dockerClient(cfg.Docker)}
+	h := &helper{cfg: cfg, docker: dockerClient(cfg.Docker), cgroup: "/sys/fs/cgroup"}
+	if cfg.WebRefusals != "" {
+		if err := h.web.listen(ctx, cfg.WebRefusals, cfg.WebGroup); err != nil {
+			log.Error("nginx cannot tell what it refuses", "err", err)
+		}
+	}
 	last := ""
 	for {
 		f, err := h.collect(ctx, time.Now())
@@ -85,6 +106,8 @@ func RunFacts(ctx context.Context, cfg *Facts, log *slog.Logger) {
 type helper struct {
 	cfg    *Facts
 	docker *http.Client
+	cgroup string // where the kernel shows the control groups
+	web    webRefusals
 }
 
 func dockerClient(socket string) *http.Client {
@@ -118,6 +141,19 @@ func (h *helper) collect(ctx context.Context, now time.Time) (FactsReport, error
 			f.Push = p
 			keep(err)
 		}
+	}
+	if h.cfg.Firewall != "" {
+		n, from, err := h.firewall(ctx)
+		f.Refused, f.RefusedFrom, f.NoFirewall = n, map[string]int{"firewall": from}, err != nil
+		keep(err)
+	}
+	if h.cfg.WebRefusals != "" {
+		n, from := h.web.counts(now)
+		if f.Refused == nil {
+			f.Refused, f.RefusedFrom = map[string]uint64{}, map[string]int{}
+		}
+		maps.Copy(f.Refused, n)
+		f.RefusedFrom["web"] = from
 	}
 	if h.cfg.Postqueue != "" {
 		q, err := h.queue(ctx)
@@ -169,6 +205,7 @@ func (h *helper) container(ctx context.Context, name string) (ContainerFact, boo
 	var d struct {
 		ID           string `json:"Id"`
 		RestartCount int
+		HostConfig   struct{ Memory uint64 }
 		State        struct {
 			Status    string
 			Running   bool
@@ -180,7 +217,149 @@ func (h *helper) container(ctx context.Context, name string) (ContainerFact, boo
 	}
 	c.ID, c.Status, c.Restarts, c.OutOfMemory = d.ID[:min(12, len(d.ID))], d.State.Status, d.RestartCount, d.State.OOMKilled
 	c.Running = d.State.Running && d.State.Status == "running"
+	c.Memory, c.MemoryMax = h.memory(d.ID), d.HostConfig.Memory
 	return c, true, nil
+}
+
+// memory returns what a container holds and cannot give back. When this
+// reaches its limit the kernel ends the program.
+func (h *helper) memory(id string) uint64 {
+	var data []byte
+	for _, dir := range []string{"system.slice/docker-" + id + ".scope", "docker/" + id} {
+		if b, err := os.ReadFile(filepath.Join(h.cgroup, dir, "memory.stat")); err == nil {
+			data = b
+			break
+		}
+	}
+	var sum uint64
+	for line := range strings.Lines(string(data)) {
+		var name string
+		var n uint64
+		if c, _ := fmt.Sscan(line, &name, &n); c < 2 {
+			continue
+		}
+		switch name {
+		case "anon", "shmem", "kernel_stack", "pagetables", "sock", "slab_unreclaimable":
+			sum += n
+		}
+	}
+	return sum
+}
+
+// firewall returns what the rules of the table inet dearpost refused, by
+// their counters, and how many networks are in their sets of the last ten
+// minutes. The addresses in these stay in the kernel and here in memory.
+func (h *helper) firewall(ctx context.Context) (map[string]uint64, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestTime)
+	defer cancel()
+	n, from := map[string]uint64{}, 0
+	// One at a time: nft finds only the last set of several.
+	for _, what := range []string{"counters table inet dearpost", "set inet dearpost from4", "set inet dearpost from6"} {
+		out, err := exec.CommandContext(ctx, h.cfg.Firewall, append([]string{"-j", "list"}, strings.Fields(what)...)...).Output()
+		if err != nil {
+			return nil, 0, fmt.Errorf("nft list %s: %w", what, err)
+		}
+		var d struct {
+			All []struct {
+				Counter *struct {
+					Name    string `json:"name"`
+					Packets uint64 `json:"packets"`
+				} `json:"counter"`
+				Set *struct {
+					Elem []json.RawMessage `json:"elem"`
+				} `json:"set"`
+			} `json:"nftables"`
+		}
+		if err := json.Unmarshal(out, &d); err != nil {
+			return nil, 0, fmt.Errorf("nft list %s: %w", what, err)
+		}
+		for _, x := range d.All {
+			if x.Counter != nil {
+				n["firewall-"+strings.TrimPrefix(x.Counter.Name, "refused_")] = x.Counter.Packets
+			}
+			if x.Set != nil {
+				from += len(x.Set.Elem)
+			}
+		}
+	}
+	return n, from, nil
+}
+
+// webRefusals counts what nginx refuses. For each refusal nginx sends one
+// datagram that ends with the name of the limit and a number from 0 to 99,
+// which follows from the network but does not lead back to it: enough to
+// tell one network from many.
+type webRefusals struct {
+	mu   sync.Mutex
+	n    map[string]uint64
+	seen [100]time.Time
+}
+
+func (r *webRefusals) listen(ctx context.Context, path, group string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	c, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		return err
+	}
+	context.AfterFunc(ctx, func() { c.Close() })
+	if err := os.Chmod(path, 0o620); err != nil {
+		return err
+	}
+	if g, err := user.LookupGroup(group); err != nil {
+		return err
+	} else if gid, err := strconv.Atoi(g.Gid); err != nil {
+		return err
+	} else if err := os.Chown(path, -1, gid); err != nil {
+		return err
+	}
+	go func() {
+		b := make([]byte, 1024)
+		for {
+			n, err := c.Read(b)
+			if err != nil {
+				return
+			}
+			r.take(time.Now(), string(b[:n]))
+		}
+	}()
+	return nil
+}
+
+func (r *webRefusals) take(now time.Time, line string) {
+	f := strings.Fields(line)
+	if len(f) < 2 {
+		return
+	}
+	limit := f[len(f)-2]
+	net, err := strconv.Atoi(f[len(f)-1])
+	if err != nil || net < 0 || net >= len(r.seen) || !slices.Contains(webLimits, limit) {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.n == nil {
+		r.n = map[string]uint64{}
+	}
+	r.n["web-"+limit]++
+	r.seen[net] = now
+}
+
+// webLimits are the names nginx may give (webfront.py of our operations
+// repository).
+var webLimits = []string{"streams", "together", "requests"}
+
+func (r *webRefusals) counts(now time.Time) (map[string]uint64, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	from := 0
+	for _, t := range r.seen {
+		if !t.IsZero() && now.Sub(t) < refusedWithin {
+			from++
+		}
+	}
+	return maps.Clone(r.n), from
 }
 
 // push reads the counters the push gateway logs every ten minutes. Nothing

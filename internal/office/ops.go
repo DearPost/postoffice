@@ -365,6 +365,8 @@ func (o *Office) MetricsHandler() http.Handler {
 		p999, _ := o.store.WriterLatency(0.999)
 		p("dearpost_writer_p999_seconds", "The 99.9th percentile of the time a database transaction held the writer over the last hour.", "gauge",
 			fmt.Sprintf("dearpost_writer_p999_seconds %g", p999.Seconds()))
+		p("dearpost_writer_busy_seconds_total", "Time the database writer was busy. All writing goes through it: a second in each second is all it can do.", "counter",
+			fmt.Sprintf("dearpost_writer_busy_seconds_total %g", o.store.WriterBusy().Seconds()))
 		p("dearpost_answer_step_seconds", "The step on which requests that may take the database writer are answered: the configured step, or twice the writer's 99.9th percentile if larger, changed at most once an hour.", "gauge",
 			fmt.Sprintf("dearpost_answer_step_seconds %g", o.steps.current().Seconds()))
 		p("dearpost_cache_area_bytes", "Size of the cache area file on disk.", "gauge", v("dearpost_cache_area_bytes", st.AreaBytes))

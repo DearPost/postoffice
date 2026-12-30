@@ -21,6 +21,7 @@ type Span struct {
 type ServerFacts struct {
 	DiskFree int       `json:"disk_free"` // percent, of the fullest file system
 	Backup   time.Time `json:"backup,omitzero"`
+	Full     []Full    `json:"full,omitempty"` // how near everything is to its end
 }
 
 // Tally counts in how many rounds a server answered.
@@ -38,6 +39,8 @@ type Week struct {
 	Tally  map[string]*Tally `json:"tally"`
 	Silent []Span            `json:"silent,omitempty"` // when no checks ran
 	Paused time.Duration     `json:"paused,omitempty"`
+	// Refused is what the limits of this server refused, by the limit.
+	Refused map[string]int `json:"refused,omitempty"`
 }
 
 // Report is what one watcher hands to the other.
@@ -58,6 +61,7 @@ type State struct {
 	LastRound time.Time    `json:"last_round,omitzero"`
 	Week      Week         `json:"week"`
 	Facts     *ServerFacts `json:"facts,omitempty"`
+	Highs     highs        `json:"highs,omitempty"`
 
 	// Of the watcher that hands over.
 	Ended []Problem `json:"ended,omitempty"`
@@ -90,6 +94,7 @@ type State struct {
 type round struct {
 	Results []Result
 	Paused  bool
+	Refused map[string]int // by the limits of this server, since the last round
 	// Fetched is the other watcher's report, nil if it did not answer.
 	Fetched *Report
 }
@@ -194,6 +199,12 @@ func (d *desk) step(now time.Time, in round) {
 		st.Tracks.forget()
 		return
 	}
+	for name, n := range in.Refused {
+		if st.Week.Refused == nil {
+			st.Week.Refused = map[string]int{}
+		}
+		st.Week.Refused[name] += n
+	}
 	results := merge(in.Results)
 	d.tally(results)
 	ended := st.Tracks.note(now, results)
@@ -277,7 +288,7 @@ func (d *desk) report(now time.Time, after uint64, id int64) Report {
 }
 
 func cloneWeek(w Week) Week {
-	w.Silent = slices.Clone(w.Silent)
+	w.Silent, w.Refused = slices.Clone(w.Silent), maps.Clone(w.Refused)
 	w.Tally = maps.Clone(w.Tally)
 	for k, t := range w.Tally {
 		c := *t
@@ -538,7 +549,7 @@ func (d *desk) writeWeek(now time.Time) {
 		// The watcher on another server says best whether one answers.
 		t := st.Week.Tally[name]
 		if name == d.self {
-			s.Facts = st.Facts
+			s.Facts, s.Refused = st.Facts, st.Week.Refused
 			if d.peer != "" {
 				t = nil
 				if st.Peer != nil && st.Peer.Week.ID == st.Week.ID {
@@ -546,7 +557,7 @@ func (d *desk) writeWeek(now time.Time) {
 				}
 			}
 		} else if name == d.peer && fresh {
-			s.Facts = st.Peer.Facts
+			s.Facts, s.Refused = st.Peer.Facts, st.Peer.Week.Refused
 		}
 		if t != nil {
 			s.Rounds, s.Answered = t.Rounds, t.Answered

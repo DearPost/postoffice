@@ -49,9 +49,9 @@ func (w *Watcher) lookInside(ctx context.Context) []Result {
 			used   int
 			inodes bool
 		}{{u.Blocks, false}, {u.Inodes, true}} {
-			detail := ""
-			if x.used >= lim.DiskPercent {
-				detail = seenDisk(path, x.used, x.inodes)
+			detail := w.fills(now, fullDisk, float64(x.used), seenDisk(path, x.used, x.inodes))
+			if x.used < lim.DiskPercent {
+				detail = ""
 			}
 			take(checkDisk, detail).Certain = x.used >= lim.DiskFullPercent
 		}
@@ -60,11 +60,19 @@ func (w *Watcher) lookInside(ctx context.Context) []Result {
 		w.facts.DiskFree = free
 	}
 	if total, avail, ok := memory(); ok && total > 0 {
-		p, detail := int(avail*100/total), ""
-		if p < lim.MemoryPercent {
-			detail = seenMemory(p, avail>>20)
+		p := int(avail * 100 / total)
+		detail := w.fills(now, fullMemory, float64(100-p), seenMemory(p, avail>>20))
+		if p >= lim.MemoryPercent {
+			detail = ""
 		}
 		take(checkMemory, detail)
+	}
+	if n, ok := kernelNumber(w.proc+"/vmstat", "oom_kill"); ok {
+		detail := ""
+		if times := w.kills.note(now, n); times > 0 {
+			detail = seenKilled(times)
+		}
+		take(checkMemory, detail).Certain = true
 	}
 	if in.Facts != "" {
 		out = append(out, w.lookAtFacts(now)...)
@@ -72,7 +80,9 @@ func (w *Watcher) lookInside(ctx context.Context) []Result {
 	if in.Metrics != "" {
 		out = append(out, w.lookAtMetrics(ctx, now)...)
 	}
-	return merge(out)
+	out = merge(append(out, w.lookAtConnections(ctx, now)...))
+	oneCeiling(out)
+	return out
 }
 
 // usage is how full a file system is, in percent.
@@ -143,7 +153,7 @@ func (w *Watcher) lookAtFacts(now time.Time) []Result {
 	f, err := readFacts(in.Facts)
 	if err != nil || now.Sub(f.Time) > factsAge {
 		take(checkFacts, seenNoFacts, Fail)
-		for _, c := range []string{checkContainer, checkRestarts, checkQueue, checkBackup, checkSignals} {
+		for _, c := range []string{checkContainer, checkRestarts, checkBoxMemory, checkRefusals, checkFirewall, checkQueue, checkBackup, checkSignals} {
 			take(c, "", Unknown)
 		}
 		return out
@@ -185,10 +195,33 @@ func (w *Watcher) lookAtFacts(now time.Time) []Result {
 				detail = seenRestart(name, b.times, c.OutOfMemory)
 			}
 			take(checkRestarts, detail, OK).Certain = true
+			if c.MemoryMax > 0 && c.Memory > 0 {
+				p := float64(c.Memory) * 100 / float64(c.MemoryMax)
+				detail = w.fills(now, fullBox+name, p, seenBoxMemory(name, c.Memory>>20, c.MemoryMax>>20))
+				if p < float64(lim.CeilingPercent) {
+					detail = ""
+				}
+				take(checkBoxMemory, detail, OK).Certain = p >= certainPercent
+			}
 		}
 	} else if len(in.Containers) > 0 {
 		take(checkContainer, "docker: "+f.DockerError, Fail)
 		take(checkRestarts, "", Unknown)
+	}
+
+	if f.NoFirewall {
+		take(checkFirewall, seenNoFirewall, Fail)
+		take(checkRefusals, "", Unknown)
+	} else if f.Refused != nil {
+		take(checkFirewall, "", OK)
+		cur := map[string]float64{}
+		for name, n := range f.Refused {
+			cur[name] = float64(n)
+		}
+		out = append(out, w.refused(now, &w.frontRefused, cur, func(name string) int {
+			by, _, _ := strings.Cut(name, "-")
+			return f.RefusedFrom[by]
+		}))
 	}
 
 	if in.Queue {
@@ -238,6 +271,7 @@ func readFacts(path string) (FactsReport, error) {
 type sample struct {
 	at          time.Time
 	all, failed float64
+	writing     float64 // seconds the database writer was busy
 }
 
 // metricsWindow remembers the counters of the last rounds.
@@ -304,6 +338,33 @@ func (m *metricsWindow) read(ctx context.Context, addr string) (map[string]float
 	return out, s.Err()
 }
 
+// certainPercent is from where something is told at once: more looks will
+// not change that it is all but full.
+const certainPercent = 95
+
+// minWriting is the shortest time from which the use of the database writer
+// is told: one large transaction is no trouble.
+const minWriting = 3 * time.Minute
+
+// officeRefused returns what the office refused, by the limit.
+func officeRefused(m map[string]float64) map[string]float64 {
+	out := map[string]float64{
+		"network":  m["dearpost_requests_refused_network_total"],
+		"outbound": m["dearpost_outbound_refused_total"],
+	}
+	for k, v := range m {
+		name, labels, _ := strings.Cut(k, `{limit="`)
+		limit := strings.TrimSuffix(labels, `"}`)
+		switch name {
+		case "dearpost_cache_refused_total":
+			out["cache-"+limit] = v
+		case "dearpost_limit_refused_total":
+			out["office-"+limit] = v
+		}
+	}
+	return out
+}
+
 func (w *Watcher) lookAtMetrics(ctx context.Context, now time.Time) []Result {
 	self, lim, win := w.cfg.Server, w.cfg.Limits, &w.office
 	var out []Result
@@ -318,14 +379,14 @@ func (w *Watcher) lookAtMetrics(ctx context.Context, now time.Time) []Result {
 	m, err := win.read(ctx, w.cfg.Inside.Metrics)
 	if err != nil {
 		take(checkMetrics, plainError(err))
-		for _, c := range []string{checkErrors, checkCache, checkStreams, checkWriter, checkReturns} {
+		for _, c := range []string{checkErrors, checkCache, checkStreams, checkWriter, checkReturns, checkRefusals} {
 			take(c, "").Outcome = Unknown
 		}
 		return out
 	}
 	take(checkMetrics, "")
 
-	cur := sample{at: now}
+	cur := sample{at: now, writing: m["dearpost_writer_busy_seconds_total"]}
 	for k, v := range m {
 		if strings.HasPrefix(k, "dearpost_http_requests_total{") {
 			cur.all += v
@@ -334,7 +395,7 @@ func (w *Watcher) lookAtMetrics(ctx context.Context, now time.Time) []Result {
 			}
 		}
 	}
-	if n := len(win.samples); n > 0 && cur.all < win.samples[n-1].all {
+	if n := len(win.samples); n > 0 && (cur.all < win.samples[n-1].all || cur.writing < win.samples[n-1].writing) {
 		win.samples = nil // the office restarted
 	}
 	win.samples = append(win.samples, cur)
@@ -350,27 +411,41 @@ func (w *Watcher) lookAtMetrics(ctx context.Context, now time.Time) []Result {
 	take(checkErrors, detail)
 
 	if capacity := m["dearpost_cache_capacity_bytes"]; capacity > 0 {
-		p, detail := int((m["dearpost_cache_used_bytes"]+m["dearpost_cache_held_bytes"])*100/capacity), ""
-		if p >= lim.CachePercent {
-			detail = seenCache(p)
+		p := (m["dearpost_cache_used_bytes"] + m["dearpost_cache_held_bytes"]) * 100 / capacity
+		detail := w.fills(now, fullCache, p, seenCache(int(p)))
+		if p < float64(lim.CachePercent) {
+			detail = ""
 		}
-		take(checkCache, detail).Certain = p >= 95
+		take(checkCache, detail).Certain = p >= certainPercent
 	}
-	detail = ""
-	if n := int(m["dearpost_streams_open"]); lim.Streams > 0 && n*100 >= lim.Streams*lim.StreamsPercent {
-		detail = seenStreams(n, lim.Streams)
+	w.streams = int(m["dearpost_streams_open"])
+	if n := w.streams; lim.Streams > 0 {
+		p := float64(n) * 100 / float64(lim.Streams)
+		detail := w.fills(now, fullStreams, p, seenStreams(n, lim.Streams))
+		if p < float64(lim.StreamsPercent) {
+			detail = ""
+		}
+		take(checkStreams, detail).Certain = p >= certainPercent
 	}
-	take(checkStreams, detail)
 	detail = ""
 	if d := time.Duration(m["dearpost_writer_p999_seconds"] * float64(time.Second)); d > time.Duration(lim.Writer) {
 		detail = seenWriter(d)
 	}
 	take(checkWriter, detail)
+	if _, ok := m["dearpost_writer_busy_seconds_total"]; ok && now.Sub(first.at) >= minWriting {
+		p := (cur.writing - first.writing) * 100 / now.Sub(first.at).Seconds()
+		detail := w.fills(now, fullWriter, p, seenWriting(int(p)))
+		if p < float64(lim.CeilingPercent) {
+			detail = ""
+		}
+		take(checkWriter, detail).Certain = p >= certainPercent
+	}
 	detail = ""
 	if d := time.Duration(m["dearpost_returns_oldest_pending_seconds"] * float64(time.Second)); d > time.Duration(lim.Returns) {
 		detail = seenReturns(d)
 	}
 	take(checkReturns, detail)
+	out = append(out, w.refused(now, &w.officeRefused, officeRefused(m), func(string) int { return 0 }))
 
 	// The log: whether a new epoch comes, and what the office says of it.
 	detail = ""

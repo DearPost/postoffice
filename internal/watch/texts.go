@@ -6,7 +6,10 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"net"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -34,6 +37,10 @@ const (
 	checkErrors      = "errors"
 	checkCache       = "cache"
 	checkStreams     = "streams"
+	checkConnections = "connections"
+	checkBoxMemory   = "container memory"
+	checkRefusals    = "refusals"
+	checkFirewall    = "firewall"
 	checkRestarts    = "restarts"
 	checkPush        = "push"
 	checkSignals     = "signals"
@@ -89,6 +96,10 @@ var texts = []text{
 		"метрики dearpost_cache_ и docs/envelopes.md: кто его занимает и хватает ли размера."},
 	{checkStreams, "на %s открыто почти столько приложений, сколько он выдержит", "на %s было открыто почти столько приложений, сколько он выдержит",
 		"docs/deploy.md, раздел о размере сервера: free -m и метрика dearpost_streams_open. Пора брать сервер больше."},
+	{checkConnections, "на %s занято почти столько соединений, сколько он держит", "на %s было занято почти столько соединений, сколько он держит",
+		"если открытых приложений (dearpost_streams_open) стало больше, мы выросли: пора брать сервер больше. Если нет, кто-то держит пустые соединения: sh /opt/dearpost/firewall.sh status покажет, сколько их не пустили."},
+	{checkBoxMemory, "контейнеру на %s почти не хватает памяти", "контейнеру на %s почти не хватало памяти",
+		"docker stats --no-stream и метрики dearpost_memory_. Если приложений стало больше, поднять --memory в настройках сервера, пока free -m показывает запас, а потом брать сервер больше."},
 	{checkRestarts, "контейнер на %s перезапускается", "контейнер на %s перезапускался",
 		"docker logs --tail 100 этого контейнера; dmesg | grep -i oom, если ему не хватило памяти."},
 	{checkPush, "шлюз уведомлений на %s не отвечает", "шлюз уведомлений на %s не отвечал",
@@ -107,6 +118,10 @@ var texts = []text{
 		"timedatectl: включена ли синхронизация времени."},
 	{checkBackup, "на %s нет свежей резервной копии", "на %s не было свежей резервной копии",
 		"задание резервного копирования: его журнал и когда оно запускалось."},
+	{checkRefusals, "на %s пределы снова и снова отказывают", "на %s пределы снова и снова отказывали",
+		"посмотреть, похоже это на рост или на натиск. Если сетей мало, а приложений не прибавилось, кто-то давит на сервер, и предел делает своё дело: менять ничего не нужно, разве что это длится днями. Если приложений и людей стало больше, предел пора поднять или взять сервер больше. Числа и причины пределов: operations/README.md и docs/limits.md."},
+	{checkFirewall, "на %s не действуют пределы для соединений", "на %s не действовали пределы для соединений",
+		"sh /opt/dearpost/firewall.sh status и systemctl status dearpost-firewall. Всё работает, но один человек может занять весь сервер."},
 	{checkMetrics, "отделение на %s не показывает свои числа", "отделение на %s не показывало свои числа",
 		"запущено ли отделение с -metrics-listen и пускает ли его сокет наблюдателя."},
 	{checkWatcher, "на %s не работает второй наблюдатель", "на %s не работал второй наблюдатель",
@@ -337,8 +352,9 @@ type weekServer struct {
 	Down     bool // not working now
 	Rounds   int
 	Answered int
-	Facts    *ServerFacts // nil: its watcher does not answer
-	CertDays int          // -1: not known
+	Facts    *ServerFacts   // nil: its watcher does not answer
+	Refused  map[string]int // by its limits
+	CertDays int            // -1: not known
 }
 
 type weekLetter struct {
@@ -435,6 +451,7 @@ func (w *writer) week(l weekLetter) Letter {
 			b.WriteString("  " + title(strings.Join(facts, ", ")) + ".\n")
 		}
 	}
+	b.WriteString(ceilings(l.Servers))
 	if len(l.Incidents) > 0 {
 		b.WriteString("\nСбои, которые прошли:\n")
 		const most = 20
@@ -451,6 +468,109 @@ func (w *writer) week(l weekLetter) Letter {
 	}
 	fmt.Fprintf(&b, "\nЭто письмо приходит %s. Если оно не пришло, проверьте самого наблюдателя.\n", weekdays[l.Day])
 	return Letter{Kind: kindWeek, Subject: subjectName + subject, Body: b.String(), At: l.Now}
+}
+
+// ceilings is the part of the weekly letter that says how near each server
+// is to its ends, and what comes first.
+func ceilings(servers []weekServer) string {
+	var b strings.Builder
+	for _, s := range servers {
+		if s.Facts == nil || len(s.Facts.Full) == 0 {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("\nСколько осталось до потолка: самое большое за неделю, 100% значит, что больше некуда.\n")
+		}
+		fmt.Fprintf(&b, "%s:\n", s.Name)
+		first := s.Facts.Full[0]
+		for _, f := range s.Facts.Full {
+			fmt.Fprintf(&b, "- %s: %s", nameOfFull(f.What), wholePercent(f.High))
+			if f.Weeks > 0 {
+				b.WriteString(", при таком росте хватит примерно на " + ahead(f.Weeks))
+				if first.Weeks == 0 || f.Weeks < first.Weeks {
+					first = f
+				}
+			}
+			b.WriteString("\n")
+		}
+		if first.Weeks > 0 {
+			fmt.Fprintf(&b, "  Первым до потолка дойдёт: %s, примерно через %s.\n", nameOfFull(first.What), ahead(first.Weeks))
+		} else {
+			fmt.Fprintf(&b, "  Ближе всего к потолку: %s. Срок назвать нельзя: ровного роста нет.\n", nameOfFull(first.What))
+		}
+		if len(s.Refused) > 0 {
+			names := slices.SortedFunc(maps.Keys(s.Refused), func(x, y string) int {
+				if d := s.Refused[y] - s.Refused[x]; d != 0 {
+					return d
+				}
+				return strings.Compare(x, y)
+			})
+			var parts []string
+			for _, n := range names[:min(5, len(names))] {
+				parts = append(parts, fmt.Sprintf("%s, %d", nameOfLimit(n), s.Refused[n]))
+			}
+			fmt.Fprintf(&b, "  Пределы отказывали: %s.\n", strings.Join(parts, "; "))
+		}
+	}
+	return b.String()
+}
+
+var fullNames = map[string]string{
+	fullDisk:        "место на диске",
+	fullMemory:      "память сервера",
+	fullStreams:     "открытые приложения",
+	fullConnections: "соединения веб-сервера",
+	fullTracked:     "соединения в таблице ядра",
+	fullCache:       "кэш писем",
+	fullWriter:      "время записи в базу",
+}
+
+func nameOfFull(what string) string {
+	if box, ok := strings.CutPrefix(what, fullBox); ok {
+		return "память контейнера " + box
+	}
+	if n, ok := fullNames[what]; ok {
+		return n
+	}
+	return what
+}
+
+// limitNames says what a limit refused.
+var limitNames = map[string]string{
+	"firewall-new":   "слишком частые новые соединения с одного адреса",
+	"firewall-open":  "слишком много соединений с одного адреса",
+	"firewall-out":   "контейнер открывал почтовый порт или закрытую сеть",
+	"web-streams":    "больше открытых приложений, чем держит сервер",
+	"web-together":   "слишком много запросов разом с одного адреса",
+	"web-requests":   "слишком частые запросы с одного адреса",
+	"web-full":       "у веб-сервера кончились соединения",
+	"network":        "слишком много запросов разом от одного человека или адреса",
+	"outbound":       "слишком много вызовов к другим отделениям",
+	"cache-sender":   "один отправитель занял свою долю кэша",
+	"cache-domain":   "одно чужое отделение заняло свою долю кэша",
+	"cache-remote":   "чужие отделения заняли свою долю кэша",
+	"cache-total":    "кэш писем полон",
+	"cache-physical": "кэш писем полон",
+	"cache-busy":     "слишком много писем принималось сразу",
+	"cache-memory":   "отделению не хватило памяти на приём",
+}
+
+func nameOfLimit(limit string) string {
+	if n, ok := limitNames[limit]; ok {
+		return n
+	}
+	return "предел отделения " + strings.TrimPrefix(limit, "office-")
+}
+
+// wholePercent writes a use so that it is never better than the truth.
+func wholePercent(p float64) string { return fmt.Sprintf("%d%%", int(math.Ceil(p))) }
+
+// ahead writes about how long something is off.
+func ahead(weeks int) string {
+	if weeks < 9 {
+		return count(weeks, "неделю", "недели", "недель")
+	}
+	return count(int(math.Round(float64(weeks)*7/30.4)), "месяц", "месяца", "месяцев")
 }
 
 // reviewLine is what the weekly letter says about one post office of others.
@@ -551,6 +671,38 @@ func seenCache(p int) string { return fmt.Sprintf("занято %d%%", p) }
 func seenStreams(n, limit int) string {
 	return fmt.Sprintf("открыто %d из %d, это %d%%", n, limit, n*100/limit)
 }
+func seenWeekAgo(percent float64) string {
+	return ", неделю назад было " + wholePercent(percent)
+}
+func seenKilled(times int) string {
+	return fmt.Sprintf("ядро остановило программу, которой не хватило памяти, %s", count(times, "раз", "раза", "раз"))
+}
+func seenTracked(n, most int) string {
+	return fmt.Sprintf("ядро помнит %d соединений из %d, это %d%%", n, most, n*100/most)
+}
+func seenConnections(n, most int) string {
+	return fmt.Sprintf("веб-сервер держит %d соединений из %d, это %d%%", n, most, n*100/most)
+}
+func seenBoxMemory(name string, mb, most uint64) string {
+	return fmt.Sprintf("%s: занято %d МБ из %d, это %d%%", name, mb, most, mb*100/most)
+}
+func seenWriting(p int) string {
+	return fmt.Sprintf("база занята записью %d%% времени", p)
+}
+
+// seenRefused says how often a limit refused within ten minutes, and what
+// it looks like; from is from how many networks, 0 if that is not known.
+func seenRefused(limit string, n, from int) string {
+	s := fmt.Sprintf("%s, за десять минут %s", nameOfLimit(limit), count(n, "отказ", "отказа", "отказов"))
+	switch {
+	case limit == "firewall-out" || from == 0:
+	case from <= 3:
+		s += fmt.Sprintf(" из %s, похоже на натиск", count(from, "сети", "сетей", "сетей"))
+	default:
+		s += fmt.Sprintf(" из %s, похоже на рост или на натиск со многих сторон", count(from, "сети", "сетей", "сетей"))
+	}
+	return s
+}
 func seenWriter(d time.Duration) string {
 	return "самые долгие записи ждут " + seconds(d.Round(time.Second))
 }
@@ -587,6 +739,7 @@ const (
 	seenNoSTARTTLS  = "нет шифрования (STARTTLS)"
 	seenStalledLog  = "свидетель журнала не получает от него изменений"
 	seenNoQueue     = "Postfix не отвечает"
+	seenNoFirewall  = "правил нет в ядре"
 	probeAddress    = "проверочный адрес"
 )
 

@@ -95,6 +95,7 @@ type Directory struct {
 type Inside struct {
 	Disks      []string `json:"disks"`      // a path on each file system
 	Metrics    string   `json:"metrics"`    // the office's -metrics-listen: unix:/path or host:port
+	Web        string   `json:"web"`        // where nginx shows its stub_status to this server only
 	Facts      string   `json:"facts"`      // the file `dearpost-watch facts` writes
 	Containers []string `json:"containers"` // that must run
 	Queue      bool     `json:"queue"`      // look at the Postfix queue
@@ -112,6 +113,12 @@ type Facts struct {
 	// PushGateway is the container of a push gateway, whose log tells how
 	// many signals Apple and Google took.
 	PushGateway string `json:"push_gateway"`
+	// Firewall is the program nft, if the table inet dearpost limits what
+	// one network may open. WebRefusals is a socket to which nginx tells
+	// what it refuses, and WebGroup the group nginx runs in.
+	Firewall    string `json:"firewall"`
+	WebRefusals string `json:"web_refusals"`
+	WebGroup    string `json:"web_group"`
 }
 
 // Limits are the figures from which something counts as wrong.
@@ -127,11 +134,18 @@ type Limits struct {
 	CachePercent    int      `json:"cache_percent"`
 	// Streams is how many open apps the server is meant to carry, which only
 	// its operator can know (docs/deploy.md); 0: they are not counted.
-	Streams        int      `json:"streams"`
-	StreamsPercent int      `json:"streams_percent"`
-	Writer         Duration `json:"writer"`  // the database writer's 99.9th percentile over an hour: on a quiet office its slowest write
-	Returns        Duration `json:"returns"` // the oldest return that waits
-	Queue          int      `json:"queue"`   // messages in the Postfix queue
+	Streams        int `json:"streams"`
+	StreamsPercent int `json:"streams_percent"`
+	// Connections is how many nginx holds at most: its workers times
+	// worker_connections; 0: they are not counted.
+	Connections int `json:"connections"`
+	// CeilingPercent is from where the use of connections, of a container's
+	// memory and of the database writer counts as near the end.
+	CeilingPercent int      `json:"ceiling_percent"`
+	Refusals       int      `json:"refusals"` // by one limit in ten minutes
+	Writer         Duration `json:"writer"`   // the database writer's 99.9th percentile over an hour: on a quiet office its slowest write
+	Returns        Duration `json:"returns"`  // the oldest return that waits
+	Queue          int      `json:"queue"`    // messages in the Postfix queue
 	QueueAge       Duration `json:"queue_age"`
 	BackupAge      Duration `json:"backup_age"`
 }
@@ -141,7 +155,7 @@ func defaultLimits() Limits {
 	return Limits{
 		CertificateDays: 14, HeadAge: Duration(75 * time.Minute),
 		DiskPercent: 85, DiskFullPercent: 95, MemoryPercent: 6, ClockOffset: Duration(30 * time.Second),
-		Errors: 20, ErrorsPercent: 10, CachePercent: 70, StreamsPercent: 70, Writer: Duration(5 * time.Second), Returns: 48 * h,
+		Errors: 20, ErrorsPercent: 10, CachePercent: 70, StreamsPercent: 70, CeilingPercent: 70, Refusals: 20, Writer: Duration(5 * time.Second), Returns: 48 * h,
 		Queue: 200, QueueAge: h, BackupAge: 48 * h,
 	}
 }
@@ -266,6 +280,9 @@ func (c *Config) check() error {
 	}
 	if c.Serve != nil && (!names[c.Serve.Peer] || c.Serve.Peer == c.Server || c.Serve.Listen == "" || c.Serve.Secret == "") {
 		bad("serve needs listen, secret and peer, the name of another server")
+	}
+	if c.Facts != nil && c.Facts.WebRefusals != "" && c.Facts.WebGroup == "" {
+		bad("facts: web_refusals needs web_group")
 	}
 	if c.Mail != nil {
 		if c.Mail.Addresses == "" {

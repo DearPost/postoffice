@@ -130,6 +130,10 @@ func (s *Store) IsRepeat(ctx context.Context, sender string, sum []byte) (bool, 
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
+	if err == nil {
+		// The first copy may have been accepted a moment ago.
+		err = s.wal.settled()
+	}
 	return err == nil, err
 }
 

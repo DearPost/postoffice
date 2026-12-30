@@ -122,7 +122,7 @@ func extentsLen(exts []extent) (n int64) {
 // upload is also written to the database before BeginUpload returns, or
 // ErrUploads if the sender has spec.Open of them.
 func (s *Store) BeginUpload(ctx context.Context, spec UploadSpec) (*Upload, error) {
-	if err := s.area.sync.Broken(); err != nil {
+	if err := s.Healthy(); err != nil {
 		return nil, err
 	}
 	if spec.Size < 0 || spec.Size > maxBody {
@@ -251,7 +251,7 @@ func (u *Upload) dropPart() {
 // reads the database, so a request may resume an upload before its body
 // is read.
 func (s *Store) ResumeUpload(ctx context.Context, id []byte, sender string) (*Upload, error) {
-	if err := s.area.sync.Broken(); err != nil {
+	if err := s.Healthy(); err != nil {
 		return nil, err
 	}
 	var m itemMeta
@@ -627,7 +627,7 @@ func (u *Upload) Commit(ctx context.Context, c Commit) error {
 	}
 	tag := s.repeatTag(u.sender, c.Sum)
 	repeat := false
-	err := s.wtx(wctx, func(w *wtx) error {
+	err := u.end(wctx, func(w *wtx) error {
 		repeat = false
 		if u.res != nil {
 			if err := w.persist(u.res); err != nil {
@@ -721,6 +721,17 @@ func (u *Upload) Commit(ctx context.Context, c Commit) error {
 	return nil
 }
 
+// end runs the transaction that ends the upload. One request's upload was
+// never in the database before, so it shares the flush. A resumable one
+// frees blocks at once that its row on the disk still names: the row must
+// not come back.
+func (u *Upload) end(ctx context.Context, fn func(*wtx) error) error {
+	if u.resum {
+		return u.s.wtx(ctx, fn)
+	}
+	return u.s.sharedTx(ctx, fn)
+}
+
 // uploadDone remembers a resumable upload as finished.
 func (w *wtx) uploadDone(u *Upload) error {
 	if !u.resum {
@@ -751,7 +762,7 @@ func (u *Upload) Finish(ctx context.Context, sum []byte, expires, tags int64) er
 	s := u.s
 	u.dropPart()
 	tag := s.repeatTag(u.sender, sum)
-	err := s.wtx(context.WithoutCancel(ctx), func(w *wtx) error {
+	err := u.end(context.WithoutCancel(ctx), func(w *wtx) error {
 		if err := w.uploadDone(u); err != nil {
 			return err
 		}
@@ -785,6 +796,9 @@ func (s *Store) UploadDone(ctx context.Context, id []byte, sender string) (time.
 	err := s.rs.uploadDone.QueryRowContext(ctx, s.uploadTag(sender, id), s.now().Unix()).Scan(&expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil
+	}
+	if err == nil {
+		err = s.wal.settled()
 	}
 	if err != nil {
 		return time.Time{}, false, err

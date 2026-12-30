@@ -107,7 +107,7 @@ Do the same after any other way back, such as a snapshot of the whole server.
 
 ## Durability and lost files
 
-- Accepted envelopes survive a power cut: commits reach the disk before the office answers. On macOS this takes `F_FULLFSYNC`, which the office uses; macOS is still meant for development, Linux for production. Other systems are refused at start, because the cache cannot be reserved there.
+- Accepted envelopes survive a power cut: commits reach the disk before the office answers. Letters, acknowledgements and prekeys that arrive together share one flush of the disk; everything else, above all the key transparency log, has its own. If a flush ever fails, the office takes no more writes until it is restarted, `/readyz` answers 503, and nothing it answered is lost. On macOS this takes `F_FULLFSYNC`, which the office uses; macOS is still meant for development, Linux for production. Other systems are refused at start, because the cache cannot be reserved there.
 - The cache file holds only sealed bodies, each under its own key that lives in the database. If the file is lost, the office starts with an empty cache and the senders of the lost letters get a return and send again.
 - `hash.key` (mode 0600, next to the database) keys the hashes under which the office keeps charges, repeat tags and finished uploads, so that a copy of the database alone cannot test them against addresses. Leave it out of backups. If it is lost, the office makes a new one: shares start empty, letters sent before are no longer recognised as repeats, and nothing else changes.
 - Two offices cannot share one database: the second refuses to start, even with another `-cache-path`.

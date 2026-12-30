@@ -36,8 +36,8 @@ import (
 // Freed extents do not go back to the free index at once: a reader that
 // looked up an item before it was deleted may still be reading its blocks.
 // They wait in limbo until every read that started before the free has
-// finished (a read generation counter), then the next writer transaction
-// puts them back.
+// finished (a read generation counter) and the free is on the disk, then
+// the next writer transaction puts them back.
 
 // Item states.
 const (
@@ -237,14 +237,29 @@ func (w *wtx) query(st *sql.Stmt, args ...any) (*sql.Rows, error) {
 // Its time, from the call to the end of the commit, is counted for the
 // answer step (latency.go): what a request that stores something waits
 // for, the queue for the writer included.
+//
+// It is on the disk when wtx returns, and all it rests on was before it
+// began. The frequent operations use sharedTx (flush.go).
 func (s *Store) wtx(ctx context.Context, fn func(*wtx) error) error {
 	start := time.Now()
+	defer func() { s.lat.observe(s.now(), time.Since(start)) }()
+	_, err := s.write(ctx, false, fn)
+	return err
+}
+
+// write runs fn in a writer transaction, a shared one or not, and returns
+// how many shared commits were visible at its end.
+func (s *Store) write(ctx context.Context, shared bool, fn func(*wtx) error) (seen uint64, err error) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	defer func() { s.lat.observe(s.now(), time.Since(start)) }()
+	defer func() { seen = s.wal.made.Load() }()
+	if err := s.begin(ctx, shared); err != nil {
+		return 0, err
+	}
+	defer s.known.ended()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	w := &wtx{tx: tx, ctx: ctx, s: s}
 	committed := false
@@ -261,14 +276,14 @@ func (s *Store) wtx(ctx context.Context, fn func(*wtx) error) error {
 	}()
 	if s.pinsWaiting.Load() > 0 {
 		if err := w.writePins(); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if err := fn(w); err != nil {
-		return err
+		return 0, err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
+	if err := s.commit(tx); err != nil {
+		return 0, err
 	}
 	committed = true
 	if w.seq != 0 {
@@ -281,12 +296,12 @@ func (s *Store) wtx(ctx context.Context, fn func(*wtx) error) error {
 		s.limbo = append(s.limbo[:0:0], s.limbo[w.released:]...)
 	}
 	if len(w.freed) > 0 {
-		s.limbo = append(s.limbo, limboEntry{tag: s.guard.advance(), exts: w.freed})
+		s.limbo = append(s.limbo, limboEntry{tag: s.guard.advance(), commit: s.wal.made.Load(), exts: w.freed})
 	}
 	if w.released > 0 || len(w.freed) > 0 {
 		s.limboChanged()
 	}
-	return nil
+	return 0, nil
 }
 
 // ----- read generations and limbo -----
@@ -348,15 +363,18 @@ func (g *readGuard) safe(tag uint64) bool {
 }
 
 type limboEntry struct {
-	tag  uint64
-	exts []extent
+	tag    uint64
+	commit uint64 // the shared commits up to the one that freed them
+	exts   []extent
 }
 
 // releaseLimbo returns to the free index the freed extents no reader can
-// still be looking at. Tags grow with each entry, so these are a prefix.
+// still be looking at, once the commit that freed them is on the disk
+// (flush.go). Tags and commits grow with each entry, so these are a
+// prefix.
 func (w *wtx) releaseLimbo() error {
 	for _, e := range w.s.limbo[w.released:] {
-		if !w.s.guard.safe(e.tag) {
+		if !w.s.guard.safe(e.tag) || !w.s.wal.covers(e.commit) {
 			break
 		}
 		for _, x := range e.exts {
@@ -911,7 +929,7 @@ func (s *Store) AckMany(ctx context.Context, acks []AckRef) error {
 	if len(acks) == 0 {
 		return nil
 	}
-	return s.wtx(ctx, func(w *wtx) error {
+	return s.sharedTx(ctx, func(w *wtx) error {
 		if err := w.ackedPast(acks); err != nil {
 			return err
 		}
@@ -1303,8 +1321,13 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	return st, err
 }
 
-// Healthy returns an error if the cache can no longer store safely.
-func (s *Store) Healthy() error { return s.area.sync.Broken() }
+// Healthy returns an error if the store can no longer store safely.
+func (s *Store) Healthy() error {
+	if err := s.area.sync.Broken(); err != nil {
+		return err
+	}
+	return s.wal.Broken()
+}
 
 // Maintain returns freed space to the free index, removes reservations
 // left by failed cleanups, after the operator shrank the cache cuts the
@@ -1343,6 +1366,9 @@ func (s *Store) truncateWAL(ctx context.Context, force bool) error {
 	// A writer may wait for it as for another writer: its time counts
 	// for the answer step too.
 	defer func() { s.lat.observe(s.now(), time.Since(start)) }()
+	if err := s.begin(ctx, false); err != nil {
+		return err
+	}
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err

@@ -4,7 +4,7 @@ Health checks, metrics, logs and shutdown of a running post office.
 
 ## Health checks
 
-`/healthz` answers 200 while the process can serve; `/readyz` answers 503 while the office shuts down or when the cache can no longer be written safely. Both are on `-metrics-listen` and also on the public listener.
+`/healthz` answers 200 while the process can serve; `/readyz` answers 503 while the office shuts down or when the cache or the database can no longer be written safely: the disk failed a flush, and the office must be restarted once the disk is well. Both are on `-metrics-listen` and also on the public listener.
 
 ## Metrics
 

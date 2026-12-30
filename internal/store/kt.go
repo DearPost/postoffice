@@ -383,9 +383,8 @@ type ktState struct {
 
 // durableTx runs fn in a writer transaction that is on disk when it
 // returns, as anything the office or a witness signs and hands out
-// afterwards must be. The database runs with synchronous=FULL (Open), so
-// every commit syncs the write-ahead log, and with it every commit before
-// it.
+// afterwards must be: tx commits with synchronous=FULL, and begins only
+// once every commit before it is on disk (flush.go).
 func (s *Store) durableTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	return s.tx(ctx, fn)
 }

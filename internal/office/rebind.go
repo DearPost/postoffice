@@ -299,7 +299,12 @@ func (o *Office) handleRebindCancel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	o.cancelRebind(w, r, a.record, body, a.deviceID)
+	cur, err := o.recordOf(r.Context(), a)
+	if err != nil {
+		o.authFailed(w, err)
+		return
+	}
+	o.cancelRebind(w, r, cur, body, a.deviceID)
 }
 
 // cancelRebind restores the previous identity of the address whose

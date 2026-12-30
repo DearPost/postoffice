@@ -80,7 +80,14 @@ Anyone can make handles of made-up tokens, and calls with invalid tokens count a
 - A registrable domain that is not established gets 10 such pushes an hour. A push that is accepted, or fails for a reason not of the token, gives its unit back, so the first pushes to the real devices of a new post office pass.
 - A domain, established or not, whose pushes to such tokens were invalid more than a fifth of the time, of at least 20 within the current and the previous hour, gets one an hour until the share is below again.
 
-Tokens that a push was accepted for are never held up. Refused pushes are answered `later`.
+Tokens that a push was accepted for are never held up. Refused pushes are answered `later` and counted in the log line of every ten minutes: `unproven_refused` for the first limit, `cut_refused` for the second.
+
+Two kinds of pushes are not held up by the second limit:
+
+- **Handles from before a restart.** Which tokens were accepted is in memory only: written down, it would say which devices were woken. So a handle made before the gateway started, or within a day after, is held up only once more than 100 pushes of its domain were invalid within the two hours. The time a handle was made is inside the handle, and nothing more is stored.
+- **Security notices** of a post office of the directory. They warn a person that somebody takes over the address, and must not wait because of another person's tokens. Notices to tokens that turn out invalid are bounded: 20 an hour per registrable domain, and past that they wait like the rest.
+
+The reference post office keeps its people from getting this far: a device with 3 invalid tokens in a day, or a person with 4, registers the next one later ([Limits](limits.md#push-tokens)). So the devices of one person alone hardly get past a fifth of 20.
 
 ## Post office keys
 
@@ -159,7 +166,7 @@ Anyone can open a connection and name any domain; anyone who owns a domain can r
 | Signal and registration rates | Authenticated post offices | 1,000,000 handles and 200,000 registrations an hour per registrable domain | Table of 100,000 domains each; an idle one makes room | Only that domain waits |
 | Replay nonces | Authenticated post offices | Rate-derived quota per registrable domain, at most a quarter of the cache | 1,048,576 over two 20-minute generations | The older generation goes early; requests are still checked against the 5-minute clock window and the newer generation |
 | Send slots per push service | Authenticated post offices with handles | A quarter (64) per registrable domain; waiting, as many as its requests under way carry, at least 64 | 256, in turn per registrable domain; past 64 held by domains that are not established, established ones first; 2 s wait | "Later" in 30 s for the signals that found no slot |
-| Pushes to tokens never accepted | Authenticated post offices, with handles of any token | 10 an hour per registrable domain that is not established, only invalid ones spent; 1 an hour for any domain whose share of invalid ones is over a fifth | 1,048,576 accepted tokens remembered; 100,000 domains of counts | "Later"; tokens a push was accepted for are not affected |
+| Pushes to tokens never accepted | Authenticated post offices, with handles of any token | 10 an hour per registrable domain that is not established, only invalid ones spent; 1 an hour for any domain whose share of invalid ones is over a fifth, except security notices of listed post offices, and only past 100 invalid ones for handles from before a restart | 1,048,576 accepted tokens remembered; 100,000 domains of counts | "Later"; tokens a push was accepted for are not affected |
 | Push service quotas | Authenticated post offices, through the send slots | One push per device and post office per 20-minute window; the signal rate and send share above | The send slots: at most 256 calls at once per service, about 100,000 to 300,000 a minute at usual latencies, below FCM's default 600,000 a minute per project; APNs publishes no total | "Later" with the service's wait (at least a minute for FCM's quota, 5 minutes when APNs throttles a device). A quota answer never opens the circuit breaker, because it may be about one device |
 | Notices a person sees | Post offices the [directory](push-gateway.md#who-can-show-a-notice) lists | Per post office and device: one `letters` in 24 hours, three `security` in 24 hours | 1,048,576 notices; the older generation goes | An ordinary empty push instead, answered `sent`. A restart forgets the counts |
 | Push windows and gone tokens | Authenticated post offices | One window per post office and device | 1,048,576 each; the older generation goes | A device may get one extra push; a gone token costs one more call |

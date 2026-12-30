@@ -88,6 +88,7 @@ func TestGatewayUnprovenTokensOfANewDomain(t *testing.T) {
 func TestGatewayInvalidTokenRatio(t *testing.T) {
 	x := newGWTest(t, nil)
 	calls := invalidAbove(x, 0xe0)
+	x.clk.Advance(restartGrace) // see TestGatewayInvalidTokensAfterRestart
 	e := x.office("busy.example")
 	x.establish(e)
 	good := x.mustRegister(e, devToken(1))
@@ -115,8 +116,8 @@ func TestGatewayInvalidTokenRatio(t *testing.T) {
 			t.Fatalf("over the ratio: %+v", r)
 		}
 	}
-	if calls.Load()-before != 1 {
-		t.Fatalf("%d calls", calls.Load()-before)
+	if calls.Load()-before != 1 || x.gw.Stats.CutRefused.Load() != 3 {
+		t.Fatalf("%d calls, %d refusals counted", calls.Load()-before, x.gw.Stats.CutRefused.Load())
 	}
 	x.clk.Advance(x.gw.cfg.Window)
 	if r := x.signal(e, good); r[0].Status != dearpost.SignalSent {

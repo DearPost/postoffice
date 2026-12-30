@@ -88,10 +88,9 @@ type helper struct {
 }
 
 func dockerClient(socket string) *http.Client {
-	return &http.Client{Timeout: requestTime, Transport: &http.Transport{MaxIdleConns: 1, IdleConnTimeout: 2 * time.Minute,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-		}}}
+	return inside(func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	})
 }
 
 func (h *helper) collect(ctx context.Context, now time.Time) (FactsReport, error) {

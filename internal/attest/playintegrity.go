@@ -113,7 +113,7 @@ func (p *PlayIntegrity) client() *http.Client {
 	if p.Client != nil {
 		return p.Client
 	}
-	return &http.Client{Timeout: fetchTimeout}
+	return fetchClient
 }
 
 // Verify decodes token with Google and checks that it comes from our app,

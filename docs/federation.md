@@ -14,6 +14,10 @@ Post offices exchange letters over HTTPS ([protocol](https://github.com/DearPost
 
 ## Descriptors of other post offices
 
+The office connects to other post offices only at public addresses, checked when it connects, follows no redirects, and uses only an `api` that is an `https` origin (PROTOCOL.md 5.1). An office on a private network, or one without TLS in a test, has to be named with `-peer`.
+
+A request signed for a domain whose descriptor is not held makes the office fetch it before the signature can be checked. These fetches have places of their own, 64 beside the 256 for the office's own calls, so requests of others hold up no letters of people here. One network holds at most 8 of them (16 for its neighbours in a /24 or /48) and one registrable domain 8, until the fetch ends. A network whose requests fail their check has 600 such fetches an hour, 60 at once; a request that verifies takes none. Of one registrable domain, 64 descriptors are held at a time, and 256 names not heard before are taken at once and then 256 a day. Whoever finds no room gets 503 with `Retry-After`, keeps the letter and sends it again. The metric `dearpost_limit_refused_total` counts these answers as `descriptor-lookups` and `new-domains`.
+
 The descriptor held of any office keeps serving while fetches of it fail, for at most 24 hours after it was last fetched. It is dropped at once only when the domain says, through the DNS, that it has no post office: its SRV record has the target `.`, or it has no SRV record and its name does not resolve or answers 404 or 410 at `.well-known`.
 
 A failed SRV lookup (SERVFAIL, a refusal, a timeout) is not such an answer: the office takes the domain's office as down, does not ask the domain's own host in its place, and keeps the descriptor held. So do a page that is not a descriptor and any failure at the target of an SRV record. A new descriptor that verifies replaces the one held.

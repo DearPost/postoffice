@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -19,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/DearPost/postoffice/internal/outgoing"
 	"github.com/DearPost/postoffice/internal/store"
 	"github.com/DearPost/protocol/go/dearpost"
 	"github.com/DearPost/protocol/go/kt"
@@ -187,7 +189,8 @@ func (c Config) withDefaults() Config {
 		c.Logger = slog.Default()
 	}
 	if c.HTTPClient == nil {
-		c.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+		c.HTTPClient = outgoing.Public(30*time.Second, answerWait, slices.Collect(maps.Values(c.Peers))...)
+		c.HTTPClient.Timeout = 30 * time.Second
 	}
 	if c.CacheBytes == 0 {
 		c.CacheBytes = DefaultCacheBytes
@@ -384,6 +387,12 @@ type Office struct {
 	ownLookups       *limiter
 	decoyIdentity    dearpost.HybridPublicKey
 
+	// Requests of other post offices whose keys are not known here yet:
+	// the descriptors fetched for them (strangers.go), and the domains
+	// remembered per registrable domain (domainkeys.go).
+	strangers     *strangerLookups
+	newDomainKeys *limiter
+
 	// spread is the random part added to a Retry-After of a full cache
 	// (writeFull); tests set it to nothing to compare answers exactly.
 	spread func(wait time.Duration) time.Duration
@@ -542,6 +551,9 @@ func New(cfg Config) (*Office, error) {
 		identityFailures: newNarrowLimiter(identityFailuresPerHour, identityFailuresBurst, identityNetworks),
 		ownLookups:       newLimiter(ownLookupsPerHour, ownLookupsBurst),
 		decoyIdentity:    decoy.Public(),
+
+		strangers:     newStrangerLookups(cfg.Now),
+		newDomainKeys: newLimiter(newDomainKeysPerDay/24.0, newDomainKeysPerDay),
 	}
 	step := defaultAnswerStep
 	switch {
@@ -616,6 +628,12 @@ func checkRegistrationConfig(cfg *Config) error {
 	}
 	return nil
 }
+
+// answerWait is how long another post office that has a whole request may
+// take to begin its answer. It is long because the end of a letter still
+// waits in this host's send buffers, megabytes at the slowest rate allowed
+// (minOfficeRate), when the request counts as sent.
+const answerWait = 5 * time.Minute
 
 // noTimeout copies an HTTP client without its overall timeout: a call to
 // another post office carries its own deadline, as long as its body needs.

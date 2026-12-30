@@ -111,7 +111,7 @@ func TestBudgetsApart(t *testing.T) {
 func TestMemoryPlan(t *testing.T) {
 	for _, total := range []int64{minMemoryBytes, DefaultMemoryBytes, 4 << 30} {
 		send, pick, ret, unauth := memoryPlan(total)
-		if send+pick+ret+unauth != total || unauth < 8*maxSmallBody || pick < 2*memFor(inboxPageBytes) || send < 100*uploadMem || ret != returnMem {
+		if send+pick+ret+unauth+strangerMem != total || unauth < 8*maxSmallBody || pick < 2*memFor(inboxPageBytes) || send < 100*uploadMem || ret != returnMem {
 			t.Fatalf("total %d: senders %d, pickups %d, returns %d, unauthenticated %d", total, send, pick, ret, unauth)
 		}
 	}

@@ -296,8 +296,9 @@ func (w *writer) well(now time.Time, over []Problem) Letter {
 }
 
 // late tells of something that began and ended while this watcher could
-// not write: its own server was down.
-func (w *writer) late(now time.Time, over []Problem, by string) Letter {
+// not write: its own server was down, or, with putOff, it had written
+// enough for that hour.
+func (w *writer) late(now time.Time, over []Problem, by string, putOff bool) Letter {
 	first := over[0]
 	for _, p := range over {
 		if p.Check == checkServer {
@@ -309,8 +310,25 @@ func (w *writer) late(now time.Time, over []Problem, by string) Letter {
 	if first.Check != checkServer {
 		subject = "был сбой, сейчас всё работает: " + pastText(first)
 	}
+	why := "раньше письмо было неоткуда послать"
+	if putOff {
+		why = "за последний час писем и так было много"
+	}
 	return Letter{Kind: kindLate, Subject: subjectName + subject, At: now,
-		Body: "Пишу только сейчас: раньше письмо было неоткуда послать. Это видел наблюдатель на " + by + ".\n\nЧто было:\n" + w.over(over)}
+		Body: "Пишу только сейчас: " + why + ". Это видел наблюдатель на " + by + ".\n\nЧто было:\n" + w.over(over)}
+}
+
+// together makes one letter of those that waited: the newest first, then
+// the others in the order they were written.
+func (w *writer) together(ls []Letter) Letter {
+	l := ls[len(ls)-1]
+	if n := len(ls) - 1; n > 0 {
+		l.Subject += " (и ещё " + count(n, "письмо", "письма", "писем") + ")"
+	}
+	for _, o := range ls[:len(ls)-1] {
+		l.Body += "\n————————\nНаписано " + w.at(o.At) + ": " + strings.TrimPrefix(o.Subject, subjectName) + "\n\n" + o.Body
+	}
+	return l
 }
 
 // weekServer is what the weekly letter says about one server.

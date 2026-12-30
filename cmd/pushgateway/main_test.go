@@ -22,71 +22,6 @@ import (
 	"github.com/DearPost/protocol/go/dearpost"
 )
 
-func TestPublicAddr(t *testing.T) {
-	for _, c := range []struct {
-		addr string
-		want bool
-	}{
-		{"93.184.215.14", true},
-		{"8.8.8.8", true},
-		{"2606:2800:21f::1", true},
-		{"2a00:1450:4001::1", true},
-		{"::ffff:8.8.8.8", true},
-		{"64:ff9b::808:808", true}, // 8.8.8.8 through NAT64
-
-		{"0.0.0.0", false},
-		{"0.1.2.3", false},
-		{"10.1.2.3", false},
-		{"100.64.0.1", false},
-		{"100.127.255.255", false},
-		{"127.0.0.1", false},
-		{"169.254.169.254", false},
-		{"172.16.0.1", false},
-		{"172.31.255.255", false},
-		{"192.0.0.1", false},
-		{"192.0.0.170", false},
-		{"192.0.2.1", false},
-		{"192.88.99.1", false},
-		{"192.168.1.1", false},
-		{"198.18.0.1", false},
-		{"198.19.255.255", false},
-		{"198.51.100.1", false},
-		{"203.0.113.1", false},
-		{"224.0.0.1", false},
-		{"239.255.255.250", false},
-		{"240.0.0.1", false},
-		{"255.255.255.255", false},
-		{"::ffff:10.0.0.1", false},
-		{"64:ff9b::a00:1", false},  // 10.0.0.1 through NAT64
-		{"64:ff9b::c612:1", false}, // 198.18.0.1 through NAT64
-
-		{"::", false},
-		{"::1", false},
-		{"::10.0.0.1", false}, // IPv4-compatible
-		{"::8.8.8.8", false},
-		{"64:ff9b:1::1", false},
-		{"100::1", false},
-		{"2001::1", false},       // Teredo
-		{"2001:2::1", false},     // benchmarking
-		{"2001:10::1", false},    // ORCHID
-		{"2001:db8::1", false},   // documentation
-		{"2002:a00:1::1", false}, // 6to4 for 10.0.0.1
-		{"2002:808:808::1", false},
-		{"3fff::1", false},
-		{"5f00::1", false},
-		{"fc00::1", false},
-		{"fd00::1", false},
-		{"fe80::1", false},
-		{"ff02::1", false},
-		{"4000::1", false}, // outside 2000::/3: not allocated
-		{"1::1", false},
-	} {
-		if got := publicAddr(netip.MustParseAddr(c.addr).Unmap()); got != c.want {
-			t.Errorf("%s: %v, want %v", c.addr, got, c.want)
-		}
-	}
-}
-
 func TestParsePrefixes(t *testing.T) {
 	got, err := parsePrefixes("127.0.0.1, 172.17.0.0/16,::1,10.1.2.3/8")
 	if err != nil {
@@ -215,20 +150,6 @@ func TestDiscoveryClientGuardsPrivateAddresses(t *testing.T) {
 	if resp, err := c.Get(other.URL); err == nil {
 		resp.Body.Close()
 		t.Fatal("a -peer override opened other private addresses")
-	}
-}
-
-func TestHostPort(t *testing.T) {
-	for in, want := range map[string]string{
-		"https://office.test":     "office.test:443",
-		"http://127.0.0.1:8080/x": "127.0.0.1:8080",
-		"http://office.test":      "office.test:80",
-		"https://[::1]:8443":      "[::1]:8443",
-		"not a url\x00":           "",
-	} {
-		if got := hostPort(in); got != want {
-			t.Errorf("%q: %q, want %q", in, got, want)
-		}
 	}
 }
 

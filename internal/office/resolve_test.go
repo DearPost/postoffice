@@ -59,17 +59,20 @@ func TestResolverBoundsFlights(t *testing.T) {
 	release := make(chan struct{})
 	var started sync.WaitGroup
 	started.Add(maxFlights)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		started.Done()
-		<-release
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
+	srv := httptest.NewServer(http.NotFoundHandler())
 	defer srv.Close()
 	domains := make([]string, maxFlights+1)
 	for i := range domains {
 		domains[i] = fmt.Sprintf("d%d.test", i)
 	}
 	r, _ := testResolver(srv, domains...)
+	// No connections: so many at once overflow the listen queue of a busy
+	// computer, and those it drops would never start.
+	r.Client = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		started.Done()
+		<-release
+		return nil, errors.New("no answer")
+	})}
 	var wg sync.WaitGroup
 	for _, d := range domains[:maxFlights] {
 		wg.Add(1)
@@ -109,7 +112,7 @@ func TestResolverBoundsDescriptors(t *testing.T) {
 		}
 		r.cache[fmt.Sprintf("d%d.test", i)] = c
 	}
-	r.makeRoom(now)
+	r.makeRoom("new.test", now)
 	if n := len(r.cache); n != maxDescriptors/2 {
 		t.Fatalf("%d descriptors held after making room, want the %d fresh ones", n, maxDescriptors/2)
 	}
@@ -121,7 +124,7 @@ func TestResolverBoundsDescriptors(t *testing.T) {
 	for i := len(r.cache); i < maxDescriptors; i++ {
 		r.cache[fmt.Sprintf("e%d.test", i)] = cachedDescriptor{d: dearpost.OfficeDescriptor{ValidUntil: valid}, fetched: now}
 	}
-	r.makeRoom(now)
+	r.makeRoom("new.test", now)
 	if n := len(r.cache); n != maxDescriptors-1 {
 		t.Fatalf("%d descriptors held when all are fresh, want %d", n, maxDescriptors-1)
 	}
@@ -168,3 +171,8 @@ func TestResolverTakesNewerDescriptor(t *testing.T) {
 		t.Fatalf("descriptor %+v", got)
 	}
 }
+
+// roundTrip answers requests without a connection.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

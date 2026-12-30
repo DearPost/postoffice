@@ -41,7 +41,7 @@ Every flag except `-restored`, `-peer` and `-print-header-checks` can also be se
 | `-data` | Data directory: keys, database and cache. See [Data, backups, upgrades and restores](data.md) for what to back up. |
 | `-metrics-listen` | Private address for `/metrics`, `/healthz` and `/readyz`: `host:port`, for example `127.0.0.1:9090`, or `unix:/path` for a socket that only the office's user and its group can open. If it cannot be opened, the office logs an error and runs without it. |
 | `-drain-timeout` | How long a shutdown waits for requests in flight (default `25s`). |
-| `-peer domain=url` | Reach another office at a fixed URL (tests, private networks). |
+| `-peer domain=url` | Reach another office at a fixed URL (tests, private networks). Without it the office connects to other offices and witnesses only at public addresses. Through a proxy that the environment names (`HTTPS_PROXY`), the proxy decides where it connects. |
 | `-restored` | Start with this once after any restore of `postoffice.db`; see [Restoring](data.md#restoring). |
 
 ## Envelope cache and memory

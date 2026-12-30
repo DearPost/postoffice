@@ -21,6 +21,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/DearPost/postoffice/internal/office"
+	"github.com/DearPost/postoffice/internal/outgoing"
 	"github.com/DearPost/postoffice/internal/resolver"
 )
 
@@ -188,6 +189,7 @@ func run(opts *options, log *slog.Logger) error {
 			hosts = append(hosts, h)
 		}
 		m := &autocert.Manager{
+			Client:     outgoing.ACME(),
 			Prompt:     autocert.AcceptTOS,
 			HostPolicy: autocert.HostWhitelist(hosts...),
 			Cache:      autocert.DirCache(opts.data + "/acme"),

@@ -81,6 +81,9 @@ type State struct {
 	Outbox     []Letter             `json:"outbox,omitempty"`
 	Reviewed   map[string]*reviewed `json:"reviewed,omitempty"`
 	ReviewedAt time.Time            `json:"reviewed_at,omitzero"`
+	Written    []time.Time          `json:"written,omitempty"` // the letters of the last hour
+	Named      map[string]time.Time `json:"named,omitempty"`   // the problems they named
+	PutOff     bool                 `json:"put_off,omitempty"` // one in Late ended before its letter
 }
 
 // round is what one round found.
@@ -103,6 +106,12 @@ const (
 	// maxWait is how many rounds a letter waits while more seems to be
 	// going wrong, so that one cause gives one letter.
 	maxWait = 2
+	// lettersPerHour is how many letters about problems the owner gets in
+	// an hour, enough for two from their start to their end, and
+	// newsPerHour how many more when there is a problem that none of them
+	// named. What comes after that goes into the next one.
+	lettersPerHour = 4
+	newsPerHour    = 2
 	// warmUp is how many rounds a watcher does after a start before it
 	// writes the weekly letter, so that the letter knows what is wrong.
 	warmUp = 3
@@ -345,7 +354,11 @@ func (d *desk) hold(now time.Time, fetched *Report, ended []Problem) {
 			}
 		}
 		d.incident(p)
-		st.Over = append(st.Over, p)
+		if st.Told[k] {
+			st.Over = append(st.Over, p)
+		} else {
+			st.Late, st.PutOff = append(st.Late, p), true
+		}
 	}
 	for _, p := range peerEnded {
 		if _, held := st.Held[p.key()]; held {
@@ -406,6 +419,10 @@ func (d *desk) write(now time.Time) {
 		return
 	}
 	st.Waited = 0
+	if !d.mayWrite(now) {
+		return
+	}
+	late := st.Late
 	switch {
 	case fresh:
 		st.Notes = 0
@@ -414,7 +431,6 @@ func (d *desk) write(now time.Time) {
 		for k := range st.Held {
 			st.Told[k] = true
 		}
-		st.Late = nil
 	case len(held) > 0:
 		if now.Before(st.NextNote) {
 			return
@@ -423,20 +439,50 @@ func (d *desk) write(now time.Time) {
 		next := reminders[min(st.Notes, len(reminders)-1)]
 		st.NextNote = now.Add(next)
 		d.post(d.w.alarm(now, held, st.Late, true, next))
-		st.Late = nil
 	case len(st.Told) > 0:
 		over := append(st.Over, st.Late...)
 		slices.SortStableFunc(over, func(a, b Problem) int { return a.Since.Compare(b.Since) })
 		d.post(d.w.well(now, over))
-		st.Told, st.Over, st.Late = map[string]bool{}, nil, nil
+		st.Told, st.Over = map[string]bool{}, nil
 	case len(st.Late) > 0:
 		by := d.peer
 		if b := st.Late[0].By; len(b) > 0 {
 			by = b[0]
 		}
-		d.post(d.w.late(now, st.Late, by))
-		st.Late = nil
+		d.post(d.w.late(now, st.Late, by, st.PutOff))
+	default:
+		return
 	}
+	st.Late, st.PutOff = nil, false
+	st.Written = append(st.Written, now)
+	if st.Named == nil {
+		st.Named = map[string]time.Time{}
+	}
+	for _, p := range slices.Concat(held, late) {
+		st.Named[p.key()] = now
+	}
+}
+
+// mayWrite reports whether one more letter fits into this hour
+// (lettersPerHour).
+func (d *desk) mayWrite(now time.Time) bool {
+	st := d.st
+	// A time ahead of the clock is of a clock that was wrong.
+	old := func(t time.Time) bool { return t.After(now) || now.Sub(t) >= time.Hour }
+	st.Written = slices.DeleteFunc(st.Written, old)
+	maps.DeleteFunc(st.Named, func(_ string, t time.Time) bool { return old(t) })
+	switch n := len(st.Written); {
+	case n < lettersPerHour:
+		return true
+	case n >= lettersPerHour+newsPerHour:
+		return false
+	}
+	for k := range st.Held {
+		if _, named := st.Named[k]; !named && !st.Told[k] {
+			return true
+		}
+	}
+	return false
 }
 
 // post puts a letter into the outbox. One about what is wrong now takes

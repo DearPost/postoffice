@@ -12,6 +12,7 @@ import (
 	"net/mail"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 )
@@ -82,8 +83,9 @@ func (m mailer) send(msg []byte) error {
 // lateMail is from when on a letter says that it waited.
 const lateMail = 10 * time.Minute
 
-// sendOutbox sends what waits. What cannot be sent stays and is tried
-// again after 1, 2, 4, 8 and then every 15 minutes.
+// sendOutbox sends what waits, all in one email but for the weekly letter.
+// What cannot be sent stays and is tried again after 1, 2, 4, 8 and then
+// every 15 minutes.
 func (w *Watcher) sendOutbox(ctx context.Context) {
 	if w.cfg.Mail == nil {
 		return
@@ -106,8 +108,14 @@ func (w *Watcher) sendOutbox(ctx context.Context) {
 			w.mu.Unlock()
 			return
 		}
-		out[0].Trying = true
-		l := out[0]
+		var ls []Letter
+		for i := range out {
+			if i == 0 || out[0].Kind != kindWeek && out[i].Kind != kindWeek {
+				out[i].Trying = true
+				ls = append(ls, out[i])
+			}
+		}
+		l := w.desk.w.together(ls)
 		err := w.st.save(w.path(stateFile))
 		w.mu.Unlock()
 
@@ -121,10 +129,12 @@ func (w *Watcher) sendOutbox(ctx context.Context) {
 
 		w.mu.Lock()
 		if err == nil {
-			w.st.Outbox = w.st.Outbox[1:]
+			w.st.Outbox = slices.DeleteFunc(w.st.Outbox, func(o Letter) bool { return o.Trying })
 		} else {
+			for i := range w.st.Outbox {
+				w.st.Outbox[i].Trying = false
+			}
 			o := &w.st.Outbox[0]
-			o.Trying = false
 			o.Next = now.Add(min(time.Minute<<min(o.Tries, 4), 15*time.Minute))
 			o.Tries++
 			w.log.Error("a letter cannot be sent; it is kept and tried again", "err", err, "tries", o.Tries)

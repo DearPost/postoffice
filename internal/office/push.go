@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DearPost/postoffice/internal/outgoing"
 	"github.com/DearPost/postoffice/internal/store"
 	"github.com/DearPost/protocol/go/dearpost"
 )
@@ -61,6 +62,15 @@ const (
 	gatewayRetryMax     = 5 * time.Minute
 	gatewayDown         = time.Minute // Retry-After for devices when the gateway is unreachable
 	maxGatewayResponse  = 256 << 10
+
+	// Push tokens of a device, and of a person, that the push service may
+	// call invalid in a day before the next registration waits. An honest
+	// device has one in months, when its app is removed. The gateway slows
+	// the new devices of the whole post office once more than a fifth of at
+	// least 20 tokens were invalid; one person alone hardly gets there.
+	goneTokensPerDevice = 3
+	goneTokensPerPerson = 4
+
 	maxPushRegisterBody = 8 << 10
 )
 
@@ -69,6 +79,10 @@ type pushState struct {
 	client   *http.Client
 	limit    *limiter // registrations per device
 	poke     chan struct{}
+
+	// Invalid tokens per device and per person (goneTokensPerDevice), of
+	// those that had one, in memory only.
+	goneDevice, gonePerson *limiter
 
 	round     sync.Mutex // one sending round at a time
 	roundSize int        // rows per round: pushRound
@@ -97,18 +111,16 @@ type gatewayState struct {
 
 func newPushState(urls []string) (*pushState, error) {
 	p := &pushState{
-		client: &http.Client{
-			Timeout: time.Minute,
-			// A redirect would change the signed path; gateways do not
-			// redirect.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-		limit:     newLimiter(20, 10),
-		poke:      make(chan struct{}, 1),
-		descs:     map[string]*gatewayState{},
-		tickets:   map[gatewayDomain]string{},
-		roundSize: pushRound,
+		client:     outgoing.Client(time.Minute),
+		limit:      newLimiter(20, 10),
+		goneDevice: newLimiter(goneTokensPerDevice/24.0, goneTokensPerDevice),
+		gonePerson: newLimiter(goneTokensPerPerson/24.0, goneTokensPerPerson),
+		poke:       make(chan struct{}, 1),
+		descs:      map[string]*gatewayState{},
+		tickets:    map[gatewayDomain]string{},
+		roundSize:  pushRound,
 	}
+	p.client.CheckRedirect = outgoing.NoRedirect // gateways do not redirect
 	for _, u := range urls {
 		if u = strings.TrimSpace(u); u == "" {
 			continue
@@ -190,6 +202,8 @@ func (o *Office) sendPushes(ctx context.Context) error {
 			return err
 		}
 		o.push.limit.cleanup(now)
+		o.push.goneDevice.cleanup(now)
+		o.push.gonePerson.cleanup(now)
 		o.push.lastPrune = now
 	}
 	// A notice that cannot be raised holds up no ordinary signal.
@@ -365,6 +379,8 @@ func (o *Office) signalBatch(ctx context.Context, gateway, domain, notice string
 		case dearpost.SignalSent:
 			updates = append(updates, store.PushUpdate{DeviceID: r.DeviceID, Gen: r.Gen, Action: store.PushDone, Rest: r.Rest})
 		case dearpost.SignalGone:
+			o.push.goneDevice.charge(string(r.DeviceID), now)
+			o.push.gonePerson.charge(o.person(ctx, r.Address), now)
 			updates = append(updates, store.PushUpdate{DeviceID: r.DeviceID, Gen: r.Gen, Action: store.PushGone, Handle: r.Handle})
 		case dearpost.SignalLater:
 			wait := laterDelay(time.Duration(min(res.RetryAfter, 1<<31))*time.Second, r.Attempts)
@@ -589,6 +605,14 @@ func (o *Office) handlePushRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	now := o.cfg.Now()
 	if ok, wait := o.push.limit.allow(string(a.deviceID), now); !ok {
+		retryAfter(w, wait)
+		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
+		return
+	}
+	_, wait := o.push.goneDevice.peek(string(a.deviceID), now)
+	_, waitPerson := o.push.gonePerson.peek(a.person, now)
+	if wait = max(wait, waitPerson); wait > 0 {
+		o.metrics.hitLimit("push-tokens")
 		retryAfter(w, wait)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
 		return

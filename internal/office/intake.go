@@ -48,6 +48,8 @@ var (
 //
 //   - unauth: small bodies not yet authenticated, 1/16, at least 16 MiB;
 //   - ret: the return workers' calls to other post offices, returnMem;
+//   - strangerMem, for descriptors fetched for requests of strangers
+//     (strangers.go), which their number bounds;
 //   - pick: devices picking up their envelopes (inbox pages, streams, item
 //     downloads, acknowledgements) and managing their address, 1/4 of the
 //     rest, at least 4 MiB;
@@ -60,7 +62,7 @@ var (
 // tell when a recipient is online (PROTOCOL.md, section 8.2).
 func memoryPlan(total int64) (send, pick, ret, unauth int64) {
 	unauth = max(total/16, 16*maxSmallBody)
-	main := total - unauth - returnMem
+	main := total - unauth - returnMem - strangerMem
 	pick = max(main/4, 4*maxSmallBody)
 	return main - pick, pick, returnMem, unauth
 }
@@ -507,6 +509,7 @@ func (o *Office) readOfficeBody(w http.ResponseWriter, r *http.Request, p *dearp
 }
 
 func (o *Office) authFailed(w http.ResponseWriter, err error) {
+	var tooMany *errNewDomains
 	switch {
 	case errors.Is(err, errUnauthorized):
 		writeErr(w, http.StatusUnauthorized, dearpost.ErrCodeUnauthorized, "")
@@ -514,6 +517,12 @@ func (o *Office) authFailed(w http.ResponseWriter, err error) {
 		// Many post offices seen for the first time at once: their keys
 		// are pinned in a moment.
 		o.refuseBusy(w)
+	case errors.Is(err, errLookupsBusy):
+		o.metrics.hitLimit("descriptor-lookups")
+		o.writeFull(w, busyRetry)
+	case errors.As(err, &tooMany):
+		o.metrics.hitLimit("new-domains")
+		o.writeFull(w, tooMany.wait)
 	case errors.Is(err, errKeyWaits):
 		retryAfter(w, keyWaitRetry)
 		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeOfficeDown, "the domain has a new domain key, which does not count here yet")
@@ -550,7 +559,7 @@ func (o *Office) officeFromHead(w http.ResponseWriter, r *http.Request, p *dearp
 }
 
 func (o *Office) verifyOfficeOrFail(w http.ResponseWriter, r *http.Request, p *dearpost.ParsedRequestAuth) (string, bool) {
-	domain, err := o.verifyOffice(r.Context(), p)
+	domain, err := o.verifyOffice(r.Context(), p, o.strangerOf(r))
 	// The check may have fetched the descriptor of the sender's post
 	// office, which it serves when it likes: the step counts from here.
 	anchor(r)

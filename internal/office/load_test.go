@@ -199,12 +199,15 @@ func TestKillDuringUploads(t *testing.T) {
 				defer wg.Done()
 				r := rand.New(rand.NewPCG(uint64(round), uint64(i)))
 				for ctx.Err() == nil {
-					to := picker.Device.Address
+					to := picker.Device
 					if r.IntN(5) == 0 { // the cache must not be full at the kill
-						to = keeper.Device.Address
+						to = keeper.Device
 					}
-					env := fakeEnvelope(to, 1+r.IntN(6<<20))
-					if c.Post(ctx, env) == nil && to == keeper.Device.Address {
+					env := fakeEnvelope(to.Address, 1+r.IntN(6<<20))
+					// The office of another process is not tracked
+					// (fakeKeyDevice), and refuses an unknown device.
+					env.Keys[0].DeviceID = to.ID
+					if c.Post(ctx, env) == nil && to == keeper.Device {
 						mu.Lock()
 						accepted[string(env.EnvelopeID)] = true
 						mu.Unlock()
@@ -221,6 +224,16 @@ func TestKillDuringUploads(t *testing.T) {
 				}
 			}
 		}()
+		// Without a letter for the keeper a round shows nothing. The first
+		// one always has room; later ones may find the share of the domain
+		// used up, since a letter counts for a week.
+		some := func() bool { mu.Lock(); defer mu.Unlock(); return len(accepted) > 0 }
+		for end := time.Now().Add(30 * time.Second); round == 0 && !some() && time.Now().Before(end); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if round == 0 && !some() {
+			t.Error("no letter was accepted for the keeper")
+		}
 		time.Sleep(time.Duration(300+r.IntN(900)) * time.Millisecond)
 		cmd.Process.Signal(syscall.SIGKILL)
 		cmd.Wait()

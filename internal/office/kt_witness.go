@@ -332,6 +332,9 @@ func (w *ktWitness) handle(ctx context.Context, log string, u dearpost.KTUpdate)
 	if err != nil {
 		return dearpost.Cosignature{}, err
 	}
+	// Until here the log's post office could take the time it liked: with
+	// its descriptor, and with another request of its own (step.go).
+	anchorOf(ctx)
 	now := w.o.cfg.Now()
 	if time.Unix(int64(h.Time), 0).After(now.Add(kt.MaxHeadFuture)) {
 		return dearpost.Cosignature{}, fmt.Errorf("%w: head is from the future", kt.ErrRejected)
@@ -369,7 +372,9 @@ func (w *ktWitness) handle(ctx context.Context, log string, u dearpost.KTUpdate)
 		w.startCatchUp(log, u.Head)
 		return dearpost.Cosignature{}, fmt.Errorf("%w: the update of epoch %d was withheld", kt.ErrRejected, *st.stalled)
 	case h.Epoch == st.head.Head.Epoch+1:
-		if err := kt.CheckUpdate(st.head.Head, d.DomainKey, u, now); err != nil {
+		err := kt.CheckUpdate(st.head.Head, d.DomainKey, u, now)
+		anchorOf(ctx) // work in proportion to the update
+		if err != nil {
 			return dearpost.Cosignature{}, err
 		}
 		if err := w.accept(ctx, u.Head); err != nil {

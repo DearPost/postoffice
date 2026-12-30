@@ -272,7 +272,10 @@ func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "")
 		return nil, false
 	}
-	defer ans.release()
+	if !o.passOn(r, ans) {
+		o.refuseBusy(w)
+		return nil, false
+	}
 	if ans.status == http.StatusUnauthorized {
 		// The other post office refuses us, not the device: it cannot check
 		// our key now, for example for a minute after we changed it.
@@ -298,23 +301,38 @@ func (o *Office) remoteSeen(w http.ResponseWriter, r *http.Request, ctx context.
 		writeRaw(w, ans.status, ans.data)
 		return nil, false
 	}
-	// The bytes outlive the answer's buffer.
-	data := bytes.Clone(ans.data)
 	if v == nil {
-		return data, true
+		return ans.data, true
 	}
-	if err := dearpost.Unmarshal(data, v); err != nil {
+	if err := dearpost.Unmarshal(ans.data, v); err != nil {
 		writeErr(w, http.StatusBadGateway, dearpost.ErrCodeOfficeDown, "bad answer from the remote post office")
 		return nil, false
 	}
-	return data, true
+	return ans.data, true
 }
 
-// writeRaw writes a CBOR answer exactly as it was received.
-func writeRaw(w http.ResponseWriter, status int, data []byte) {
-	w.Header().Set("Content-Type", dearpost.ContentType)
-	w.WriteHeader(status)
-	w.Write(data)
+// passOn keeps the memory of another post office's answer until the client
+// has taken what is passed on of it, within what one person may hold at
+// once (smallCap). It reports false, and keeps nothing, above that.
+func (o *Office) passOn(r *http.Request, ans answer) bool {
+	party, _ := networkKeys(o.clientAddr(r), false)
+	if ha := headAuthOf(r); ha != nil && ha.device != nil {
+		party = ha.device.person
+	}
+	n := int64(cap(ans.data))
+	c := capKey{&o.sendMem.small, party, smallCap(o.sendMem)}
+	if !takeAll(n, c) {
+		ans.release()
+		return false
+	}
+	drop := func() {
+		giveAll(n, c)
+		ans.release()
+	}
+	if !afterAnswer(r, drop) {
+		drop() // outside Handler (tests)
+	}
+	return true
 }
 
 func (o *Office) handleAck(w http.ResponseWriter, r *http.Request) {

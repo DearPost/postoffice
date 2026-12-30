@@ -400,13 +400,27 @@ func writeCBOR(w http.ResponseWriter, status int, v any) {
 		http.Error(w, "encode", http.StatusInternalServerError)
 		return
 	}
+	writeRaw(w, status, data)
+}
+
+// writeRaw writes an answer already encoded, exactly as it is.
+func writeRaw(w http.ResponseWriter, status int, data []byte) {
 	w.Header().Set("Content-Type", dearpost.ContentType)
 	// With its length declared, an answer is whole once flushed, also
 	// while the office still drops the rest of a body it did not read
 	// (closeUnread).
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.WriteHeader(status)
-	w.Write(data)
+	writeFlow(w, data)
+}
+
+// writeFlow writes the body of an answer under the floor for devices, so a
+// reader that stopped does not hold what the request holds. Another post
+// office gets the lower floor of the two as well: its answers are small.
+func writeFlow(w http.ResponseWriter, data []byte) {
+	fw := newFlowWriter(w, minDeviceRate)
+	defer fw.done()
+	fw.Write(data)
 }
 
 // writeEmpty answers status without a body. Its Content-Length of 0 makes

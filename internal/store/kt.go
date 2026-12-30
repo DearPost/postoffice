@@ -1116,11 +1116,17 @@ func (s *Store) KTWitnessed(ctx context.Context, log string) (KTWitnessState, er
 // KTWitnessAccept records a head accepted for a log and clears a stall.
 // signed is the head as the log signed it, nil for a head accepted across
 // a gap: such a head is never cosigned. Chains older than keep epochs are
-// dropped.
-func (s *Store) KTWitnessAccept(ctx context.Context, log string, epoch, headTime uint64, head, signed, chain, sig []byte, keep uint64, now int64) error {
+// dropped. With anew, the log's history is forgotten first, which its first
+// head of a new generation replaces.
+func (s *Store) KTWitnessAccept(ctx context.Context, log string, epoch, headTime uint64, head, signed, chain, sig []byte, keep uint64, now int64, anew *KTWitnessAnew) error {
 	// Durable before the witness cosigns: a witness that forgot a head it
 	// cosigned could cosign another one of the same epoch.
 	return s.durableTx(ctx, func(tx *sql.Tx) error {
+		if anew != nil {
+			if err := anew.forget(ctx, tx, log); err != nil {
+				return err
+			}
+		}
 		if signed != nil {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO kt_witnessed(log, head, signed, updated) VALUES (?, ?, ?, ?)
 				ON CONFLICT(log) DO UPDATE SET head = excluded.head, signed = excluded.signed, updated = excluded.updated,
@@ -1167,26 +1173,30 @@ type KTWitnessRestart struct {
 	Started                   int64
 }
 
-// KTWitnessReset forgets a log's history when it starts a new generation.
-// If the log was stalled, restart records that, and is kept past the reset
-// for keepFor seconds.
-func (s *Store) KTWitnessReset(ctx context.Context, log string, restart *KTWitnessRestart, keepFor int64) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
-		for _, q := range []string{`DELETE FROM kt_witnessed WHERE log = ?`, `DELETE FROM kt_witness_chains WHERE log = ?`} {
-			if _, err := tx.ExecContext(ctx, q, log); err != nil {
-				return err
-			}
-		}
-		if restart == nil {
-			return nil
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO kt_witness_restarts(log, gen, stalled_epoch, stalled_since, stalled_last, stalled_ahead, started) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			log, restart.Gen, restart.StalledEpoch, restart.StalledSince, restart.StalledLast, restart.StalledAhead, restart.Started); err != nil {
+// KTWitnessAnew is a log's start of a new generation. If the log was
+// stalled, Restart records that, and is kept for KeepFor seconds.
+type KTWitnessAnew struct {
+	Restart *KTWitnessRestart
+	KeepFor int64
+}
+
+// forget deletes a log's history of the generation before.
+func (a *KTWitnessAnew) forget(ctx context.Context, tx *sql.Tx, log string) error {
+	for _, q := range []string{`DELETE FROM kt_witnessed WHERE log = ?`, `DELETE FROM kt_witness_chains WHERE log = ?`} {
+		if _, err := tx.ExecContext(ctx, q, log); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM kt_witness_restarts WHERE started < ?`, restart.Started-keepFor)
+	}
+	r := a.Restart
+	if r == nil {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO kt_witness_restarts(log, gen, stalled_epoch, stalled_since, stalled_last, stalled_ahead, started) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		log, r.Gen, r.StalledEpoch, r.StalledSince, r.StalledLast, r.StalledAhead, r.Started); err != nil {
 		return err
-	})
+	}
+	_, err := tx.ExecContext(ctx, `DELETE FROM kt_witness_restarts WHERE started < ?`, r.Started-a.KeepFor)
+	return err
 }
 
 // KTWitnessRestarts returns the newest restarts of a log, at most limit.

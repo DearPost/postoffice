@@ -34,8 +34,11 @@ const (
 type ktWitness struct {
 	o *Office
 
-	mu       sync.Mutex
-	locks    map[string]*sync.Mutex // per log
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex // per log
+	// catching has the logs a catch-up runs for, or waits to. It is set
+	// under the log's lock and holds the log like the lock does, but
+	// requests see it and are answered at once.
 	catching map[string]bool
 	sem      chan struct{}
 	wg       sync.WaitGroup
@@ -47,8 +50,10 @@ type ktWitness struct {
 	// readBase is the time a cosign body may take beyond what its length
 	// takes at ktCosignMinRate.
 	readBase time.Duration
-	// Signed reports per log, made at most once per ktReportFor.
-	reports map[string]dearpost.KTWitnessReport
+	// Signed reports per log, made at most once per ktReportFor. One is
+	// made at a time, so requests that arrive together share it.
+	reportMu sync.Mutex
+	reports  map[string]dearpost.KTWitnessReport
 }
 
 // Bounds of the witness role: a log's office sends one update per epoch
@@ -104,7 +109,7 @@ func (w *ktWitness) readUpdate(rw http.ResponseWriter, r *http.Request, start ti
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		w.o.kt.metrics.cosignSlow.Add(1)
 		rw.Header().Set("Connection", "close")
-		writeErr(rw, http.StatusBadRequest, dearpost.ErrCodeBadRequest, "body too slow")
+		bodyFailed(rw, err)
 		return nil, false
 	}
 	if err != nil {
@@ -137,6 +142,13 @@ func (w *ktWitness) lock(log string) *sync.Mutex {
 		w.locks[log] = l
 	}
 	return l
+}
+
+// catchesUp reports whether a catch-up holds a log.
+func (w *ktWitness) catchesUp(log string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.catching[log]
 }
 
 // errors of the witness role, mapped to section 16.12.
@@ -216,10 +228,10 @@ func stallOf(epoch uint64, since int64, last, ahead []byte) dearpost.KTStall {
 // report is what the witness keeps about a log, signed, for anyone to
 // read. Reports are made at most once per ktReportFor and log.
 func (w *ktWitness) report(ctx context.Context, log string) (dearpost.KTWitnessReport, error) {
+	w.reportMu.Lock()
+	defer w.reportMu.Unlock()
 	now := w.o.cfg.Now()
-	w.mu.Lock()
 	cached, ok := w.reports[log]
-	w.mu.Unlock()
 	if ok && now.Sub(time.Unix(int64(cached.Time), 0)) < ktReportFor && !now.Before(time.Unix(int64(cached.Time), 0)) {
 		return cached, nil
 	}
@@ -261,24 +273,23 @@ func (w *ktWitness) report(ctx context.Context, log string) (dearpost.KTWitnessR
 	if err := rep.Sign(w.o.key); err != nil {
 		return rep, err
 	}
-	w.mu.Lock()
 	w.reports[log] = rep // one per witnessed log, a configured list
-	w.mu.Unlock()
 	return rep, nil
 }
 
-// accept records a head the witness audited, with the log's signature.
-func (w *ktWitness) accept(ctx context.Context, h dearpost.SignedHead) error {
+// accept records a head the witness audited, with the log's signature. With
+// anew, it forgets what it kept of the log before.
+func (w *ktWitness) accept(ctx context.Context, h dearpost.SignedHead, anew *store.KTWitnessAnew) error {
 	head := dearpost.MustMarshal(dearpost.SignedHead{Head: h.Head, Sig: h.Sig, Cosigs: []dearpost.Cosignature{}})
 	return w.o.store.KTWitnessAccept(ctx, h.Head.Log, h.Head.Epoch, h.Head.Time, head, head, h.Head.Chain(),
-		dearpost.MustMarshal(h.Sig), ktWitnessKeepChains, w.o.cfg.Now().Unix())
+		dearpost.MustMarshal(h.Sig), ktWitnessKeepChains, w.o.cfg.Now().Unix(), anew)
 }
 
 // acceptCrossed records a head the witness reached across a gap without
 // auditing it; it is never cosigned.
 func (w *ktWitness) acceptCrossed(ctx context.Context, h dearpost.TreeHead) error {
 	head := dearpost.MustMarshal(dearpost.SignedHead{Head: h, Cosigs: []dearpost.Cosignature{}})
-	return w.o.store.KTWitnessAccept(ctx, h.Log, h.Epoch, h.Time, head, nil, h.Chain(), nil, ktWitnessKeepChains, w.o.cfg.Now().Unix())
+	return w.o.store.KTWitnessAccept(ctx, h.Log, h.Epoch, h.Time, head, nil, h.Chain(), nil, ktWitnessKeepChains, w.o.cfg.Now().Unix(), nil)
 }
 
 func (w *ktWitness) cosign(h dearpost.TreeHead) (dearpost.Cosignature, error) {
@@ -328,6 +339,9 @@ func (w *ktWitness) handle(ctx context.Context, log string, u dearpost.KTUpdate)
 	l := w.lock(log)
 	l.Lock()
 	defer l.Unlock()
+	if w.catchesUp(log) {
+		return dearpost.Cosignature{}, errKTBehind
+	}
 	st, err := w.state(ctx, log)
 	if err != nil {
 		return dearpost.Cosignature{}, err
@@ -336,15 +350,13 @@ func (w *ktWitness) handle(ctx context.Context, log string, u dearpost.KTUpdate)
 	if time.Unix(int64(h.Time), 0).After(now.Add(kt.MaxHeadFuture)) {
 		return dearpost.Cosignature{}, fmt.Errorf("%w: head is from the future", kt.ErrRejected)
 	}
+	var anew *store.KTWitnessAnew
 	if st.ok && !st.sameKey(d) {
 		// The log's domain has a key that counts, or the request would not
 		// have come this far, but the old one did not sign it: to the
 		// witness the log is a newer generation, whatever its number
 		// (section 16.12).
-		if err := w.reset(ctx, st, h, now); err != nil {
-			return dearpost.Cosignature{}, err
-		}
-		st = witnessState{}
+		anew, st = w.startAnew(st, h, now), witnessState{}
 	}
 	if st.ok && h.Gen != st.head.Head.Gen {
 		if h.Gen < st.head.Head.Gen {
@@ -353,13 +365,13 @@ func (w *ktWitness) handle(ctx context.Context, log string, u dearpost.KTUpdate)
 		if err := w.newGeneration(ctx, d, st, h, now); err != nil {
 			return dearpost.Cosignature{}, err
 		}
-		st = witnessState{}
+		anew, st = w.startAnew(st, h, now), witnessState{}
 	}
 	switch {
 	case !st.ok:
 		// First contact, or a new generation: start from the head we are
 		// sent.
-		if err := w.accept(ctx, u.Head); err != nil {
+		if err := w.accept(ctx, u.Head, anew); err != nil {
 			return dearpost.Cosignature{}, err
 		}
 		return w.cosign(h)
@@ -372,7 +384,7 @@ func (w *ktWitness) handle(ctx context.Context, log string, u dearpost.KTUpdate)
 		if err := kt.CheckUpdate(st.head.Head, d.DomainKey, u, now); err != nil {
 			return dearpost.Cosignature{}, err
 		}
-		if err := w.accept(ctx, u.Head); err != nil {
+		if err := w.accept(ctx, u.Head, nil); err != nil {
 			return dearpost.Cosignature{}, err
 		}
 		return w.cosign(h)
@@ -404,8 +416,7 @@ func (w *ktWitness) handle(ctx context.Context, log string, u dearpost.KTUpdate)
 // newGeneration checks a log's move to a newer generation (section 16.12):
 // the descriptor must name it, it must start neither before the last head
 // this witness accepted, signed or reached across a gap, nor in the
-// future, and the new head must not be older than the start. Then the
-// witness forgets the old generation.
+// future, and the new head must not be older than the start.
 func (w *ktWitness) newGeneration(ctx context.Context, d dearpost.OfficeDescriptor, st witnessState, h dearpost.TreeHead, now time.Time) error {
 	if d.KTGeneration != h.Gen {
 		return fmt.Errorf("%w: the descriptor names generation %d", kt.ErrRejected, d.KTGeneration)
@@ -428,7 +439,7 @@ func (w *ktWitness) newGeneration(ctx context.Context, d dearpost.OfficeDescript
 		// A head reached across a gap carries no signature to keep.
 		return fmt.Errorf("%w: generation starts before a head this witness accepted", kt.ErrRejected)
 	}
-	return w.reset(ctx, st, h, now)
+	return nil
 }
 
 // sameKey reports whether the log the witness knows, whose last signed head
@@ -442,23 +453,24 @@ func (st witnessState) sameKey(d dearpost.OfficeDescriptor) bool {
 	return c != nil && c.Verify(d.DomainKey) == nil && st.signed.Verify(c.Previous) == nil
 }
 
-// reset forgets what the witness knows of a log that starts anew with head
-// h.
-func (w *ktWitness) reset(ctx context.Context, st witnessState, h dearpost.TreeHead, now time.Time) error {
+// startAnew is what accepting h, the first head of a log that starts anew,
+// does with what the witness knows of the log. The two happen at once: a
+// witness that had only forgotten would take any head for the first.
+func (w *ktWitness) startAnew(st witnessState, h dearpost.TreeHead, now time.Time) *store.KTWitnessAnew {
 	w.o.log.Info("kt: a witnessed log started a new generation", "log", h.Log, "generation", h.Gen)
-	var restart *store.KTWitnessRestart
+	anew := &store.KTWitnessAnew{KeepFor: ktWitnessKeepRestarts}
 	if st.stalled != nil {
 		// A new generation ends the stall; the fact that the log escaped
 		// one this way stays on record (section 16.9).
 		w.o.log.Warn("kt: a witnessed log started a new generation while it withheld an update", "log", h.Log, "generation", h.Gen, "epoch", *st.stalled)
-		restart = &store.KTWitnessRestart{Gen: h.Gen, StalledEpoch: *st.stalled, StalledSince: st.since,
+		anew.Restart = &store.KTWitnessRestart{Gen: h.Gen, StalledEpoch: *st.stalled, StalledSince: st.since,
 			StalledLast: st.stallLast, StalledAhead: st.stallAhead, Started: now.Unix()}
 	}
-	return w.o.store.KTWitnessReset(ctx, h.Log, restart, ktWitnessKeepRestarts)
+	return anew
 }
 
 // startCatchUp audits the missing epochs of a log before the head it was
-// asked to cosign, in the background.
+// asked to cosign, in the background. The caller holds the log's lock.
 func (w *ktWitness) startCatchUp(log string, ahead dearpost.SignedHead) {
 	w.mu.Lock()
 	if w.catching[log] {
@@ -494,9 +506,6 @@ var errKTStalled = errors.New("kt: the log withheld an update")
 // no longer keeps updates for; otherwise the log is stalled.
 func (w *ktWitness) catchUp(ctx context.Context, log string, ahead dearpost.SignedHead) error {
 	target := ahead.Head.Epoch
-	l := w.lock(log)
-	l.Lock()
-	defer l.Unlock()
 	st, err := w.state(ctx, log)
 	if err != nil || !st.ok {
 		return err
@@ -517,10 +526,10 @@ func (w *ktWitness) catchUp(ctx context.Context, log string, ahead dearpost.Sign
 			if err := kt.CheckUpdate(st.head.Head, d.DomainKey, u, w.o.cfg.Now()); err != nil {
 				return err
 			}
-			if err := w.accept(ctx, u.Head); err != nil {
+			if err := w.accept(ctx, u.Head, nil); err != nil {
 				return err
 			}
-			st.head, st.stalled = u.Head, nil
+			st.head, st.signed, st.stalled = u.Head, u.Head, nil
 		case http.StatusNotFound:
 			if st.stalled != nil {
 				// A withheld update is never crossed, however old it gets:

@@ -325,7 +325,7 @@ func TestKTCosignDeadlineFromHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest || wo.kt.metrics.cosignSlow.Load() != slowBefore+1 {
+	if resp.StatusCode != http.StatusRequestTimeout || wo.kt.metrics.cosignSlow.Load() != slowBefore+1 {
 		t.Fatalf("a body after its deadline from the headers: %d, slow bodies %d", resp.StatusCode, wo.kt.metrics.cosignSlow.Load()-slowBefore)
 	}
 }

@@ -741,11 +741,11 @@ func TestKTWitnessRestartsPruned(t *testing.T) {
 	o := w.offices["w.test"]
 	now := w.clk.Now()
 	old := now.Add(-366 * 24 * time.Hour).Unix()
-	if err := o.store.KTWitnessReset(ctx, "a.test", &store.KTWitnessRestart{Gen: 1, StalledEpoch: 2, StalledSince: old, Started: old}, ktWitnessKeepRestarts); err != nil {
-		t.Fatal(err)
-	}
-	if err := o.store.KTWitnessReset(ctx, "c.test", &store.KTWitnessRestart{Gen: 1, StalledEpoch: 2, StalledSince: now.Unix(), Started: now.Unix()}, ktWitnessKeepRestarts); err != nil {
-		t.Fatal(err)
+	for log, started := range map[string]int64{"a.test": old, "c.test": now.Unix()} {
+		anew := &store.KTWitnessAnew{Restart: &store.KTWitnessRestart{Gen: 1, StalledEpoch: 2, StalledSince: started, Started: started}, KeepFor: 2 * ktWitnessKeepRestarts}
+		if err := o.store.KTWitnessAccept(ctx, log, 0, uint64(started), []byte{1}, []byte{1}, []byte{1}, nil, ktWitnessKeepChains, started, anew); err != nil {
+			t.Fatal(err)
+		}
 	}
 	o.kt.sweep(ctx)
 	if n, err := o.store.KTWitnessRestartCount(ctx); err != nil || n != 1 {

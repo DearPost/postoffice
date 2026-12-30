@@ -67,7 +67,12 @@ func (o *Office) readOwner(w http.ResponseWriter, r *http.Request, identity bool
 	if !ok || !o.changeAllowed(w, string(a.deviceID), now) {
 		return nil, nil, false
 	}
-	return &addressOwner{address: a.address, person: a.person, record: a.record, deviceID: a.deviceID, away: a.away, closed: a.closed}, body, true
+	rec, err := o.recordOf(r.Context(), a)
+	if err != nil {
+		o.authFailed(w, err)
+		return nil, nil, false
+	}
+	return &addressOwner{address: a.address, person: a.person, record: rec, deviceID: a.deviceID, away: a.away, closed: a.closed}, body, true
 }
 
 // readAwayOwner is readOwner for a request signed by the identity key,

@@ -56,7 +56,12 @@ func (o *Office) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, dearpost.ErrCodeForbidden, "settings must be signed by the requesting device")
 		return
 	}
-	if err := s.Verify(a.record); err != nil {
+	rec, err := o.recordOf(r.Context(), a)
+	if err != nil {
+		o.authFailed(w, err)
+		return
+	}
+	if err := s.Verify(rec); err != nil {
 		writeErr(w, http.StatusBadRequest, dearpost.ErrCodeBadRequest, err.Error())
 		return
 	}

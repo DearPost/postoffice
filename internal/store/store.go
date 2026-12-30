@@ -83,7 +83,8 @@ type Store struct {
 	lat       latency      // writer times of the last hour (latency.go)
 	backgroundState
 
-	kt ktState // key transparency, kt.go
+	kt    ktState       // key transparency, kt.go
+	known *knownDevices // devices in memory, known.go
 }
 
 // Options configures a store.
@@ -223,15 +224,11 @@ func Open(path string, opts ...Options) (*Store, error) {
 	a.chunkDelay = opt.ChunkDelay
 	// Durable commits (an accepted envelope survives power loss), deleted
 	// rows overwritten, the WAL kept small.
-	db, err := sql.Open("sqlite", "file:"+path+"?_txlock=immediate"+
+	known := newKnownDevices()
+	db := sql.OpenDB(newWriterConnector("file:"+path+"?_txlock=immediate"+
 		"&_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)"+
 		"&_pragma=synchronous(FULL)&_pragma=secure_delete(1)&_pragma=journal_size_limit(67108864)"+
-		fullFsyncPragmas(opt.NoFullFsync))
-	if err != nil {
-		a.close()
-		lock.Close()
-		return nil, err
-	}
+		fullFsyncPragmas(opt.NoFullFsync), known.rowChanged))
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
@@ -257,7 +254,7 @@ func Open(path string, opts ...Options) (*Store, error) {
 	}
 	rdb.SetMaxOpenConns(opt.ReadConns)
 	rdb.SetMaxIdleConns(opt.ReadConns)
-	s := &Store{db: db, rdb: rdb, lock: lock, opt: opt, now: opt.Now, area: a}
+	s := &Store{db: db, rdb: rdb, lock: lock, opt: opt, now: opt.Now, area: a, known: known}
 	s.res.init()
 	s.pins = map[string]pendingPin{}
 	s.lost = map[int64]struct{}{}
@@ -274,6 +271,7 @@ func Open(path string, opts ...Options) (*Store, error) {
 		s.closeDB()
 		return nil, err
 	}
+	known.ended() // of what the migrations changed
 	return s, nil
 }
 

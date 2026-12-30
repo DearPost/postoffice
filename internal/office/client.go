@@ -396,9 +396,14 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	old, err := o.recordOf(r.Context(), a)
+	if err != nil {
+		o.authFailed(w, err)
+		return
+	}
 	// A device that is in no record yet signed with the record it sent, which
 	// anybody can make. Only the identity key shows that it is the person's.
-	own := rec.IdentityKey.Equal(a.record.IdentityKey) || rec.IdentityKey.Equal(ownerKey(a.record, now))
+	own := rec.IdentityKey.Equal(old.IdentityKey) || rec.IdentityKey.Equal(ownerKey(old, now))
 	if !a.closed.IsZero() && !a.away {
 		o.writeClosed(w, r.Context(), a.address, 0, own)
 		return
@@ -412,7 +417,6 @@ func (o *Office) handleUpdateRecord(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	old := a.record
 	if old.RebindPending(now) {
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeConflict, "a rebind of this address is on hold; cancel it or wait until it ends")
 		return

@@ -448,8 +448,13 @@ type deviceAuth struct {
 	// kept under (person.go): the address, unless it changed.
 	person   string
 	deviceID []byte
-	cert     dearpost.DeviceCertificate
-	record   dearpost.AddressRecord
+	// cert is the certificate without its signature and identity key.
+	cert dearpost.DeviceCertificate
+	// read is the record of the address as it was read to find the device;
+	// nil for a device found in memory. recordOf gives it either way.
+	read *dearpost.AddressRecord
+	// stored is what the store keeps in memory of a device it read.
+	stored *store.KnownDevice
 	// onHold is set for a device of the new identity of a rebind whose
 	// hold has not ended (PROTOCOL.md, section 6.7).
 	onHold bool
@@ -484,77 +489,164 @@ func (o *Office) authDevice(r *http.Request, body []byte, pending *dearpost.Addr
 // devices wait (onHold). A device of a closed address is found too:
 // verifyDevice tells it apart once the signature is checked.
 func (o *Office) signingDevice(ctx context.Context, p *dearpost.ParsedRequestAuth, pending *dearpost.AddressRecord) (*deviceAuth, error) {
-	now := o.cfg.Now()
+	id, err := signerID(p)
+	if err != nil {
+		return nil, err
+	}
+	a, err := o.storedDevice(ctx, id)
+	if !errors.Is(err, store.ErrNotFound) {
+		return a, err
+	}
+	if pending == nil {
+		return nil, errUnauthorized
+	}
+	c, ok := pending.Device(id)
+	if !ok || pending.IsRevoked(id) {
+		return nil, errUnauthorized
+	}
+	row, rec, err := o.storedAddress(ctx, pending.Address)
+	if err != nil {
+		return nil, errUnauthorized
+	}
+	return &deviceAuth{address: pending.Address, person: row.Person, deviceID: id, cert: c, read: &rec, waiting: notActive(c, o.cfg.Now()), away: row.Left()}, nil
+}
+
+// signerID is the device id a request names as its signer.
+func signerID(p *dearpost.ParsedRequestAuth) ([]byte, error) {
 	id, err := dearpost.FromB64(p.Signer)
 	if err != nil || len(id) != dearpost.DeviceIDSize {
 		return nil, errUnauthorized
 	}
+	return id, nil
+}
+
+// storedDevice reads a device of this office with the record of its
+// address. It returns store.ErrNotFound for a device the office does not
+// have, and errUnauthorized for one that may not act for its address.
+func (o *Office) storedDevice(ctx context.Context, id []byte) (*deviceAuth, error) {
 	addr, err := o.store.DeviceAddress(ctx, id)
-	switch {
-	case err == nil:
-		row, rec, err := o.storedAddress(ctx, addr)
-		if err == nil && row.Left() || errors.Is(err, store.ErrNotFound) {
-			// Either the person changed the address between the two reads,
-			// or they moved to another post office.
-			cur, derr := o.store.DeviceAddress(ctx, id)
-			if errors.Is(derr, store.ErrNotFound) {
-				return nil, errUnauthorized
-			}
-			if derr != nil {
-				return nil, derr
-			}
-			if cur != addr {
-				addr = cur
-				row, rec, err = o.storedAddress(ctx, addr)
-			}
-		}
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, errUnauthorized
-		}
-		if err != nil {
-			return nil, err
-		}
-		c, ok := rec.DeviceAt(id, now)
-		if !ok {
-			return nil, errUnauthorized
-		}
-		return &deviceAuth{address: addr, person: row.Person, deviceID: id, cert: c, record: rec, onHold: rec.OnHold(id, now), waiting: notActive(c, now), away: row.Left()}, nil
-	case errors.Is(err, store.ErrNotFound) && pending != nil:
-		c, ok := pending.Device(id)
-		if !ok || pending.IsRevoked(id) {
-			return nil, errUnauthorized
-		}
-		row, rec, err := o.storedAddress(ctx, pending.Address)
-		if err != nil {
-			return nil, errUnauthorized
-		}
-		return &deviceAuth{address: pending.Address, person: row.Person, deviceID: id, cert: c, record: rec, waiting: notActive(c, now), away: row.Left()}, nil
-	case errors.Is(err, store.ErrNotFound):
-		return nil, errUnauthorized
-	default:
+	if err != nil {
 		return nil, err
 	}
+	row, rec, err := o.storedAddress(ctx, addr)
+	if err == nil && row.Left() || errors.Is(err, store.ErrNotFound) {
+		// Either the person changed the address between the two reads,
+		// or they moved to another post office.
+		cur, derr := o.store.DeviceAddress(ctx, id)
+		if errors.Is(derr, store.ErrNotFound) {
+			return nil, errUnauthorized
+		}
+		if derr != nil {
+			return nil, derr
+		}
+		if cur != addr {
+			row, rec, err = o.storedAddress(ctx, cur)
+		}
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, errUnauthorized
+	}
+	if err != nil {
+		return nil, err
+	}
+	d := store.KnownDeviceOf(row, rec, id)
+	a, err := deviceAt(d, id, o.cfg.Now())
+	if err != nil {
+		return nil, err
+	}
+	a.stored, a.read = &d, &rec
+	return a, nil
+}
+
+// deviceAt judges what the store says of a device at time now.
+func deviceAt(d store.KnownDevice, id []byte, now time.Time) (*deviceAuth, error) {
+	c, ok := d.Record.DeviceAt(id, now)
+	if !ok {
+		return nil, errUnauthorized
+	}
+	return &deviceAuth{address: d.Address, person: d.Person, deviceID: id, cert: c, onHold: d.Record.OnHold(id, now), waiting: notActive(c, now), away: d.Left}, nil
+}
+
+// recordOf returns the record of the address of a device that signed a
+// request, as it is now if the device was found in memory. Like the
+// signature, it counts for nothing once the device may not act for the
+// address any more.
+func (o *Office) recordOf(ctx context.Context, a *deviceAuth) (dearpost.AddressRecord, error) {
+	if a.read != nil {
+		return *a.read, nil
+	}
+	cur, err := o.storedDevice(ctx, a.deviceID)
+	if errors.Is(err, store.ErrNotFound) || err == nil && cur.address != a.address {
+		err = errUnauthorized
+	}
+	if err != nil {
+		return dearpost.AddressRecord{}, err
+	}
+	a.read = cur.read
+	return *a.read, nil
 }
 
 // verifyDevice checks the signature of a request against the device key
 // and uses up its nonce. Only a device that proved itself learns that its
 // address is closed (closed is set); deviceAllowed answers for it.
+//
+// A device that proved itself is found in memory the next time, while
+// nothing about it or its address changes (store.KnownDevice). Anybody can
+// name a device: a request that does not prove itself must not show by its
+// time that the device was here lately. So its device is read all the
+// same, before it is refused.
 func (o *Office) verifyDevice(ctx context.Context, p *dearpost.ParsedRequestAuth, pending *dearpost.AddressRecord) (*deviceAuth, error) {
-	a, err := o.signingDevice(ctx, p, pending)
-	if err != nil {
-		return nil, err
+	mark := o.store.KnownMark()
+	a := o.deviceInMemory(p)
+	known := a != nil
+	if !known {
+		var err error
+		if a, err = o.signingDevice(ctx, p, pending); err != nil {
+			return nil, err
+		}
 	}
-	if err := p.Verify(a.cert.DeviceKey); err != nil {
+	if p.Verify(a.cert.DeviceKey) != nil || !o.nonces.use(p.Signer, p.Nonce, o.cfg.Now(), 2*dearpost.MaxClockSkew) {
+		if known {
+			if _, err := o.signingDevice(ctx, p, pending); err != nil {
+				return nil, err
+			}
+		}
 		return nil, errUnauthorized
 	}
-	if !o.nonces.use(p.Signer, p.Nonce, o.cfg.Now(), 2*dearpost.MaxClockSkew) {
-		return nil, errUnauthorized
+	if !known && a.stored != nil {
+		o.store.RememberDevice(a.deviceID, *a.stored, mark)
 	}
+	var err error
 	if a.closed, err = o.addressClosed(ctx, a.address); err != nil {
 		return nil, err
 	}
 	return a, nil
 }
+
+// deviceInMemory is signingDevice for a device in memory that may act now,
+// or nil.
+func (o *Office) deviceInMemory(p *dearpost.ParsedRequestAuth) *deviceAuth {
+	id, err := signerID(p)
+	if err != nil {
+		return nil
+	}
+	d, ok := o.store.KnownDevice(id)
+	if !ok {
+		return nil
+	}
+	a, err := deviceAt(d, id, o.cfg.Now())
+	if err != nil {
+		return nil
+	}
+	if checkKnown != nil {
+		checkKnown(o, id, d)
+	}
+	return a
+}
+
+// checkKnown, in tests, compares each device found in memory with the
+// database.
+var checkKnown func(o *Office, id []byte, d store.KnownDevice)
 
 // deviceAllowed answers a device that may not make this request: one of a
 // closed address (410 address-closed for all but allowedClosed), one whose

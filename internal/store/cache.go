@@ -242,6 +242,7 @@ func (s *Store) wtx(ctx context.Context, fn func(*wtx) error) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	defer func() { s.lat.observe(s.now(), time.Since(start)) }()
+	defer s.known.ended()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

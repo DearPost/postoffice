@@ -20,6 +20,7 @@ var smallTables = map[string]string{
 	"domain_key_waits":    "at most maxKeyWaits",
 	"kt_heads":            "read from its index of signed heads, which the log prunes",
 	"kt_meta":             "one row",
+	"kt_seed":             "one row",
 	"kt_nodes_prev":       "the nodes of the builds under way",
 	"kt_stuck":            "addresses whose record cannot enter the log: a fault, and counted as one",
 	"kt_witness_evidence": "bounded per log",
@@ -48,6 +49,7 @@ var scansAllowed = map[string]string{
 	"DueReturns":           "tests and tools",
 	"DeleteOneTimePrekeys": "the command for a restored database",
 	"GrantNameAt":          "a command: the columns of a table",
+	"loadSeenDays":         "once, as the post office starts",
 	// Once per sweep, or with the deletion of an address.
 	"PruneRegistration": "housekeeping: rebinds and closed addresses",
 	"DueDeletions":      "housekeeping: the rebinds on hold, for each deletion due",

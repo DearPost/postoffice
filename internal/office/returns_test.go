@@ -325,6 +325,7 @@ func TestReturnsTellNoAddress(t *testing.T) {
 	ctx := context.Background()
 	w.user("alice@a.test")
 	a := w.offices["a.test"]
+	a.returnLimit = newLimiter(1, 1e6) // that of one person would come first
 	notice := func() dearpost.ReturnNotice {
 		return dearpost.ReturnNotice{EnvelopeID: dearpost.RandomBytes(dearpost.EnvelopeIDSize), Reason: dearpost.ReturnExpired}
 	}

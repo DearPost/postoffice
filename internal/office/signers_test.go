@@ -72,7 +72,7 @@ func TestOthersCannotUseUpASigner(t *testing.T) {
 		return rec.Code
 	}
 	sign := func(key *dearpost.SigningKey, hashed bool) http.Header {
-		req := httptest.NewRequest(http.MethodGet, "/v0/settings", nil)
+		req := httptest.NewRequest(http.MethodGet, alice.Base+"/v0/settings", nil)
 		if err := dearpost.SignRequest(req, nil, dearpost.HeaderDevice, dearpost.B64(alice.Device.ID), key, w.clk.Now()); err != nil {
 			t.Fatal(err)
 		}

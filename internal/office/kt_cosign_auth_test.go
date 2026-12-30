@@ -3,6 +3,7 @@ package office
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -379,20 +380,36 @@ func TestKTForgedBurstWithinBudget(t *testing.T) {
 	ds.slow.Store(true) // the refetch the first of them starts takes a while
 	stranger, _ := dearpost.NewSigningKey()
 	const n = 400
-	var wg sync.WaitGroup
+	// In memory: so many connections at once overflow the listen queue of
+	// some systems (128 on macOS), which then resets the rest.
+	l := &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+	srv := &http.Server{Handler: w.offices["w.test"].srv.Config.Handler}
+	go srv.Serve(l)
+	defer srv.Close()
+	hc := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(context.Context, string, string) (net.Conn, error) {
+		s, c := net.Pipe()
+		l.conns <- loopbackConn{s}
+		return c, nil
+	}}}
+	var signed, wg sync.WaitGroup
+	start := make(chan struct{})
 	var mu sync.Mutex
 	codes := map[int]int{}
 	body := []byte{0xa0}
 	for range n {
+		signed.Add(1)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			r, _ := http.NewRequest(http.MethodPost, w.offices["w.test"].base+"/v0/federation/kt/cosign/w.test", bytes.NewReader(body))
-			if err := dearpost.SignRequest(r, body, dearpost.HeaderOffice, "a.test", stranger, w.clk.Now()); err != nil {
+			err := dearpost.SignRequest(r, body, dearpost.HeaderOffice, "a.test", stranger, w.clk.Now())
+			signed.Done()
+			if err != nil {
 				t.Error(err)
 				return
 			}
-			resp, err := http.DefaultClient.Do(r)
+			<-start
+			resp, err := hc.Do(r)
 			if err != nil {
 				t.Error(err)
 				return
@@ -404,6 +421,8 @@ func TestKTForgedBurstWithinBudget(t *testing.T) {
 			mu.Unlock()
 		}()
 	}
+	signed.Wait()
+	close(start)
 	wg.Wait()
 	budget := 60 // newNarrowLimiter(600, 60, ...): the burst
 	if codes[http.StatusUnauthorized] > budget || codes[http.StatusUnauthorized]+codes[http.StatusTooManyRequests] != n {

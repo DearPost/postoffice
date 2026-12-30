@@ -58,6 +58,14 @@ type Config struct {
 	Logger       *slog.Logger
 	Now          func() time.Time
 
+	// OtherAPIs are further base URLs the API answers at, such as those it
+	// had before: devices sign their requests for the host they know
+	// (signedhost.go).
+	OtherAPIs []string
+	// RequireSignedHost refuses requests that do not name the post office
+	// they are made for, as the test versions of the apps made them.
+	RequireSignedHost bool
+
 	// Attested registration (section 9.1). SignIn is required; at least one
 	// of AppAttest and Play is.
 	SignIn                 IDTokenVerifier
@@ -241,8 +249,8 @@ func (c Config) Validate() error {
 			errs = append(errs, fmt.Errorf("domain %q is not a valid domain name", d))
 		}
 	}
-	if u, err := url.Parse(c.APIBase); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
-		errs = append(errs, fmt.Errorf("API base URL %q must be an absolute http(s) URL without a path, e.g. https://post.example.org", c.APIBase))
+	if _, err := c.signedHosts(); err != nil {
+		errs = append(errs, err)
 	}
 	if c.DataDir == "" {
 		errs = append(errs, errors.New("no data directory"))
@@ -392,6 +400,10 @@ type Office struct {
 	// acks writes devices' acknowledgements in batches (acks.go).
 	acks *ackWriter
 
+	// signedHosts are the hosts that requests here are signed for
+	// (signedhost.go).
+	signedHosts []string
+
 	draining atomic.Bool
 
 	kt *ktEngine
@@ -406,6 +418,10 @@ func New(cfg Config) (*Office, error) {
 	}
 	for i, d := range cfg.Domains {
 		cfg.Domains[i] = strings.ToLower(strings.TrimSpace(d))
+	}
+	hosts, err := cfg.signedHosts()
+	if err != nil {
+		return nil, err
 	}
 	if err := checkChangeConfig(&cfg); err != nil {
 		return nil, err
@@ -488,6 +504,7 @@ func New(cfg Config) (*Office, error) {
 	res := &Resolver{Client: cfg.HTTPClient, Overrides: cfg.Peers, CacheFor: time.Hour, Now: cfg.Now}
 	o := &Office{
 		cfg:          cfg,
+		signedHosts:  hosts,
 		store:        st,
 		key:          key,
 		keyChange:    change,

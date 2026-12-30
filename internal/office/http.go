@@ -547,7 +547,7 @@ func (o *Office) verifyDevice(ctx context.Context, p *dearpost.ParsedRequestAuth
 	if err != nil {
 		return nil, err
 	}
-	if err := p.Verify(a.cert.DeviceKey); err != nil {
+	if err := o.verifySigned(p, a.cert.DeviceKey); err != nil {
 		return nil, errUnauthorized
 	}
 	if !o.nonces.use(p.Signer, p.Nonce, o.cfg.Now(), 2*dearpost.MaxClockSkew) {

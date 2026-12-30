@@ -216,7 +216,7 @@ func (o *Office) authHistoryDevice(r *http.Request, address string) ([]byte, err
 	} else if !ok {
 		return nil, errUnauthorized
 	}
-	if p.Verify(key) != nil || !o.nonces.use(p.Signer, p.Nonce, now, 2*dearpost.MaxClockSkew) {
+	if o.verifySigned(p, key) != nil || !o.nonces.use(p.Signer, p.Nonce, now, 2*dearpost.MaxClockSkew) {
 		return nil, errUnauthorized
 	}
 	return id, nil

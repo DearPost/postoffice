@@ -138,7 +138,7 @@ func (o *Office) authIdentity(ctx context.Context, p *dearpost.ParsedRequestAuth
 	case !errors.Is(err, store.ErrNotFound):
 		return rec, err
 	}
-	if p.Verify(key) != nil || !found {
+	if o.verifySigned(p, key) != nil || !found {
 		return rec, errUnauthorized
 	}
 	if !o.nonces.use("identity:"+keyedName(o.sec.memory, "identity", address), p.Nonce, now, 2*dearpost.MaxClockSkew) {

@@ -226,3 +226,34 @@ func TestResolvConfServers(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+// The office takes requests signed for the names of its API, and for now
+// those that name none.
+func TestFlagsOfSignedHosts(t *testing.T) {
+	args := []string{"-domains", "a.test", "-api", "https://post.a.test", "-registration", "open"}
+	o, err := parseFlags(args, noEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := o.config(); err != nil || len(cfg.OtherAPIs) != 0 || cfg.RequireSignedHost {
+		t.Fatalf("by default: %q, %v, %v", cfg.OtherAPIs, cfg.RequireSignedHost, err)
+	}
+	fromEnv := map[string]string{"DEARPOST_API_OTHERS": "https://old.a.test, https://a.test", "DEARPOST_REQUIRE_SIGNED_HOST": "true"}
+	flags := append(args, "-api-others", fromEnv["DEARPOST_API_OTHERS"], "-require-signed-host")
+	for name, parse := range map[string]func() (*options, error){
+		"flags":       func() (*options, error) { return parseFlags(flags, noEnv) },
+		"environment": func() (*options, error) { return parseFlags(args, func(n string) string { return fromEnv[n] }) },
+	} {
+		o, err := parse()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := o.config()
+		if err != nil || !slices.Equal(cfg.OtherAPIs, []string{"https://old.a.test", "https://a.test"}) || !cfg.RequireSignedHost {
+			t.Errorf("%s: %q, %v, %v", name, cfg.OtherAPIs, cfg.RequireSignedHost, err)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

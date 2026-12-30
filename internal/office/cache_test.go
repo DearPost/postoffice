@@ -421,6 +421,8 @@ func TestConfigValidation(t *testing.T) {
 		"no domains":   {APIBase: "https://x.test", DataDir: "/x"},
 		"bad domain":   {Domains: []string{"not a domain"}, APIBase: "https://x.test", DataDir: "/x"},
 		"api path":     {Domains: []string{"a.test"}, APIBase: "https://x.test/api", DataDir: "/x"},
+		"api host":     {Domains: []string{"a.test"}, APIBase: "https://b\u00fccher.test", DataDir: "/x"},
+		"other api":    {Domains: []string{"a.test"}, APIBase: "https://x.test", OtherAPIs: []string{"old.x.test"}, DataDir: "/x"},
 		"tiny cache":   {Domains: []string{"a.test"}, APIBase: "https://x.test", DataDir: "/x", CacheBytes: 1 << 20},
 		"share":        {Domains: []string{"a.test"}, APIBase: "https://x.test", DataDir: "/x", SenderShare: 2},
 		"memory":       {Domains: []string{"a.test"}, APIBase: "https://x.test", DataDir: "/x", MemoryBytes: 1 << 20},

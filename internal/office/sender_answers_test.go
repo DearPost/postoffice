@@ -485,7 +485,7 @@ func TestLostAnswerRetryAtShareEdge(t *testing.T) {
 		}
 		// The headers are enough: the answer comes before the body.
 		body := dearpost.MustMarshal(env)
-		req := httptest.NewRequest(http.MethodPost, "/v0/envelopes", bytes.NewReader(body))
+		req := httptest.NewRequest(http.MethodPost, mallory.Base+"/v0/envelopes", bytes.NewReader(body))
 		if err := dearpost.SignRequest(req, body, dearpost.HeaderDevice, dearpost.B64(mallory.Device.ID), mallory.Device.Key, w.clk.Now()); err != nil {
 			t.Fatal(err)
 		}
@@ -706,7 +706,7 @@ func TestUploadsNotCappedPerNetworkWhenSigned(t *testing.T) {
 		eve := w.user(fmt.Sprintf("eve%d@a.test", i))
 		for range uploadsPerSender {
 			body := dearpost.MustMarshal(fakeEnvelope("bob@a.test", 2<<20))
-			h := signedFor(t, "/v0/envelopes", body, eve.Device.ID, eve.Device.Key, w.clk.Now())
+			h := signedFor(t, eve.Base+"/v0/envelopes", body, eve.Device.ID, eve.Device.Key, w.clk.Now())
 			h.Set("X-Forwarded-For", shared)
 			c := rawPost(t, a, "/v0/envelopes", len(body), h)
 			c.Write(body[:1000]) // and then nothing more for now
@@ -751,7 +751,7 @@ func TestUnauthPoolNotTakenByTwoNetworks(t *testing.T) {
 	var conns []net.Conn
 	defer func() { closeAll(conns) }()
 	for _, ip := range []string{"203.0.113.5", "192.0.2.9"} {
-		h := signedHead(t, "/v0/envelopes", 32<<20, alice.Device.ID, forger, w.clk.Now(), false)
+		h := signedHead(t, alice.Base+"/v0/envelopes", 32<<20, alice.Device.ID, forger, w.clk.Now(), false)
 		h.Set("X-Forwarded-For", ip)
 		c := rawPost(t, o, "/v0/envelopes", 32<<20, h)
 		conns = append(conns, c)
@@ -766,7 +766,7 @@ func TestUnauthPoolNotTakenByTwoNetworks(t *testing.T) {
 		}
 		// As many 1 MiB heads as the network may have.
 		for range 64 {
-			h := signedHead(t, "/v0/envelopes", 1<<20, alice.Device.ID, forger, w.clk.Now(), false)
+			h := signedHead(t, alice.Base+"/v0/envelopes", 1<<20, alice.Device.ID, forger, w.clk.Now(), false)
 			h.Set("X-Forwarded-For", ip)
 			conns = append(conns, rawPost(t, o, "/v0/envelopes", 1<<20, h))
 		}

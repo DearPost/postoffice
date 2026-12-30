@@ -203,6 +203,7 @@ type metrics struct {
 	returnsGivenUp              atomic.Int64
 	returnsQueued, returnsAge   atomic.Int64 // gauges from the last housekeeping
 	skippedKinds                atomic.Int64
+	unnamedHost                 atomic.Int64
 	streams                     atomic.Int64
 
 	mu       sync.Mutex
@@ -361,6 +362,8 @@ func (o *Office) MetricsHandler() http.Handler {
 			v("dearpost_returns_oldest_pending_seconds", m.returnsAge.Load()))
 		p("dearpost_items_skipped_total", "Times an item of a kind this build does not hand out was skipped; such items expire.", "counter",
 			v("dearpost_items_skipped_total", m.skippedKinds.Load()))
+		p("dearpost_requests_unnamed_host_total", "Signed requests accepted that do not name the post office they are made for, as the test versions of the apps make them. Once it stands still, -require-signed-host refuses them.", "counter",
+			v("dearpost_requests_unnamed_host_total", m.unnamedHost.Load()))
 		p("dearpost_streams_open", "Open device streams.", "gauge", v("dearpost_streams_open", m.streams.Load()))
 		p999, _ := o.store.WriterLatency(0.999)
 		p("dearpost_writer_p999_seconds", "The 99.9th percentile of the time a database transaction held the writer over the last hour.", "gauge",

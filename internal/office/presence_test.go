@@ -746,7 +746,7 @@ func TestStepPhaseHidesRecipient(t *testing.T) {
 				offB := probeStep - time.Duration(30-i%20)*time.Millisecond
 				offA := offB - 8*time.Millisecond
 				body := dearpost.MustMarshal(fakeEnvelope("bob@a.test", 2000))
-				head := signedFor(t, "/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
+				head := signedFor(t, p.mallory.Base+"/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
 				c := rawPost(t, p.a, "/v0/envelopes", len(body), head)
 				defer c.Close()
 				t0 := time.Now()

@@ -135,7 +135,7 @@ func TestSteppedAnswerFraming(t *testing.T) {
 		{"/v0/inbox/ack", []byte{0xff}, http.StatusBadRequest},
 		{"/v0/blocks", dearpost.MustMarshal(dearpost.BlockRequest{Address: "spam@far.test"}), http.StatusNoContent},
 	} {
-		head := signedFor(t, c.path, c.body, alice.Device.ID, alice.Device.Key, w.clk.Now())
+		head := signedFor(t, alice.Base+c.path, c.body, alice.Device.ID, alice.Device.Key, w.clk.Now())
 		conn := rawPost(t, a, c.path, len(c.body), head)
 		start := time.Now()
 		conn.Write(c.body)
@@ -245,7 +245,7 @@ func TestStepCountsFromBodyEnd(t *testing.T) {
 	alice := w.user("alice@a.test")
 	w.user("bob@a.test")
 	body := dearpost.MustMarshal(fakeEnvelope("bob@a.test", 3000))
-	head := signedFor(t, "/v0/envelopes", body, alice.Device.ID, alice.Device.Key, w.clk.Now())
+	head := signedFor(t, alice.Base+"/v0/envelopes", body, alice.Device.ID, alice.Device.Key, w.clk.Now())
 	conn := rawPost(t, a, "/v0/envelopes", len(body), head)
 	defer conn.Close()
 	conn.Write(body[:100])

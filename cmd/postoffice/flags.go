@@ -29,6 +29,8 @@ type options struct {
 	log *slog.Logger // for the counting resolver's probe; nothing if nil
 
 	domains, api, listen, data, cache string
+	otherAPIs                         string
+	requireSignedHost                 bool
 	cachePath, metricsListen          string
 	registration, reserved            string
 	push                              string
@@ -130,6 +132,8 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 
 	fs.StringVar(&o.domains, "domains", env("DEARPOST_DOMAINS", ""), "comma-separated domains served by this office; the first is primary")
 	fs.StringVar(&o.api, "api", env("DEARPOST_API", ""), "public base URL of the API, e.g. https://post.example.org")
+	fs.StringVar(&o.otherAPIs, "api-others", env("DEARPOST_API_OTHERS", ""), "comma-separated further base URLs the API answers at, such as those it had before -api: devices sign requests for the one they know")
+	fs.BoolVar(&o.requireSignedHost, "require-signed-host", envBool("DEARPOST_REQUIRE_SIGNED_HOST"), "refuse requests that do not name the post office they are made for, as the test versions of the apps made them")
 	fs.StringVar(&o.listen, "listen", env("DEARPOST_LISTEN", ":8080"), "HTTP listen address (behind a reverse proxy)")
 	fs.StringVar(&o.data, "data", env("DEARPOST_DATA", "/var/lib/dearpost"), "data directory")
 	fs.StringVar(&o.metricsListen, "metrics-listen", env("DEARPOST_METRICS_LISTEN", ""), "private listen address for /metrics, /healthz and /readyz: host:port, e.g. 127.0.0.1:9090, or unix:/path; empty: no metrics")
@@ -153,7 +157,7 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.StringVar(&o.projects, "project-names", env("DEARPOST_PROJECT_NAMES", ""), "names of your own service, reserved on -domains with names that contain or imitate them")
 	fs.StringVar(&o.reserved, "reserved-file", env("DEARPOST_RESERVED_FILE", ""), "local file with extra reserved names and people's names, read at start (see docs/reserved-names.md)")
 	fs.StringVar(&o.push, "push-gateways", env("DEARPOST_PUSH_GATEWAYS", ""), "comma-separated origins of the push gateways this office signals through; default: "+defaultPushGateway+" (not if -api is on http, as in a local test); none: no push signals, so phones learn of a letter only when the app is opened")
-	fs.BoolVar(&o.acme, "acme", envBool("DEARPOST_ACME"), "serve HTTPS on :443 with Let's Encrypt certificates for -domains and the -api host")
+	fs.BoolVar(&o.acme, "acme", envBool("DEARPOST_ACME"), "serve HTTPS on :443 with Let's Encrypt certificates for -domains and the hosts of -api and -api-others")
 	fs.Var(o.peers, "peer", "domain=url: reach the post office of domain at url (private networks and tests); repeatable")
 
 	fs.IntVar(&o.maxPerAccount, "max-addresses-per-account", envInt("DEARPOST_MAX_ADDRESSES_PER_ACCOUNT", 3), "addresses one Apple or Google account may have in use; the place of a deleted one comes back by steps (docs/limits.md)")
@@ -271,6 +275,8 @@ func (o *options) config() (office.Config, error) {
 	cfg := office.Config{
 		Domains:                splitList(o.domains),
 		APIBase:                strings.TrimRight(o.api, "/"),
+		OtherAPIs:              splitList(o.otherAPIs),
+		RequireSignedHost:      o.requireSignedHost,
 		DataDir:                o.data,
 		CacheBytes:             cacheBytes,
 		CachePath:              o.cachePath,

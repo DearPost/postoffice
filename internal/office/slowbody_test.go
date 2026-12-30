@@ -21,9 +21,9 @@ import (
 
 // signedFor signs a device request for body, which may then be sent in
 // any way.
-func signedFor(t *testing.T, path string, body, id []byte, key *dearpost.SigningKey, now time.Time) http.Header {
+func signedFor(t *testing.T, url string, body, id []byte, key *dearpost.SigningKey, now time.Time) http.Header {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	if err := dearpost.SignRequest(req, body, dearpost.HeaderDevice, dearpost.B64(id), key, now); err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestSlowBodyAnswered408(t *testing.T) {
 		{"stalled", func(c net.Conn) { c.Write(body[:1000]) }},
 		{"below the floor", func(c net.Conn) { trickle(c, body) }},
 	} {
-		conn := rawPost(t, o, "/v0/envelopes", len(body), signedFor(t, "/v0/envelopes", body, alice.Device.ID, alice.Device.Key, w.clk.Now()))
+		conn := rawPost(t, o, "/v0/envelopes", len(body), signedFor(t, alice.Base+"/v0/envelopes", body, alice.Device.ID, alice.Device.Key, w.clk.Now()))
 		go c.send(conn)
 		start := time.Now()
 		status, code := answerOn(t, conn)
@@ -126,7 +126,7 @@ func TestSlowBodyAnswered408(t *testing.T) {
 
 	// A small body that is read whole before it is checked.
 	small := dearpost.MustMarshal(dearpost.BlockRequest{Address: "eve@b.test"})
-	h := signedFor(t, "/v0/blocks", small, alice.Device.ID, alice.Device.Key, w.clk.Now())
+	h := signedFor(t, alice.Base+"/v0/blocks", small, alice.Device.ID, alice.Device.Key, w.clk.Now())
 	h.Del(dearpost.HeaderBodySHA256)
 	conn := rawPost(t, o, "/v0/blocks", len(small), h)
 	conn.Write(small[:3])
@@ -177,7 +177,7 @@ func TestCutShortBodyGetsNoAnswer(t *testing.T) {
 	w.user("bob@a.test")
 	body := dearpost.MustMarshal(fakeEnvelope("bob@a.test", 2<<20))
 	small := dearpost.MustMarshal(dearpost.BlockRequest{Address: "eve@b.test"})
-	smallHead := signedFor(t, "/v0/blocks", small, alice.Device.ID, alice.Device.Key, w.clk.Now())
+	smallHead := signedFor(t, alice.Base+"/v0/blocks", small, alice.Device.ID, alice.Device.Key, w.clk.Now())
 	smallHead.Del(dearpost.HeaderBodySHA256)
 	delivery := append(dearpost.DeliveryPrefix("eve@b.test", nil, envSum(body)), body...)
 	b := w.offices["b.test"]
@@ -187,7 +187,7 @@ func TestCutShortBodyGetsNoAnswer(t *testing.T) {
 		head       http.Header
 		cut        int
 	}{
-		{"envelope", "/v0/envelopes", body, signedFor(t, "/v0/envelopes", body, alice.Device.ID, alice.Device.Key, w.clk.Now()), 100 << 10},
+		{"envelope", "/v0/envelopes", body, signedFor(t, alice.Base+"/v0/envelopes", body, alice.Device.ID, alice.Device.Key, w.clk.Now()), 100 << 10},
 		{"small body", "/v0/blocks", small, smallHead, 3},
 		{"delivery prefix", "/v0/federation/envelopes", delivery, fedHeadFor(t, "/v0/federation/envelopes", delivery, "b.test", b.key, w.clk.Now()), 5},
 		{"delivery envelope", "/v0/federation/envelopes", delivery, fedHeadFor(t, "/v0/federation/envelopes", delivery, "b.test", b.key, w.clk.Now()), 100 << 10},
@@ -222,7 +222,7 @@ func TestMalformedBodyStays400(t *testing.T) {
 		name, path string
 		head       http.Header
 	}{
-		{"envelope", "/v0/envelopes", signedFor(t, "/v0/envelopes", junk, alice.Device.ID, alice.Device.Key, w.clk.Now())},
+		{"envelope", "/v0/envelopes", signedFor(t, alice.Base+"/v0/envelopes", junk, alice.Device.ID, alice.Device.Key, w.clk.Now())},
 		{"delivery", "/v0/federation/envelopes", fedHeadFor(t, "/v0/federation/envelopes", junk, "b.test", b.key, w.clk.Now())},
 	} {
 		conn := rawPost(t, o, c.path, len(junk), c.head)

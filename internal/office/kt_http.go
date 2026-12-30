@@ -521,7 +521,7 @@ func (o *Office) handleFedKTCosign(w http.ResponseWriter, r *http.Request) {
 		}
 		var err error
 		if domain, err = o.verifyOffice(r.Context(), p, nil); err != nil {
-			if !errors.Is(err, errUnauthorized) {
+			if !errors.Is(err, errUnauthorized) && !errors.Is(err, errKeyWaits) {
 				o.kt.cosignFailures.refund(client)
 			}
 			o.authFailed(w, err)
@@ -532,6 +532,10 @@ func (o *Office) handleFedKTCosign(w http.ResponseWriter, r *http.Request) {
 	if ok, wait := o.fedLimit.allow(registrable(domain), o.cfg.Now()); !ok {
 		retryAfter(w, wait)
 		writeErr(w, http.StatusTooManyRequests, dearpost.ErrCodeRateLimited, "")
+		return
+	}
+	if o.kt.witness.catchesUp(domain) {
+		o.ktBehind(w)
 		return
 	}
 	// At most a few bodies in memory at once: per log, per network source
@@ -560,8 +564,7 @@ func (o *Office) handleFedKTCosign(w http.ResponseWriter, r *http.Request) {
 	case err == nil:
 		writeCBOR(w, http.StatusOK, c)
 	case errors.Is(err, errKTBehind):
-		retryAfter(w, ktBehindRetry)
-		writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeKTBehind, "")
+		o.ktBehind(w)
 	case errors.Is(err, errKTFork):
 		writeErr(w, http.StatusConflict, dearpost.ErrCodeKTFork, "")
 	case errors.Is(err, errKTUnavailable):
@@ -574,4 +577,11 @@ func (o *Office) handleFedKTCosign(w http.ResponseWriter, r *http.Request) {
 	default:
 		o.internal(w, err)
 	}
+}
+
+// ktBehind answers a cosign request of a log the witness is catching up
+// with.
+func (o *Office) ktBehind(w http.ResponseWriter) {
+	retryAfter(w, ktBehindRetry)
+	writeErr(w, http.StatusServiceUnavailable, dearpost.ErrCodeKTBehind, "")
 }

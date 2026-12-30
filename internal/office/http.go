@@ -297,6 +297,16 @@ func (o *Office) authHead(r *http.Request, kind string) *headAuth {
 	if d, err := officeDomain(p); err != nil || o.isLocal(d) {
 		return nil
 	}
+	if strings.HasPrefix(r.URL.Path, "/v0/federation/kt/cosign/") {
+		// A network past its budget of cosign requests gets no signature
+		// check; the handler refuses it (section 16.9). It also counts
+		// the failures, so the token is only held here.
+		client := o.clientAddr(r)
+		if ok, _ := o.kt.cosignFailures.allow(client, o.cfg.Now()); !ok {
+			return nil
+		}
+		defer o.kt.cosignFailures.refund(client)
+	}
 	domain, err := o.verifyOffice(r.Context(), p, o.strangerOf(r))
 	if err != nil {
 		return nil

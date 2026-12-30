@@ -111,7 +111,7 @@ func TestKTCosignSlowBody(t *testing.T) {
 		conns = append(conns, open(w.offices["a.test"].key, true, 1000))
 	}
 	for _, c := range conns {
-		if s := status(c); s != http.StatusBadRequest {
+		if s := status(c); s != http.StatusRequestTimeout {
 			t.Fatalf("slow body: %d", s)
 		}
 	}

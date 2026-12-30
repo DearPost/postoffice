@@ -26,7 +26,7 @@ A domain hosted for someone with an address here is added from the app (`/v0/dom
 
 A domain passes to another person who has an address on it, in one of two ways, and then nobody's address on it is closed. The new owner gives out its names from then on.
 
-**Handed over.** The owner names an address in use on the domain (`POST /v0/domains/{domain}/hand-over`). The claim keeps its token, so the DNS records stay as they are, and open grants stay valid. The owner's other devices and all devices of the new owner hear of it at once. It works while the domain is served or suspended, and `-max-hosted-domains` does not refuse it for the new owner. It is refused while the address of either is being rebound or the new owner's is being deleted. The status of a domain tells its owner whether anybody else has an address on it (`others`), so that the app can offer this before they delete their own.
+**Handed over.** The owner names an address in use on the domain (`POST /v0/domains/{domain}/hand-over`). The claim keeps its token, so the DNS records stay as they are, and open grants stay valid. All devices of both hear of it at once, the one that asked too, as its answer may have been lost. It works while the domain is served or suspended, and `-max-hosted-domains` does not refuse it for the new owner. It is refused while the address of either is being rebound or the new owner's is being deleted. The status of a domain tells its owner whether anybody else has an address on it (`others`), so that the app can offer this before they delete their own.
 
 **Without an owner.** When the owner deletes their address, the domain is served on, and nobody gives out new names. Somebody with an address on it claims it like any domain and publishes their own TXT record; the old one may stay beside it, and should, so that the domain is served without a gap. The domain passes to them after the same 72 hours of checks as a takeover ([Suspension and takeover](#suspension-and-takeover)), with fresh answers of the zone's own name servers, but the zone need not be signed. The status of their claim says so (`ownerless`), and nobody else's does. Everybody else waits until the domain is suspended, as before. A domain without an owner on which nobody has an address any more is dropped, and is then free to claim.
 
@@ -43,7 +43,7 @@ The previous owner's addresses are then closed:
 - senders get `410 address-closed` (never "ordinary email");
 - letters waiting for them come back as `closed`;
 - their devices may leave a signed move pointer for 30 days, which senders get until 90 days after the closure;
-- their devices may change to another address of the office at any time, which leaves such a pointer too, or delete the address. The change uses up no place, and no change either, once for each address.
+- their devices may change to another address of the office at any time, which leaves such a pointer too, or delete the address. The change uses up no place, and no change either, once for each address and only if it did not hold a place for the own domains of its account ([Limits](limits.md#what-a-person-has-and-when-more-comes-back)).
 
 If the domain comes back to its previous owner, by a claim or by a hand-over, their addresses are served again.
 
@@ -51,7 +51,7 @@ A rebind of an address on the domain ([Rebinding an address](addresses.md#rebind
 
 Only answers validated by DNSSEC through the office's own resolver, and shown to be what the zone's own name servers serve at that moment, count toward a suspension or a takeover ([The counting resolver](#the-counting-resolver)). So a domain whose zone is not signed is never suspended or passed to another owner, but for one without an owner ([above](#another-owner-without-closing-addresses)).
 
-The owner's devices are alerted at once when the domain is suspended, when another owner's records begin to check out for it and when it passes. The owner's domain status lists the records of other claims published for the domain.
+The owner's devices are alerted at once when the domain is suspended, when another owner's records begin to check out for it and when it passes. An owner whose own address is on the domain gets no alert when it passes: that address is closed with it, and their app says that the domain has a new owner as soon as the office answers it `410 address-closed`. The owner's domain status lists the records of other claims published for the domain.
 
 ## The two resolvers
 
@@ -59,7 +59,9 @@ Hosted domains are checked through two resolvers. Their flags are in [Configurat
 
 ### The counting resolver
 
-The counting resolver (`-dns-resolver`) answers the only checks that can suspend a domain, bring it back or pass it to another owner: the office's own scheduled checks of a domain it serves or has suspended, and of the claims that wait for a suspended domain.
+The counting resolver (`-dns-resolver`) answers the only checks that can suspend a domain or pass it to another owner, and those that decide whether a suspended one comes back: the office's own scheduled checks of a domain it serves or has suspended, and of the claims that wait for a suspended domain.
+
+If you take the counting resolver away, no domain is suspended or passed on any more. One that was suspended before comes back once the office's own check finds its owner's records through the lookup resolver, also while someone else claims it: that claim could not succeed without a counting resolver, and must not keep the owner out.
 
 Each of these answers must come from the domain's name servers at the moment of the check. It must never come from a cache that someone else's lookup could have filled: whoever makes a resolver look up a name picks the moment it fetches the record, and can keep a record of theirs in the zone for just that moment. A claimant can do that:
 
@@ -71,6 +73,8 @@ So the counting resolver validates DNSSEC and keeps nothing in its cache, and ev
 ### The lookup resolver
 
 The lookup resolver (`-dns-lookup-resolver`, by default the system resolver) answers every lookup that someone with an address here can cause: the checks the app asks for, and the scheduled checks of claims on a domain that nobody holds or that another owner holds.
+
+A CNAME at the owner name does not count with the system resolver either: the office asks it for one. It asks for full names, with the final dot, so that no search domain of the host is tried.
 
 Its answers show what the records look like and activate a domain nobody holds. They never suspend a domain, never count as a failure and never move a claim toward a takeover.
 

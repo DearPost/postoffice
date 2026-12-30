@@ -540,7 +540,8 @@ func (o *Office) handleRemoveDomain(w http.ResponseWriter, r *http.Request) {
 
 // handleHandOver gives a domain to somebody with an address on it. The
 // token and with it the DNS records stay valid, no address is closed, and
-// every device of both hears about it at once.
+// every device of both hears about it at once, the one that asks too: if the
+// connection broke it has no answer, and could not ask for one either.
 func (o *Office) handleHandOver(w http.ResponseWriter, r *http.Request) {
 	a, body, ok := o.readDevice(w, r, o.pickMem, maxSmallBody)
 	if !ok {
@@ -727,7 +728,12 @@ func (o *Office) checkDNS(round context.Context, hd store.HostedDomain, counting
 		txts, a, err = ad.LookupTXTAnswer(lctx, dearpost.DomainOwnerName(hd.Domain))
 		note(a)
 	} else {
-		txts, err = o.cfg.LookupDNS.LookupTXT(lctx, dearpost.DomainOwnerName(hd.Domain))
+		// The names are rooted, so that no search domain of the host is
+		// tried: an answer for another name is not the domain's own.
+		owner := dearpost.DomainOwnerName(hd.Domain) + "."
+		if txts, err = o.cfg.LookupDNS.LookupTXT(lctx, owner); err == nil {
+			cname, err = o.isCNAME(lctx, owner)
+		}
 	}
 	if cname {
 		// The resolver followed it already, but its answer counts for
@@ -776,7 +782,7 @@ func (o *Office) checkDNS(round context.Context, hd store.HostedDomain, counting
 		srvs, a, err = ad.LookupSRVAnswer(lctx, "dearpost", "tcp", hd.Domain)
 		note(a)
 	} else {
-		_, srvs, err = o.cfg.LookupDNS.LookupSRV(lctx, "dearpost", "tcp", hd.Domain)
+		_, srvs, err = o.cfg.LookupDNS.LookupSRV(lctx, "dearpost", "tcp", hd.Domain+".")
 	}
 	if err != nil {
 		return res(failed(err, "SRV"))
@@ -791,6 +797,24 @@ func (o *Office) checkDNS(round context.Context, hd store.HostedDomain, counting
 		}
 	}
 	return res(checkResult{ok: true})
+}
+
+// isCNAME asks a lookup resolver that does not tell how it answered
+// (AnsweringDNS) whether a rooted name is a CNAME: net.Resolver follows it
+// and says nothing. A name with TXT records only is not found.
+func (o *Office) isCNAME(ctx context.Context, name string) (bool, error) {
+	d, ok := o.cfg.LookupDNS.(interface {
+		LookupCNAME(ctx context.Context, host string) (string, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	to, err := d.LookupCNAME(ctx, name)
+	var de *net.DNSError
+	if errors.As(err, &de) && de.IsNotFound {
+		return false, nil
+	}
+	return err == nil && !strings.EqualFold(to, name), err
 }
 
 // pendingRetry is the wait before the next check of an unverified claim

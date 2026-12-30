@@ -14,7 +14,7 @@ A person can take another address on any domain of the office, or at another off
 
 The office keeps all of that under the first address the person had here, so a change moves only what says where letters go. `internal/store/change.go` lists each table and `internal/office/person.go` each counter in memory.
 
-The devices of an address that was closed because its domain passed to another owner may change it too. They look up its last record, which nobody else is told, and the change counts for nothing ([Hosted domains](hosted-domains.md#suspension-and-takeover)).
+The devices of an address that was closed because its domain passed to another owner may change it too. They look up its last record, which nobody else is told. The change counts for nothing, once for each address: if the domain comes back and passes on again, the next one counts. One of an address that held a place for the own domains of its account counts like any other ([Limits](limits.md#what-a-person-has-and-when-more-comes-back), [Hosted domains](hosted-domains.md#suspension-and-takeover)).
 
 A person who moved to another office may take back an address they left here, with a registration ([Registration](registration.md#coming-back-to-an-address-left-here)).
 

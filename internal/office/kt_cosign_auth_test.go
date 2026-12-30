@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -325,7 +326,7 @@ func TestKTCosignDeadlineFromHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest || wo.kt.metrics.cosignSlow.Load() != slowBefore+1 {
+	if resp.StatusCode != http.StatusRequestTimeout || wo.kt.metrics.cosignSlow.Load() != slowBefore+1 {
 		t.Fatalf("a body after its deadline from the headers: %d, slow bodies %d", resp.StatusCode, wo.kt.metrics.cosignSlow.Load()-slowBefore)
 	}
 }
@@ -407,5 +408,68 @@ func TestKTForgedBurstWithinBudget(t *testing.T) {
 	budget := 60 // newNarrowLimiter(600, 60, ...): the burst
 	if codes[http.StatusUnauthorized] > budget || codes[http.StatusUnauthorized]+codes[http.StatusTooManyRequests] != n {
 		t.Fatalf("%d forged requests at once from one network: %v, budget %d", n, codes, budget)
+	}
+}
+
+// A network past its budget of cosign requests is refused before the
+// witness checks a signature or asks for the log's descriptor.
+func TestKTCosignPastBudgetUnchecked(t *testing.T) {
+	ds := &descriptorServer{}
+	w := newKTWorld(t,
+		ktSpec{name: "w.test", domain: "w.test", witnessFor: []string{"a.test"}},
+		ktSpec{name: "a.test", domain: "a.test", witnesses: []string{"w.test"}, wrap: ds.wrap},
+	)
+	w.userAt("a.test", "alice@a.test", nil)
+	w.epoch()
+	w.clk.Advance(2 * time.Minute) // a failed signature may ask for the descriptor again
+	wo := w.offices["w.test"]
+	spent := 0
+	for ok := true; ok; spent++ {
+		ok, _ = wo.kt.cosignFailures.allow(netip.MustParseAddr("127.0.0.1"), w.clk.Now())
+	}
+	stranger, _ := dearpost.NewSigningKey()
+	before := ds.fetched.Load()
+	if code := forgedCosign(t, w, stranger); code != http.StatusTooManyRequests {
+		t.Fatalf("a forged request past the budget: %d", code)
+	}
+	if n := ds.fetched.Load() - before; n != 0 {
+		t.Fatalf("its signature was checked: %d fetches of the descriptor", n)
+	}
+	if spent < 2 {
+		t.Fatalf("the budget held %d requests", spent-1)
+	}
+}
+
+// A signature under a domain key that does not count yet keeps the token
+// of its request, like one that fails.
+func TestKTCosignWithAWaitingKeyKeepsToken(t *testing.T) {
+	w := newKTWorld(t,
+		ktSpec{name: "w.test", domain: "w.test", witnessFor: []string{"a.test"}, skipStartCheck: true},
+		ktSpec{name: "a.test", domain: "a.test", witnesses: []string{"w.test"}, skipStartCheck: true},
+	)
+	w.userAt("a.test", "alice@a.test", nil)
+	w.epoch()
+	if err := w.restart("a.test", "", func(c *Config) { changeKeyIn(t, c.DataDir, true) }); err != nil {
+		t.Fatal(err)
+	}
+	w.clk.Advance(2 * time.Minute)
+	budget := func() int { // what is left, without the refill of a moment
+		n, now := 0, w.clk.Now()
+		lim := w.offices["w.test"].kt.cosignFailures
+		for a := netip.MustParseAddr("127.0.0.1"); ; n++ {
+			if ok, _ := lim.allow(a, now); !ok {
+				for range n {
+					lim.refund(a)
+				}
+				return n
+			}
+		}
+	}
+	before := budget()
+	if code := forgedCosign(t, w, w.offices["a.test"].key); code != http.StatusServiceUnavailable {
+		t.Fatalf("signed with a key that waits: %d", code)
+	}
+	if after := budget(); after != before-1 {
+		t.Fatalf("the budget went from %d to %d", before, after)
 	}
 }

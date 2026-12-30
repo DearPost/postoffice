@@ -176,3 +176,39 @@ func TestResolverTakesNewerDescriptor(t *testing.T) {
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A descriptor that does not decode, names another domain or does not
+// verify is a post office that cannot be used now, never one that is not
+// there or a failure of this one (PROTOCOL.md, section 10.1).
+func TestResolverInvalidDescriptorIsDown(t *testing.T) {
+	key, err := dearpost.NewSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := uint64(time.Unix(1_900_000_000, 0).Add(24 * time.Hour).Unix())
+	signed := func(domain string, until uint64) dearpost.OfficeDescriptor {
+		d := dearpost.OfficeDescriptor{V: dearpost.Version, Domain: domain, API: "https://" + domain, Registration: dearpost.RegistrationAttested, ValidUntil: until}
+		if err := d.Sign(key); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	changed := signed("a.test", valid)
+	changed.API = "https://b.test"
+	for name, body := range map[string][]byte{
+		"not CBOR":          []byte("no descriptor"),
+		"of another domain": dearpost.MustMarshal(signed("b.test", valid)),
+		"changed":           dearpost.MustMarshal(changed),
+		"expired":           dearpost.MustMarshal(signed("a.test", 1_800_000_000)),
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", dearpost.ContentType)
+			w.Write(body)
+		}))
+		r, _ := testResolver(srv, "a.test")
+		if _, err := r.Descriptor(context.Background(), "a.test"); !errors.Is(err, ErrOfficeDown) {
+			t.Errorf("a descriptor %s: %v", name, err)
+		}
+		srv.Close()
+	}
+}

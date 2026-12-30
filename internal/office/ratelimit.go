@@ -9,7 +9,8 @@ import (
 )
 
 // limiter is an in-memory token bucket per key. Keys are device ids, domains
-// or, for registration only, client IPs; nothing is written to disk or logs.
+// or client networks; nothing is written to disk or logs. There are at most
+// maxTrackedKeys of them.
 type limiter struct {
 	mu       sync.Mutex
 	rate     float64 // tokens per second
@@ -31,11 +32,7 @@ func newLimiter(perHour float64, burst int) *limiter {
 func (l *limiter) allow(key string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b := l.buckets[key]
-	if b == nil {
-		b = &bucket{tokens: l.burst, last: now}
-		l.buckets[key] = b
-	}
+	b := l.bucketOf(key, now)
 	b.tokens = min(l.burst, b.tokens+now.Sub(b.last).Seconds()*l.rate)
 	b.last = now
 	if b.tokens >= 1 {
@@ -76,11 +73,7 @@ func (l *limiter) tokens(key string, now time.Time) float64 {
 func (l *limiter) charge(key string, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b := l.buckets[key]
-	if b == nil {
-		b = &bucket{tokens: l.burst, last: now}
-		l.buckets[key] = b
-	}
+	b := l.bucketOf(key, now)
 	b.tokens = max(-l.burst, min(l.burst, b.tokens+now.Sub(b.last).Seconds()*l.rate)-1)
 	b.last = now
 }
@@ -94,7 +87,32 @@ func (l *limiter) refund(key string) {
 	}
 }
 
-// cleanup drops full buckets so memory stays bounded.
+// bucketOf returns the bucket of key, a full one if it has none yet. The
+// caller holds l.mu.
+func (l *limiter) bucketOf(key string, now time.Time) *bucket {
+	b := l.buckets[key]
+	if b == nil {
+		// The tables of a netLimiter are smaller, and it makes room itself.
+		if len(l.buckets) >= maxTrackedKeys && l.onDelete == nil {
+			l.evict()
+		}
+		b = &bucket{tokens: l.burst, last: now}
+		l.buckets[key] = b
+	}
+	return b
+}
+
+// evict drops a tenth of the buckets: those that are full, and then those
+// that will be soonest. Whoever is dropped starts again with a full one, so
+// this gives away the least, and a flood of new keys goes before a key at
+// its limit, however long ago that one asked. The caller holds l.mu.
+func (l *limiter) evict() {
+	evictOldest(l.buckets, len(l.buckets)/10, func(b *bucket) time.Time {
+		return b.last.Add(time.Duration((l.burst - b.tokens) / l.rate * float64(time.Second)))
+	})
+}
+
+// cleanup drops full buckets.
 func (l *limiter) cleanup(now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -144,4 +144,6 @@ A known gap: reports count against the address they are about, not against the o
 
 All of them should stay at or near zero. One that keeps growing is too small for the office, or somebody tries to use it up. Every refusal but `acks-per-request` names a time after which the same request passes.
 
+**What the counters take.** Each limit counts for at most 200,000 devices, addresses or networks at once, 100,000 for networks that are not signed in, about 25 MB. When all are taken, a tenth goes: those that have most of their limit back. They start again with everything, so nobody is refused for it, and whoever is at the limit stays there however many new ones come. That takes 10 to 40 milliseconds, once for every 20,000 new ones.
+
 `broken-answers` in the same metric is no limit: another post office answered with something that breaks the rules of the protocol, so the app got `office-down` in its place and asks again later.

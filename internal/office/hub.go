@@ -26,6 +26,17 @@ type hub struct {
 // the device lost track of (a network change), never one it still uses.
 const maxDeviceStreams = 2
 
+// How often a device may open a stream. A replaced stream ends only once
+// the write under way is through, about two minutes at the slowest, so these
+// bound the connections that a device can hold which opens one stream
+// after the other and hardly reads. An app opens one when it comes to the
+// screen and when the last one broke; even on a line that breaks all the
+// time that is far less.
+const (
+	streamsPerHour = 300
+	streamsBurst   = 60
+)
+
 // closeReplaced is the close reason of a stream replaced by a newer stream
 // of the same device (close code 1008).
 const closeReplaced = "replaced"
@@ -47,6 +58,16 @@ type streamConn struct {
 // alive records a sign of life from the device: the stream opened, the
 // device sent a message, or it answered a ping.
 func (c *streamConn) alive() { c.lastActive.Store(time.Now().UnixNano()) }
+
+// ending reports whether the stream is to end: it sends nothing more.
+func (c *streamConn) ending() bool {
+	select {
+	case <-c.quit:
+		return true
+	default:
+		return false
+	}
+}
 
 func newHub() *hub {
 	return &hub{conns: map[string]map[*streamConn]struct{}{}, moved: map[string]string{}}

@@ -53,6 +53,8 @@ Answers of other post offices are read within caps. A body that stalls or comes 
 
 A request signed with the body hash is counted against its device (32) and its address (64), or against the other post office that signed it. Only requests that cannot be checked first are counted against their network, so people behind one shared address are not crowded out by one of them.
 
+An open stream is not such a request. A device holds two at once, a newer one replacing the one that has been quiet longest, and opens at most 300 an hour, 60 at once; more are answered 429 and counted in `dearpost_limit_refused_total{limit="stream-opens"}`. An app opens one when it comes to the screen and when the last one broke, which stays far below that even on a line that breaks all the time.
+
 ## Abuse resistance
 
 The office resists abuse as PROTOCOL.md section 13 describes:

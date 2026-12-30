@@ -10,7 +10,7 @@ import (
 // fromRefusal refuses a message whose From field, which is what the
 // recipient sees, names nobody, more than one address, or an address on
 // one of our domains that send no ordinary email (PROTOCOL.md, section
-// 12.9). The field is read in place: nothing of the message goes into a
+// 12.4). The field is read in place: nothing of the message goes into a
 // string, which could not be wiped.
 func (o *Office) fromRefusal(h smtpd.Header) *smtpd.Reply {
 	fields := h.All("from")

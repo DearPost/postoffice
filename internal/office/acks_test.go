@@ -77,7 +77,7 @@ func TestAcknowledgementsOfNoItem(t *testing.T) {
 	known := len(acks)
 	acks = append(acks, dearpost.Ack{}, dearpost.Ack{Kind: "envelope"}, dearpost.Ack{Kind: "envelope", ID: id[:15]},
 		dearpost.Ack{Kind: "envelope", ID: append(id, 0)}, dearpost.Ack{Kind: "upload", ID: id}, dearpost.Ack{Kind: "", ID: id})
-	refs := ackRefs(&deviceAuth{deviceID: id}, acks)
+	refs := ackRefs(id, acks)
 	if len(refs) != known {
 		t.Fatalf("%d acknowledgements go to the writer, want %d", len(refs), known)
 	}

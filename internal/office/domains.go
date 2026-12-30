@@ -293,7 +293,13 @@ func (o *Office) ownerStatus(ctx context.Context, d store.HostedDomain) dearpost
 // API host: their DNS belongs to the operator.
 func (o *Office) claimable(d string) bool {
 	host, _ := o.srvTarget()
-	for _, own := range append([]string{host}, o.cfg.Domains...) {
+	hosts := append([]string{host}, o.cfg.Domains...)
+	for _, base := range o.cfg.OtherAPIs {
+		if u, err := url.Parse(base); err == nil {
+			hosts = append(hosts, strings.ToLower(u.Hostname()))
+		}
+	}
+	for _, own := range hosts {
 		if own != "" && (d == own || strings.HasSuffix(d, "."+own)) {
 			return false
 		}

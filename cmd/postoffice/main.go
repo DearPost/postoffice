@@ -185,8 +185,10 @@ func run(opts *options, log *slog.Logger) error {
 	errc := make(chan error, 4)
 	if opts.acme {
 		hosts := splitList(opts.domains)
-		if h := apiHost(opts.api); h != "" {
-			hosts = append(hosts, h)
+		for _, api := range append([]string{opts.api}, cfg.OtherAPIs...) {
+			if h := apiHost(api); h != "" {
+				hosts = append(hosts, h)
+			}
 		}
 		m := &autocert.Manager{
 			Client:     outgoing.ACME(),

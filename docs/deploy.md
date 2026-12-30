@@ -4,6 +4,7 @@ This page takes an operator from a first start to a post office that people can 
 
 - [Steps](#steps)
 - [Pointing a domain at the office](#pointing-a-domain-at-the-office)
+- [Changing the name of the API](#changing-the-name-of-the-api)
 - [Clock](#clock)
 - [Behind a reverse proxy](#behind-a-reverse-proxy)
   - [A socket for the proxy](#a-socket-for-the-proxy)
@@ -35,6 +36,16 @@ The app and other post offices find the office once the domain points to it. For
 - `/.well-known/dearpost` on the domain itself, for example `https://example.org/.well-known/dearpost`, passed to the office. The office answers it at `/.well-known/dearpost?domain=<domain>`.
 
 A domain hosted for someone with an address here is added from the app instead ([Hosted domains](hosted-domains.md)).
+
+## Changing the name of the API
+
+Apps sign every request for the host of the API they know, and the office takes only requests for hosts in its own configuration (PROTOCOL.md, 9.2): otherwise a post office that a person left could pass a request of theirs on to the new one. So when `-api` changes, for example from `https://post.example.org` to `https://example.org`:
+
+1. Keep the old name pointing at the office, with its certificate, and name it in `-api-others https://post.example.org`. Apps go on using it until they have read the new descriptor.
+2. Put the new name into `api` of the [watcher](watch.md). The owners of domains hosted here must change their SRV records to it: the office takes a record with any other name for one that points away ([Hosted domains](hosted-domains.md)).
+3. Take the old name out of `-api-others` before you give it up or let another post office have it: requests made for it are good here for as long as it is listed.
+
+A request for a name that is not listed is answered 401 `unauthorized`. The apps that use the name then neither send nor get letters until it is listed again: what people wrote waits on their devices, and what waits here goes back to its senders after 7 days.
 
 ## Clock
 

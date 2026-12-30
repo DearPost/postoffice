@@ -45,13 +45,13 @@ func rawPost(t *testing.T, o *testOffice, path string, size int, h http.Header) 
 	return c
 }
 
-// signedHead returns the headers of a request to path signed for a body
+// signedHead returns the headers of a request to url signed for a body
 // of size bytes by key in the name of device id. Without the body hash
 // header (hashed false) the office cannot check them before the body.
-func signedHead(t *testing.T, path string, size int, id []byte, key *dearpost.SigningKey, now time.Time, hashed bool) http.Header {
+func signedHead(t *testing.T, url string, size int, id []byte, key *dearpost.SigningKey, now time.Time, hashed bool) http.Header {
 	t.Helper()
 	body := make([]byte, size)
-	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	if err := dearpost.SignRequest(req, body, dearpost.HeaderDevice, dearpost.B64(id), key, now); err != nil {
 		t.Fatal(err)
 	}
@@ -114,13 +114,13 @@ func TestIdleUploadsHoldNoMemory(t *testing.T) {
 	// Alice's device id is public (her address record); a signature that
 	// is not hers passes every check that needs no body.
 	forger, _ := dearpost.NewSigningKey()
-	c := rawPost(t, o, "/v0/envelopes", 32<<20, signedHead(t, "/v0/envelopes", 32<<20, alice.Device.ID, forger, w.clk.Now(), false))
+	c := rawPost(t, o, "/v0/envelopes", 32<<20, signedHead(t, alice.Base+"/v0/envelopes", 32<<20, alice.Device.ID, forger, w.clk.Now(), false))
 	conns = append(conns, c)
 	if got := answer(c); got != http.StatusBadRequest {
 		t.Fatalf("unhashed 32 MiB: %d", got)
 	}
 	for range 40 {
-		conns = append(conns, rawPost(t, o, "/v0/envelopes", 1<<20, signedHead(t, "/v0/envelopes", 1<<20, alice.Device.ID, forger, w.clk.Now(), false)))
+		conns = append(conns, rawPost(t, o, "/v0/envelopes", 1<<20, signedHead(t, alice.Base+"/v0/envelopes", 1<<20, alice.Device.ID, forger, w.clk.Now(), false)))
 	}
 	time.Sleep(300 * time.Millisecond)
 	if used := o.sendMem.inUse(); used != 0 {
@@ -151,7 +151,7 @@ func TestStalledBodyCutOff(t *testing.T) {
 	alice := w.user("alice@a.test")
 	o := w.offices["a.test"]
 	for _, hashed := range []bool{true, false} {
-		c := rawPost(t, o, "/v0/envelopes", 1<<20, signedHead(t, "/v0/envelopes", 1<<20, alice.Device.ID, alice.Device.Key, w.clk.Now(), hashed))
+		c := rawPost(t, o, "/v0/envelopes", 1<<20, signedHead(t, alice.Base+"/v0/envelopes", 1<<20, alice.Device.ID, alice.Device.Key, w.clk.Now(), hashed))
 		io.WriteString(c, "a few bytes, then nothing")
 		start := time.Now()
 		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
@@ -188,7 +188,7 @@ func TestSenderCapOnUploads(t *testing.T) {
 		}
 	}()
 	for range uploadsPerSender {
-		conns = append(conns, rawPost(t, o, "/v0/envelopes", size, signedHead(t, "/v0/envelopes", size, alice.Device.ID, alice.Device.Key, w.clk.Now(), true)))
+		conns = append(conns, rawPost(t, o, "/v0/envelopes", size, signedHead(t, alice.Base+"/v0/envelopes", size, alice.Device.ID, alice.Device.Key, w.clk.Now(), true)))
 	}
 	eventually(t, "uploads admitted", func() bool { return o.upCount.get("s:alice@a.test") == uploadsPerSender })
 	if used := o.sendMem.inUse(); used > uploadsPerSender*uploadMem {

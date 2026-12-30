@@ -18,7 +18,8 @@ Health checks, metrics, logs and shutdown of a running post office.
 - cache usage: held, charged to shares, and freed since the top of the hour;
 - memory by pool (`dearpost_memory_in_use_bytes{pool="senders"|"pickups"|"returns"|"unauthenticated"}`);
 - the database writer: `dearpost_writer_p999_seconds`, the time it was busy in `dearpost_writer_busy_seconds_total` (a second in each second is all it can do), the answer step it sets in `dearpost_answer_step_seconds`, and `dearpost_ack_batches_total`;
-- requests by route and status class.
+- requests by route and status class;
+- requests accepted without the host they are made for ([below](#requests-without-a-host)).
 
 No addresses, no IP addresses, no per-sender or per-domain figures, nothing per user.
 
@@ -28,6 +29,14 @@ Two other pages explain the metrics of their topics:
 
 - [Sizing the cache](envelopes.md#metrics): whether the cache size fits, and refusals by limit;
 - [Key transparency](key-transparency.md#metrics): the state of the log and of the logs this office witnesses.
+
+## Requests without a host
+
+Apps sign every request for the post office it goes to. Test versions from before that did not, and a post office that such an app's owner left can pass a request of theirs on to this one within 5 minutes and read their inbox here. The office still takes these requests and counts them in `dearpost_requests_unnamed_host_total`, in all and never by whom.
+
+Set `-require-signed-host` at the public release of the apps, once the number stands still for a week. An app that has not been updated by then is answered 401 and gets no letters until it is, and letters nobody takes for 7 days go back to their senders.
+
+An office of a release that does not know the host answers 401 to every request of a newer app. So update the office before the apps, and do not go back to such a release once newer apps are in use.
 
 ## Being told of trouble
 

@@ -250,7 +250,7 @@ func TestRepeatAnswerWholeBeforeBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := dearpost.MustMarshal(env)
-	head := signedFor(t, "/v0/envelopes", body, alice.Device.ID, alice.Device.Key, w.clk.Now())
+	head := signedFor(t, alice.Base+"/v0/envelopes", body, alice.Device.ID, alice.Device.Key, w.clk.Now())
 	c := rawPost(t, a, "/v0/envelopes", len(body), head)
 	defer c.Close()
 	start := time.Now()

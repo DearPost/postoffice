@@ -97,7 +97,7 @@ func TestForwardAnswerHidesRecipient(t *testing.T) {
 			p := newStepProbeWith(t, hold, probeOpts{fed: true})
 			p.probeConditions("forward answer", 20, func() []time.Duration {
 				body := dearpost.MustMarshal(fakeEnvelope("xavier@b.test", 2000))
-				head := signedFor(t, "/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
+				head := signedFor(t, p.mallory.Base+"/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
 				c := rawPost(t, p.a, "/v0/envelopes", len(body), head)
 				defer c.Close()
 				time.Sleep(5 * time.Millisecond) // the headers are in
@@ -130,11 +130,11 @@ func TestTwinCopyHidesRecipient(t *testing.T) {
 			p.probeConditions("copy in flight", 20, func() []time.Duration {
 				i++
 				body := dearpost.MustMarshal(fakeEnvelope("mallory@a.test", 2000))
-				head := signedFor(t, "/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
+				head := signedFor(t, p.mallory.Base+"/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
 				first := rawPost(t, p.a, "/v0/envelopes", len(body), head)
 				defer first.Close()
 				time.Sleep(10 * time.Millisecond) // the first copy is in flight
-				head2 := signedFor(t, "/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
+				head2 := signedFor(t, p.mallory.Base+"/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
 				second := rawPost(t, p.a, "/v0/envelopes", len(body), head2) // its body never comes
 				defer second.Close()
 				h2 := time.Now()
@@ -218,7 +218,7 @@ func TestEnvelopeSizeHidesRecipient(t *testing.T) {
 			p.w.user("carol@a.test") // never online: the large envelopes stay
 			p.probeConditions("envelope size", 20, func() []time.Duration {
 				body := dearpost.MustMarshal(fakeEnvelope("carol@a.test", probeChunks*64<<10-256))
-				head := signedFor(t, "/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
+				head := signedFor(t, p.mallory.Base+"/v0/envelopes", body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
 				c := rawPost(t, p.a, "/v0/envelopes", len(body), head)
 				defer c.Close()
 				time.Sleep(5 * time.Millisecond)
@@ -266,7 +266,7 @@ func TestUploadSizeHidesRecipient(t *testing.T) {
 					t.Fatalf("upload answered %d", resp.StatusCode)
 				}
 				path := "/v0/uploads/" + dearpost.B64(st.UploadID) + "/0"
-				head := signedRequest(t, http.MethodPut, path, body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
+				head := signedRequest(t, http.MethodPut, p.mallory.Base+path, body, p.mallory.Device.ID, p.mallory.Device.Key, p.w.clk.Now())
 				c := rawRequest(t, p.a, http.MethodPut, path, len(body), head)
 				defer c.Close()
 				time.Sleep(5 * time.Millisecond)
@@ -288,9 +288,9 @@ func TestUploadSizeHidesRecipient(t *testing.T) {
 }
 
 // signedRequest signs a device request of any method for body.
-func signedRequest(t *testing.T, method, path string, body, id []byte, key *dearpost.SigningKey, now time.Time) http.Header {
+func signedRequest(t *testing.T, method, url string, body, id []byte, key *dearpost.SigningKey, now time.Time) http.Header {
 	t.Helper()
-	req := httptest.NewRequest(method, path, bytes.NewReader(body))
+	req := httptest.NewRequest(method, url, bytes.NewReader(body))
 	if err := dearpost.SignRequest(req, body, dearpost.HeaderDevice, dearpost.B64(id), key, now); err != nil {
 		t.Fatal(err)
 	}

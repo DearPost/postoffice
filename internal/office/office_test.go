@@ -245,6 +245,9 @@ func newWorldOffices(t *testing.T, adjust func(*world, *Config), offices ...[][]
 			noFullFsync:  true,
 			answerStep:   -1,
 		}
+		for _, ds := range endpoints[1:] {
+			conf.OtherAPIs = append(conf.OtherAPIs, peers[ds[0]])
+		}
 		if adjust != nil {
 			adjust(w, &conf)
 		}

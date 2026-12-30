@@ -43,7 +43,7 @@ Apps sign every request for the host of the API they know, and the office takes 
 2. Put the new name into `api` of the [watcher](watch.md). The owners of domains hosted here must change their SRV records to it: the office takes a record with any other name for one that points away ([Hosted domains](hosted-domains.md)).
 3. Take the old name out of `-api-others` before you give it up or let another post office have it: requests made for it are good here for as long as it is listed.
 
-A name that is not listed is answered 401 `unauthorized`. Letters are not lost by that, they wait on the phones, but the apps get none until the name is listed again.
+A request for a name that is not listed is answered 401 `unauthorized`. The apps that use the name then neither send nor get letters until it is listed again: what people wrote waits on their devices, and what waits here goes back to its senders after 7 days.
 
 ## Clock
 

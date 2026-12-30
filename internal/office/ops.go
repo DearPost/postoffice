@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -205,6 +207,31 @@ type metrics struct {
 
 	mu       sync.Mutex
 	requests map[string]int64 // "route\x00class" -> count
+	limits   map[string]int64 // refusals by the limit that was hit
+}
+
+// hitLimit counts a refusal by a limit that honest people should never
+// meet. name is short, fixed and says what ran out, never for whom. The
+// watcher tells the operator when a limit refuses again and again: then it
+// is too small, or somebody tries to use the office up.
+func (m *metrics) hitLimit(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.limits == nil {
+		m.limits = map[string]int64{}
+	}
+	m.limits[name]++
+}
+
+// limitLines returns the refusals by limit in the order of their names.
+func (m *metrics) limitLines() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.limits))
+	for _, name := range slices.Sorted(maps.Keys(m.limits)) {
+		out = append(out, fmt.Sprintf("dearpost_limit_refused_total{limit=%q} %d", name, m.limits[name]))
+	}
+	return out
 }
 
 func (m *metrics) refused(scope string) {
@@ -307,6 +334,7 @@ func (o *Office) MetricsHandler() http.Handler {
 			fmt.Sprintf(`dearpost_cache_refused_total{limit="memory"} %d`, m.refusedMemory.Load()))
 		p("dearpost_requests_refused_network_total", "Requests refused because their sender or network had too much in flight.", "counter",
 			v("dearpost_requests_refused_network_total", m.refusedNetwork.Load()))
+		p("dearpost_limit_refused_total", "Refusals by a limit that honest people should not meet, by the limit. A limit appears with its first refusal.", "counter", m.limitLines()...)
 		p("dearpost_outbound_refused_total", "Calls to other post offices not made because too many were in flight, or refused for an oversized answer.", "counter",
 			v("dearpost_outbound_refused_total", m.refusedOutbound.Load()))
 		p("dearpost_streams_replaced_total", "Streams closed because their device opened newer ones.", "counter",

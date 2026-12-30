@@ -41,13 +41,13 @@ The numbers are the defaults, but for the last row: `-device-limit` is off unles
 
 No memory is held for bytes a client has not sent. A request signed with the body hash is checked before its body is read, and an envelope streams into the cache with one buffer of about 144 KiB. Small bodies that cannot be checked first wait in a pool of their own, limited per client network.
 
+An envelope on its way in counts 160 KiB, whatever its size: more than the buffer alone, since the office also checks it. So 100 MiB of the senders' budget (below) take 640 uploads at once. Other bodies are held in memory as a whole and take room as they arrive: 4 KiB first, then twice as much each time that is full, up to the declared length.
+
 Senders, devices picking up letters and the workers that send returns to other post offices have budgets of their own that never lend to each other, so a sender can never tell from its answers that a device is fetching or a return is going out:
 
 - the return workers get 1 MiB;
 - of what is left after them and the pool for unchecked bodies, pickups get a quarter;
 - senders get the rest.
-
-An envelope on its way in counts 160 KiB against the senders' budget, whatever its size, more than the buffer alone, since the office also checks it. So 100 MiB of that budget take 640 uploads at once. Other bodies are held in memory as a whole and take room as they arrive: 4 KiB first, then twice as much each time that is full, up to the declared length.
 
 Uploads in flight are limited per sender and per other post office. Only those whose headers cannot be checked first are also limited per client network, by count and by size, so a sender behind a carrier's NAT is not crowded out by others on its address.
 

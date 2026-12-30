@@ -59,7 +59,9 @@ Hosted domains are checked through two resolvers. Their flags are in [Configurat
 
 ### The counting resolver
 
-The counting resolver (`-dns-resolver`) answers the only checks that can suspend a domain, bring it back or pass it to another owner: the office's own scheduled checks of a domain it serves or has suspended, and of the claims that wait for a suspended domain.
+The counting resolver (`-dns-resolver`) answers the only checks that can suspend a domain or pass it to another owner, and those that decide whether a suspended one comes back: the office's own scheduled checks of a domain it serves or has suspended, and of the claims that wait for a suspended domain.
+
+If you take the counting resolver away, no domain is suspended or passed on any more. One that was suspended before comes back once the office's own check finds its owner's records through the lookup resolver, also while someone else claims it: that claim could not succeed without a counting resolver, and must not keep the owner out.
 
 Each of these answers must come from the domain's name servers at the moment of the check. It must never come from a cache that someone else's lookup could have filled: whoever makes a resolver look up a name picks the moment it fetches the record, and can keep a record of theirs in the zone for just that moment. A claimant can do that:
 
@@ -71,6 +73,8 @@ So the counting resolver validates DNSSEC and keeps nothing in its cache, and ev
 ### The lookup resolver
 
 The lookup resolver (`-dns-lookup-resolver`, by default the system resolver) answers every lookup that someone with an address here can cause: the checks the app asks for, and the scheduled checks of claims on a domain that nobody holds or that another owner holds.
+
+A CNAME at the owner name does not count with the system resolver either: the office asks it for one. It asks for full names, with the final dot, so that no search domain of the host is tried.
 
 Its answers show what the records look like and activate a domain nobody holds. They never suspend a domain, never count as a failure and never move a claim toward a takeover.
 

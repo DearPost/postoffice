@@ -54,7 +54,9 @@ As a witness, the office checks that a cosign request names it in its path and c
 - Requests that fail are limited per network in memory. Each takes a token before its signature is verified and gets it back if it passes, so a network past its budget is refused before the signature is verified or any descriptor fetched, however many requests it sends at once.
 - A failed signature fetches the log's descriptor again at most once a minute and one fetch at a time. How long a descriptor is held while fetches fail is on [Descriptors of other post offices](federation.md#descriptors-of-other-post-offices).
 - It holds at most 2 updates per log, 2 per sending network and 8 in all in memory at once, and asks for the rest again later.
-- A body that takes longer than 30 seconds plus its length at 16 KiB/s is cut off (`dearpost_kt_cosign_slow`).
+- A body that takes longer than 30 seconds plus its length at 16 KiB/s is cut off and answered 408 `slow-upload` (`dearpost_kt_cosign_slow`).
+- While it fetches and audits the epochs of a log it missed, it answers that log's requests `kt-behind` at once, before it reads their bodies. The log's office asks again within a minute.
+- It forgets what it kept of an old generation in the same transaction that stores the first head of the new one, so a crash in between loses neither.
 
 ### Witness reports
 
@@ -95,6 +97,7 @@ Every client and witness sees the new generation. Contacts whose apps had verifi
    - If the database is from before the last generation started, the office names the number to use instead: a generation is higher than any the office published.
    - It refuses to start one while the clock is behind its last head.
    - It puts every existing address, at its current version, into the tree of epoch 0 of the new generation before it serves anyone; this took under 3 minutes for one million addresses in our measurement. If it is interrupted, it starts over at the next start.
+   - It asks the witnesses to cosign the head of epoch 0 within seconds after all of them answered the start check, which waits up to an hour for one that is away. Until a majority has cosigned, letters to a listed office wait in the apps and then go out by themselves.
 4. Remove the flag. The office refuses to start while it is still set and the log is already in that generation, so that a later restart cannot start yet another one.
 
 ## Losing the database

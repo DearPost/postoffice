@@ -50,6 +50,7 @@ var scansAllowed = map[string]string{
 	"DeleteOneTimePrekeys": "the command for a restored database",
 	"GrantNameAt":          "a command: the columns of a table",
 	"loadSeenDays":         "once, as the post office starts",
+	"KTLoadTree":           "the whole tree, once an epoch, for the proofs in between",
 	// Once per sweep, or with the deletion of an address.
 	"PruneRegistration": "housekeeping: rebinds and closed addresses",
 	"DueDeletions":      "housekeeping: the rebinds on hold, for each deletion due",

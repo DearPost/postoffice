@@ -18,8 +18,9 @@ import (
 )
 
 // The step follows the writer: twice its 99.9th percentile over the last
-// hour once that passes the configured step, at most once an hour, never
-// below the configured step, logged, and kept across a restart.
+// hour once that passes the configured step, and down again to the most it
+// wanted in the last day, at most once an hour, never below the configured
+// step, logged, and kept across a restart.
 func TestStepFollowsWriter(t *testing.T) {
 	var logs bytes.Buffer
 	var logMu sync.Mutex
@@ -54,29 +55,35 @@ func TestStepFollowsWriter(t *testing.T) {
 	p999 = 300 * ms
 	check(30*time.Minute, 140*ms) // within the hour of the change
 	check(63*time.Minute, 600*ms)
-	// Lower times lower it only after a day, by a quarter at most, and
-	// then only after another day.
+	// A day after the last hour that needed it the step falls, at once, to
+	// the most the writer wanted since: the hard minute, on its way out of
+	// the hour measured, does not count for longer than itself.
+	p999 = 290 * ms
+	check(64*time.Minute, 600*ms)
 	p999 = 3 * ms
 	check(2*h, 600*ms)
+	p999 = 90 * ms // the busy hour of an ordinary day
+	check(10*h, 600*ms)
+	p999 = 3 * ms
 	check(25*h, 600*ms)
-	check(26*h, 450*ms)
-	check(49*h, 450*ms)
-	check(50*h, 340*ms) // rounded up to 10 ms
-	// A higher hour raises it at once (an hour after the last change).
-	p999 = 200 * ms
-	check(51*h, 400*ms)
-	// An hour that wants the step as it is starts the day again.
+	check(63*time.Minute+24*h, 580*ms)
+	check(26*h, 580*ms) // within the hour of the change
+	check(27*h, 180*ms)
+	// The next day's busy hour keeps it there.
+	p999 = 90 * ms
+	check(33*h, 180*ms)
 	p999 = 3 * ms
-	check(53*h, 400*ms)
-	p999 = 200 * ms
-	check(60*h, 400*ms)
-	p999 = 3 * ms
-	check(61*h, 400*ms)
-	check(77*h, 400*ms)
-	check(85*h, 300*ms)
-	// Never from an hour with too few times.
+	check(56*h, 180*ms)
+	check(57*h, 100*ms)
+	// An hour with few times cannot raise it, but counts for the day.
 	p999, samples = time.Second, 10
-	check(90*h, 300*ms)
+	check(60*h, 100*ms)
+	p999, samples = 200*ms, 5000
+	check(61*h, 400*ms)
+	p999, samples = 150*ms, 10
+	check(80*h, 400*ms)
+	p999 = 3 * ms
+	check(85*h, 300*ms)
 	// A disk too slow for the longest step: the longest, reported once
 	// an hour.
 	p999, samples = 3*time.Second, 5000
@@ -87,11 +94,12 @@ func TestStepFollowsWriter(t *testing.T) {
 	if n := logged("the disk is too slow"); n != 2 {
 		t.Fatalf("disk too slow reported %d times, want 2:\n%s", n, logs.String())
 	}
-	if n := logged("answer step changed"); n != 7 {
-		t.Fatalf("%d changes logged, want 7:\n%s", n, logs.String())
+	if n := logged("answer step changed"); n != 8 {
+		t.Fatalf("%d changes logged, want 8:\n%s", n, logs.String())
 	}
 
-	// After a restart the step and the time of its change hold.
+	// After a restart the step and the time of its change hold, and it
+	// falls only after a day, as what came before is not known.
 	w.restart("a.test", nil)
 	a = w.offices["a.test"]
 	if got := a.steps.current(); got != maxStep {
@@ -99,9 +107,9 @@ func TestStepFollowsWriter(t *testing.T) {
 	}
 	a.steps.latency = fake
 	p999 = 3 * ms
-	check(93*h, maxStep)
-	check(116*h, maxStep)
-	check(117*h, 3750*ms)
+	check(120*h, maxStep)
+	check(143*h, maxStep)
+	check(144*h, 100*ms)
 	// A configured step above the one chosen wins after a restart.
 	w.restart("a.test", func(c *Config) { c.answerStep = 4 * time.Second })
 	if got := w.offices["a.test"].steps.current(); got != 4*time.Second {

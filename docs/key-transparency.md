@@ -15,7 +15,7 @@ The office's public log of address records (protocol section 16): how it is kept
 
 ## How the log works
 
-Every version of every address record goes into a public log, a sparse Merkle tree keyed by a VRF of the address, with a signed head every hour. Every lookup and prekey claim carries a proof. A new version enters the log in the transaction that stores it and is answered at once with a signed promise. The tree is updated in O(log n) per change and kept in SQLite. The log is always on.
+Every version of every address record goes into a public log, a sparse Merkle tree keyed by a VRF of the address, with a signed head every hour. Every lookup and prekey claim carries a proof. A new version enters the log in the transaction that stores it and is answered at once with a signed promise. The tree is updated in O(log n) per change and kept in SQLite; the published one is also held in memory for the proofs, about 130 bytes per address. The log is always on.
 
 At most 6 versions of an address wait for the log, one for each of the next epochs. The last place is only for a change that secures the address, and devices that add themselves leave two: a revocation never waits for more than one epoch ([Limits](limits.md#the-owner-always-gets-through)).
 

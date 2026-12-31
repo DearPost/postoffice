@@ -56,9 +56,9 @@ What comes after that takes no longer for anything the requester chose.
 
 How long the step is:
 
-- It is 100 ms, or twice the 99.9th percentile of the last hour's write times when that is longer and the hour had at least 1,000 writes.
+- It is 100 ms, or twice the 99.9th percentile of the last hour's write times when that is longer. Only an hour with at least 1,000 writes raises it.
 - A write's time runs from the moment it asks for the writer, its wait behind other writes included, to its commit. Emptying the database log, once a minute, counts as a write.
-- It rises at most once an hour, and falls only after a day of lower times, by at most a quarter a day.
+- It falls to what the busiest hour of the last 24 needed: a quiet night does not leave it below what the next busy hour needs, and one hard minute does not slow the answers for longer than about a day. It changes at most once an hour.
 - It is at most 5 s. On a disk slower than that the office logs a warning once an hour, as the step no longer hides its writes.
 - It is kept across restarts and shown as `dearpost_answer_step_seconds`.
 

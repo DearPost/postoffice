@@ -114,11 +114,14 @@ func ktMeta(ctx context.Context, q querier) (KTMeta, error) {
 
 // KTReader reads the log inside one read transaction, so that everything
 // read together is consistent. Every read of the log goes through it.
-type KTReader struct{ q querier }
+type KTReader struct {
+	q   querier
+	mem *ktMem // the tree in memory, if any (kt_tree.go)
+}
 
 // KTRead runs fn with a reader over one read transaction.
 func (s *Store) KTRead(ctx context.Context, fn func(KTReader) error) error {
-	return s.readTx(ctx, func(tx *sql.Tx) error { return fn(KTReader{tx}) })
+	return s.readTx(ctx, func(tx *sql.Tx) error { return fn(KTReader{tx, s.kt.tree.Load()}) })
 }
 
 func (s *Store) readTx(ctx context.Context, fn func(*sql.Tx) error) error {
@@ -223,7 +226,7 @@ func (r KTReader) Proof(ctx context.Context, address string, idx kt.Index, since
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return d, err
 	}
-	leaf, path, err := kt.Prove(ctx, ktTree{r.q}, e, idx)
+	leaf, path, err := kt.Prove(ctx, r.treeOf(d.Head.Root), e, idx)
 	if err != nil {
 		return d, err
 	}
@@ -379,6 +382,7 @@ type ktState struct {
 	// are on disk.
 	admitted atomic.Uint64
 	synced   atomic.Uint64
+	tree     atomic.Pointer[ktMem] // the published tree, for proofs (kt_tree.go)
 }
 
 // durableTx runs fn in a writer transaction that is on disk when it

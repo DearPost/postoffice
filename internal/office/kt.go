@@ -986,8 +986,18 @@ func (e *ktEngine) closeEpoch(ctx context.Context) error {
 	if err := st.KTPublish(ctx, E, superseded, ktKeepVersions); err != nil {
 		return err
 	}
+	e.loadTree(ctx)
 	e.prune(ctx, E)
 	return nil
+}
+
+// loadTree puts the published tree in memory: when the log starts to run
+// and after each epoch. If that fails, proofs read the database until the
+// next epoch.
+func (e *ktEngine) loadTree(ctx context.Context) {
+	if err := e.o.store.KTLoadTree(ctx); err != nil && ctx.Err() == nil {
+		e.o.log.Warn("kt tree in memory", "err", err)
+	}
 }
 
 // prune deletes what the log no longer keeps, in transactions of bounded
@@ -1153,6 +1163,7 @@ func (e *ktEngine) sweep(ctx context.Context) {
 func (e *ktEngine) run(ctx context.Context) {
 	t := time.NewTicker(ktCosignBackoff[0])
 	defer t.Stop()
+	e.loadTree(ctx)
 	for {
 		select {
 		case <-ctx.Done():

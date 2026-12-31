@@ -47,8 +47,8 @@ import (
 //   - The step stays above what the writer takes: the store measures each
 //     writer transaction from its call, the wait for the writer included,
 //     to its commit, and the office raises the step to twice the 99.9th
-//     percentile of the last hour at most once an hour, and lowers it
-//     only after a day of lower times, by at most a quarter (adjustStep).
+//     percentile of the last hour, and lowers it to what the busiest hour
+//     of the last day needed (adjustStep).
 //     The step is the same for every request of the office, so it shows
 //     only the load of the whole office, never one recipient.
 //   - Devices' acknowledgements are written in batches (acks.go), so an
@@ -65,10 +65,9 @@ const defaultAnswerStep = 100 * time.Millisecond
 // Adjusting the step to the writer.
 const (
 	stepGrain      = 10 * time.Millisecond // the step is a multiple of it
-	stepEvery      = time.Hour             // the step rises at most this often
-	stepFallAfter  = 24 * time.Hour        // it falls only after this long of a lower want
-	stepFallMax    = 0.25                  // and then by at most this fraction
-	minStepSamples = 1000                  // writer times of the last hour needed to tell
+	stepEvery      = time.Hour             // the step changes at most this often
+	stepFallAfter  = 24 * time.Hour        // it falls to the most the writer wanted in this long
+	minStepSamples = 1000                  // writer times of the last hour needed to raise it
 	maxStep        = 5 * time.Second       // answers wait no longer; a slower disk is reported
 )
 
@@ -355,10 +354,16 @@ type answerSteps struct {
 	// latency is the store's WriterLatency; tests replace it.
 	latency func(q float64) (time.Duration, int64)
 
-	mu       sync.Mutex
-	changed  time.Time // when cur last changed; zero if never
-	lowSince time.Time // since when the writer wants less than cur; zero if it does not
-	warned   time.Time // when a disk too slow was last reported
+	mu      sync.Mutex
+	changed time.Time  // when cur last changed; zero if never
+	wants   []stepWant // what the writer wanted in the last stepFallAfter, without those a later one reached
+	warned  time.Time  // when a disk too slow was last reported
+}
+
+// stepWant is the step the writer wanted at a time.
+type stepWant struct {
+	at   time.Time
+	want time.Duration
 }
 
 func (s *answerSteps) current() time.Duration { return time.Duration(s.cur.Load()) }
@@ -383,63 +388,58 @@ func (o *Office) initSteps(ctx context.Context, configured time.Duration) error 
 
 // adjustStep keeps the step above what the writer takes: twice the 99.9th
 // percentile of the writer's times over the last hour, rounded up to
-// stepGrain, never below the configured step, and only from an hour with
-// at least minStepSamples times. The step rises to that at most once an
-// hour. It falls only once the writer has wanted less for stepFallAfter,
-// by at most stepFallMax of itself, and then not again for another
-// stepFallAfter: a quiet day after a busy one does not leave the step
-// below what the next busy hour needs.
+// stepGrain, never below the configured step. The step rises to that only
+// from an hour with at least minStepSamples times. It falls to the most the
+// writer wanted in the last stepFallAfter: the quiet hours of a day do not
+// leave the step below what its busy hour needs, and one hard minute does
+// not slow the answers for longer than about a day. An hour with fewer
+// times counts towards that day with its slowest write, so that a quiet
+// office does not keep a raised step for good. The step changes at most
+// once every stepEvery.
 func (o *Office) adjustStep(ctx context.Context, now time.Time) {
 	s := &o.steps
 	if s.configured <= 0 {
 		return
 	}
 	p, n := s.latency(0.999)
-	if n < minStepSamples {
-		return
-	}
 	want := max(s.configured, (2*p+stepGrain-1)/stepGrain*stepGrain)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if want > maxStep {
+	if want > maxStep && n >= minStepSamples {
 		// Answers cannot wait that long; the step stops hiding a writer
 		// this slow, and the operator is told, once an hour.
 		if s.warned.IsZero() || now.Sub(s.warned) >= stepEvery {
 			o.log.Warn("the disk is too slow for the answer step to hide the writer", "writer_p999", p, "step", maxStep)
 			s.warned = now
 		}
-		want = maxStep
 	}
+	want = min(want, maxStep)
 	cur := s.current()
-	switch {
-	case want == cur:
-		s.lowSince = time.Time{}
+	if s.wants == nil {
+		// What the writer wanted before a restart is not known, only the
+		// step it led to.
+		s.wants = []stepWant{{now, cur}}
+	}
+	for len(s.wants) > 0 && s.wants[len(s.wants)-1].want <= want {
+		s.wants = s.wants[:len(s.wants)-1]
+	}
+	s.wants = append(s.wants, stepWant{now, want})
+	for now.Sub(s.wants[0].at) >= stepFallAfter {
+		s.wants = s.wants[1:]
+	}
+	if want <= cur || n < minStepSamples {
+		if want = s.wants[0].want; want >= cur {
+			return
+		}
+	}
+	if !s.changed.IsZero() && now.Sub(s.changed) < stepEvery {
 		return
-	case want > cur:
-		s.lowSince = time.Time{}
-		if !s.changed.IsZero() && now.Sub(s.changed) < stepEvery {
-			return
-		}
-	default:
-		if s.lowSince.IsZero() {
-			s.lowSince = now
-		}
-		if now.Sub(s.lowSince) < stepFallAfter || (!s.changed.IsZero() && now.Sub(s.changed) < stepFallAfter) {
-			return
-		}
-		floor := time.Duration(float64(cur) * (1 - stepFallMax))
-		if want = max(want, (floor+stepGrain-1)/stepGrain*stepGrain); want >= cur {
-			return
-		}
 	}
 	if err := o.store.SetAnswerStep(ctx, want, now); err != nil {
 		if ctx.Err() == nil {
 			o.log.Warn("record answer step", "err", err)
 		}
 		return
-	}
-	if want < cur {
-		s.lowSince = now // the next fall is a day away
 	}
 	s.cur.Store(int64(want))
 	s.changed = now

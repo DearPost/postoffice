@@ -1,5 +1,5 @@
 # Build from the directory that holds both repositories:
-#   docker build -f postoffice/Dockerfile.pushgateway -t dearpost/pushgateway .
+#   docker build -f postoffice/Dockerfile.pushgateway -t ghcr.io/dearpost/pushgateway .
 # Until github.com/DearPost/protocol is published, go.mod points to ../protocol/go.
 FROM golang:1.27-alpine AS build
 WORKDIR /src

@@ -79,6 +79,14 @@ go test -race -timeout 2h ./...
 
 The office's tests take longer than `go test`'s default 10 minutes, and about four times as long under `-race`, hence the timeouts. [Testing](docs/testing.md) describes what the tests cover and how to run the tests that are skipped by default.
 
+## Name
+
+You may run this program, change it and offer it to others, and say that your post office is "compatible with DearPost". Do not name your product or your post office DearPost, or anything that could be mistaken for it ([how to name your work](https://dearpost.org/compatible/)). The license covers the code, not the name DearPost or its logo, as its section 7(e) allows.
+
+## Contributing
+
+Reports and pull requests are welcome: [Contributing](CONTRIBUTING.md) has the terms.
+
 ## License
 
 GNU Affero General Public License v3.0, see [LICENSE](LICENSE).

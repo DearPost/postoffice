@@ -1,5 +1,5 @@
 # Build from the directory that holds both repositories:
-#   docker build -f postoffice/Dockerfile -t dearpost/postoffice .
+#   docker build -f postoffice/Dockerfile -t ghcr.io/dearpost/postoffice .
 # Until github.com/DearPost/protocol is published, go.mod points to ../protocol/go.
 FROM golang:1.27-alpine AS build
 WORKDIR /src

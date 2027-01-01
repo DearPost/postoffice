@@ -204,7 +204,7 @@ A server that gets more than it carries should answer "later", which apps take w
 **The office.** `-memory` bounds the bodies of requests and answers, and the office refuses more with 503. The Go runtime keeps the whole process near a soft limit, which follows from `-memory` alone. It does not know of `-oldmail-memory`, of open apps or of a container's `--memory`, so on a small server set it yourself with `GOMEMLIMIT`. Leave a third of the container's memory above it for SQLite and for what the kernel counts to the container. An example that held in a test with 4,800 open apps and 900 letters arriving at once, at 487 MB:
 
 ```bash
-docker run --memory 576m --pids-limit 2500 -e GOMEMLIMIT=352MiB ... dearpost/postoffice ... -memory 128MiB
+docker run --memory 576m --pids-limit 2500 -e GOMEMLIMIT=352MiB ... ghcr.io/dearpost/postoffice ... -memory 128MiB
 ```
 
 A request that waits for the disk holds a thread, and Go ends the program when it gets no more of them. So allow more threads (`--pids-limit`) than the proxy lets requests in at once.
@@ -238,15 +238,15 @@ A request that waits for the disk holds a thread, and Go ends the program when i
 The image is built from the directory that holds both this repository and `protocol`:
 
 ```bash
-docker build -f postoffice/Dockerfile -t dearpost/postoffice .
-docker run -v dearpost:/var/lib/dearpost -p 127.0.0.1:8080:8080 dearpost/postoffice \
+docker build -f postoffice/Dockerfile -t ghcr.io/dearpost/postoffice .
+docker run -v dearpost:/var/lib/dearpost -p 127.0.0.1:8080:8080 ghcr.io/dearpost/postoffice \
   -domains example.org -api https://post.example.org -trusted-proxy 172.17.0.1 -registration closed
 
-docker build -f postoffice/Dockerfile.pushgateway -t dearpost/pushgateway .
+docker build -f postoffice/Dockerfile.pushgateway -t ghcr.io/dearpost/pushgateway .
 docker volume create dearpost-push
-docker run --rm -v dearpost-push:/var/lib/dearpost-push dearpost/pushgateway -init
+docker run --rm -v dearpost-push:/var/lib/dearpost-push ghcr.io/dearpost/pushgateway -init
 docker run -v dearpost-push:/var/lib/dearpost-push -v ./secrets:/secrets:ro -v ./protocol/directory/keys.txt:/directory-keys.txt:ro \
-  -p 127.0.0.1:8080:8080 dearpost/pushgateway \
+  -p 127.0.0.1:8080:8080 ghcr.io/dearpost/pushgateway \
   -url https://push.example.org -client-ip-header X-Real-IP -trusted-proxies 172.17.0.1 \
   -apns-key /secrets/AuthKey.p8 -apns-key-id ABC123DEFG -apns-team-id TEAM123456 -apns-topics app.example.ios \
   -directory-url https://dearpost.org/directory/v0.1.cbor -directory-keys /directory-keys.txt
@@ -258,7 +258,7 @@ For nginx on the same host, give the office a [socket](#a-socket-for-the-proxy) 
 
 ```bash
 install -d -o 65532 -g www-data -m 2750 /var/lib/dearpost-proxy
-docker run -v dearpost:/var/lib/dearpost -v /var/lib/dearpost-proxy:/proxy -p 127.0.0.1:8080:8080 dearpost/postoffice \
+docker run -v dearpost:/var/lib/dearpost -v /var/lib/dearpost-proxy:/proxy -p 127.0.0.1:8080:8080 ghcr.io/dearpost/postoffice \
   -domains example.org -api https://post.example.org -trusted-proxy 172.17.0.1 -proxy-listen unix:/proxy/office.sock -registration closed
 ```
 

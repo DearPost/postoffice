@@ -1,8 +1,8 @@
 # Builds the watcher (docs/watch.md). It runs on the server itself, not in a
 # container: the image only carries it. Build from the directory that holds
 # both repositories, then take it out:
-#   docker build -f postoffice/Dockerfile.watch -t dearpost/watch .
-#   id=$(docker create dearpost/watch) && docker cp "$id:/dearpost-watch" . && docker rm "$id"
+#   docker build -f postoffice/Dockerfile.watch -t ghcr.io/dearpost/watch .
+#   id=$(docker create ghcr.io/dearpost/watch) && docker cp "$id:/dearpost-watch" . && docker rm "$id"
 # Until github.com/DearPost/protocol is published, go.mod points to ../protocol/go.
 FROM golang:1.27-alpine AS build
 WORKDIR /src

@@ -75,7 +75,7 @@ func (x *two) rounds(n int, apart time.Duration) {
 
 func (x *two) minutes(n int) { x.rounds(n, time.Minute) }
 
-var clockWords = regexp.MustCompile(`\d\d:\d\d \d+ [а-я]+|\d+ [а-я]+ с \d\d:\d\d до \d\d:\d\d|\d+ [а-я]+ в \d\d:\d\d`)
+var clockWords = regexp.MustCompile(`с \d\d:\d\d \d+ [а-я]+ до \d\d:\d\d \d+ [а-я]+|\d\d:\d\d \d+ [а-я]+|\d+ [а-я]+ с \d\d:\d\d до \d\d:\d\d|\d+ [а-я]+ в \d\d:\d\d`)
 var lastingWords = regexp.MustCompile(`\d+ (минут[аыу]?|час(ов|а)?|дн(я|ей)|день)( \d+ (минут[аыу]?|час(ов|а)?))?|меньше минуты`)
 
 // plain writes TIME and LONG for what depends on when the test runs.

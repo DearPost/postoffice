@@ -324,13 +324,19 @@ func TestComeBackWithAGrant(t *testing.T) {
 	})
 	t.Run("beyond the limits", func(t *testing.T) {
 		w, p := newAttestedWorld(t, 3, "a.test", "b.test")
-		app := p.ios(w.clk, "anna-apple")
-		anna, err := w.register("anna@a.test", app, nil)
+		// Her phone before the one she has now: on that one she registers
+		// three times at once below, all in one month whatever the date.
+		old := func() *iosApp {
+			a := p.ios(w.clk, "anna-apple")
+			a.deviceToken = []byte("dc-old-phone")
+			return a
+		}
+		anna, err := w.register("anna@a.test", old(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		anna.Discover = findIn(w)
-		there := moveTo(t, anna, "anna@b.test", p.ios(w.clk, "anna-apple"))
+		there := moveTo(t, anna, "anna@b.test", old())
 		w.clk.Advance(8 * day)
 		w.offices["a.test"].Sweep(ctx)
 		var other *client.Client
@@ -341,9 +347,7 @@ func TestComeBackWithAGrant(t *testing.T) {
 		}
 		back := func(code []byte) (*client.Client, error) {
 			// The phone has registered as often as it may this month, too.
-			a := p.ios(w.clk, "anna-apple")
-			a.deviceToken = app.deviceToken
-			return there.RegisterElsewhere(ctx, "anna@a.test", client.RegisterOptions{Prekeys: 5, Attester: a, Grant: code})
+			return there.RegisterElsewhere(ctx, "anna@a.test", client.RegisterOptions{Prekeys: 5, Attester: p.ios(w.clk, "anna-apple"), Grant: code})
 		}
 		code, err := grant(t, w, "anna@a.test", false)
 		if err != nil {

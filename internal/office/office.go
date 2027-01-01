@@ -139,6 +139,15 @@ type Config struct {
 	// at most MaxKTNewPerEpoch; 0 means that.
 	KTNewPerEpoch int
 
+	// DirectoryKeys are the public keys that sign the directory of post
+	// offices (PROTOCOL.md, section 15). Without them the office holds no
+	// directory.
+	DirectoryKeys []dearpost.HybridPublicKey
+	// DirectoryFile is a signed directory, looked at every minute. Each new
+	// one is put there, or at another post office that confirms the
+	// directory and hands it on. An older one changes nothing.
+	DirectoryFile string
+
 	// TrustedProxies are the reverse proxies in front of the office
 	// (-trusted-proxy). Only on their connections is X-Forwarded-For
 	// believed: every limit per client address or network counts the
@@ -336,6 +345,9 @@ type Office struct {
 	sec       *officeSecrets // keys of report tags, standing and acceptances
 	ab        *abuse
 	om        *oldMail
+
+	directory      *directory // of post offices; nil without directory keys
+	directoryLimit *netLimiter
 
 	descriptors ownDescriptors // signed lately
 	acceptKeys  *acceptanceKeys
@@ -577,6 +589,8 @@ func New(cfg Config) (*Office, error) {
 		ownLookups:       newLimiter(ownLookupsPerHour, ownLookupsBurst),
 		decoyIdentity:    decoy.Public(),
 
+		directoryLimit: newNarrowLimiter(directoryPerHour, directoryBurst, directoryNetworks),
+
 		strangers:     newStrangerLookups(cfg.Now),
 		newDomainKeys: newLimiter(newDomainKeysPerDay/24.0, newDomainKeysPerDay),
 	}
@@ -615,6 +629,7 @@ func New(cfg Config) (*Office, error) {
 	// A device replaces its stock weekly, and after a restore or a lost
 	// answer: 12 at once, then one an hour.
 	o.replaceLimit = newLimiter(1, 12)
+	o.directory = o.openDirectory(ctx)
 	return o, nil
 }
 

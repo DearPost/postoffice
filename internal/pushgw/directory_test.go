@@ -136,8 +136,9 @@ func TestNoticeGoesByTheDomainKey(t *testing.T) {
 }
 
 // A post office taken off the list loses its notices within about an hour.
-// Nothing else takes them: not a directory that expired, nor one that
-// cannot be fetched, is older or is not signed by two keys, nor a restart.
+// Nothing else takes them: not a directory that nobody confirmed for long or
+// whose validity ended, nor one that cannot be fetched, is older or is not
+// signed by two keys, nor a restart.
 func TestDirectoryIsLookedAtEveryHour(t *testing.T) {
 	x := newGWTest(t, nil)
 	a, b := x.office("main.example"), x.office("example.org")
@@ -177,13 +178,19 @@ func TestDirectoryIsLookedAtEveryHour(t *testing.T) {
 		x.wantNotice("a directory "+c.what, b, true)
 	}
 
-	// Long after it expired, with a server that is down, and restarted.
+	// Long after it counted as the newest and after its validity, with a
+	// server that is down, and restarted.
 	dir.Serve(nil, http.StatusBadGateway)
-	x.look(40 * 24 * time.Hour)
-	x.wantNotice("expired", b, true)
-	x.restart()
-	x.open(dir, file)
-	x.wantNotice("expired, after a restart", b, true)
+	for _, c := range []struct {
+		what string
+		wait time.Duration
+	}{{"no longer fresh", 40 * 24 * time.Hour}, {"no longer valid", 400 * 24 * time.Hour}} {
+		x.look(c.wait)
+		x.wantNotice(c.what, b, true)
+		x.restart()
+		x.open(dir, file)
+		x.wantNotice(c.what+", after a restart", b, true)
+	}
 
 	// Delisted: at the next look, and for good.
 	dir.Publish(x.clk.Now(), listed(a)...)
@@ -231,6 +238,24 @@ func TestNoDirectoryNoNotices(t *testing.T) {
 	dir.Serve(nil, http.StatusBadGateway)
 	x.open(dir, file)
 	x.wantNotice("a file signed by others", o, false)
+
+	// Nor is a signed directory without the form of an answer, which older
+	// versions kept: it is fetched again and takes that file's place.
+	signed, err := dearpost.ParseConfirmedDirectory(dir.Sign(x.clk.Now(), []int{0, 1}, listed(o)...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, signed.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	x.open(dir, file)
+	x.wantNotice("a file of an older version", o, false)
+	dir.Publish(x.clk.Now(), listed(o)...)
+	x.open(dir, file)
+	x.wantNotice("fetched in its place", o, true)
+	dir.Serve(nil, http.StatusBadGateway)
+	x.open(dir, file)
+	x.wantNotice("and kept", o, true)
 
 	if _, err := OpenDirectory(context.Background(), DirectoryConfig{URL: dir.URL, Keys: dir.Keys[:1], File: file}); err == nil {
 		t.Fatal("one key is enough")

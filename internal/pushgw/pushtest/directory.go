@@ -55,7 +55,7 @@ func NewDirectory(t *testing.T) *Directory {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(d.serve))
 	t.Cleanup(srv.Close)
-	d.URL = srv.URL + "/directory/v0.1.cbor"
+	d.URL = srv.URL + "/v0/directory"
 	return d
 }
 
@@ -78,12 +78,15 @@ func (d *Directory) serve(w http.ResponseWriter, r *http.Request) {
 	w.Write(d.doc)
 }
 
-// Sign returns a directory issued at a time and valid for 30 days that
-// lists post offices, signed with the keys named by their index.
+// Sign returns a directory issued at a time that lists post offices, signed
+// with the keys named by their index, as a post office answers it. Nobody
+// has confirmed it: it counts as the newest for 30 days and is valid for
+// 400.
 func (d *Directory) Sign(issued time.Time, signers []int, offices ...Listed) []byte {
 	d.t.Helper()
 	doc := dearpost.Directory{V: dearpost.Version, Issued: uint64(issued.Unix()), ValidUntil: uint64(issued.Add(dearpost.MaxDirectoryValidity).Unix()),
-		Witnesses: []dearpost.DirectoryWitness{{Domain: "witness.example.com", Operator: "Witness", Key: d.witness.Public()}}}
+		Witnesses:   []dearpost.DirectoryWitness{{Domain: "witness.example.com", Operator: "Witness", Key: d.witness.Public()}},
+		ConfirmedBy: []string{"witness.example.com"}}
 	for _, o := range offices {
 		doc.Offices = append(doc.Offices, dearpost.DirectoryOffice{Domains: []string{o.Domain}, DomainKeyFingerprint: o.Key.Fingerprint(),
 			Country: "SK", Operator: "Example", PrivacyPolicy: "https://example.org/privacy/", Limits: "https://example.org/limits/",
@@ -98,7 +101,15 @@ func (d *Directory) Sign(issued time.Time, signers []int, offices ...Listed) []b
 			d.t.Fatal(err)
 		}
 	}
-	return data
+	signed, err := dearpost.ParseDirectory(data)
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	c, err := signed.WithConfirmations()
+	if err != nil {
+		d.t.Fatal(err)
+	}
+	return c.Answer()
 }
 
 // Publish serves a directory issued at a time that lists offices.

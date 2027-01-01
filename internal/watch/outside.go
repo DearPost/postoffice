@@ -396,10 +396,17 @@ type directory struct {
 	mu   sync.Mutex // guards held; the rest is for checkDirectory only
 	held *dearpost.Directory
 	etag string
-	// issued is when the one that is served was signed: held may be newer,
-	// if the server went back to an older one.
-	issued time.Time
+	// served is the one that is served: held may be newer, if the server
+	// went back to an older one.
+	served *dearpost.ConfirmedDirectory
 }
+
+// Said so long before the directory no longer counts as the newest, and
+// before its validity ends: a new one is signed by hand.
+const (
+	directoryFreshLeft = 14 * 24 * time.Hour
+	directoryValidLeft = 45 * 24 * time.Hour
+)
 
 func (d *directory) get() *dearpost.Directory { d.mu.Lock(); defer d.mu.Unlock(); return d.held }
 
@@ -419,12 +426,15 @@ func (d *directory) load(path string, keys []dearpost.HybridPublicKey) {
 	if err != nil {
 		return
 	}
-	if got, err := dearpost.ParseDirectory(data); err == nil && got.VerifySignatures(keys) == nil {
-		d.held = got
+	// A file of an older version has another form: the first look fetches
+	// it again.
+	if got, err := dearpost.ParseConfirmedDirectory(data); err == nil && got.VerifySignatures(keys) == nil {
+		d.held = got.Directory
 	}
 }
 
-// checkDirectory fetches the directory if it changed and looks at its age.
+// checkDirectory fetches the directory if it changed, and looks at how long
+// it still counts.
 func (w *Watcher) checkDirectory(ctx context.Context, now time.Time) []Result {
 	r := Result{Check: checkDirectory, Server: w.cfg.Directory.Server, Rare: true}
 	if detail := w.fetchDirectory(ctx, now); detail != "" {
@@ -439,7 +449,7 @@ func (w *Watcher) fetchDirectory(ctx context.Context, now time.Time) string {
 	if d.etag != "" {
 		h.Set("If-None-Match", d.etag)
 	}
-	resp, data, err := w.get(ctx, w.cfg.Directory.URL, h, dearpost.MaxDirectorySize)
+	resp, data, err := w.get(ctx, w.cfg.Directory.URL, h, dearpost.MaxConfirmedDirectorySize)
 	switch {
 	case err != nil:
 		return seenError(host, err)
@@ -448,18 +458,48 @@ func (w *Watcher) fetchDirectory(ctx context.Context, now time.Time) string {
 		return seenStatus(host, resp.StatusCode)
 	default:
 		got, err := dearpost.AcceptDirectory(data, w.keys, now, nil)
+		if errors.Is(err, dearpost.ErrDirectoryExpired) { // its signatures are good; directoryEnds tells the rest
+			got, err = dearpost.ParseConfirmedDirectory(data)
+		}
 		if err != nil {
 			return host + ": " + err.Error()
 		}
-		if d.keep(got) {
+		if d.keep(got.Directory) {
 			if err := saveFile(w.path(directoryFile), data, 0o600); err != nil {
 				w.log.Warn("the directory cannot be saved", "err", err)
 			}
 		}
-		d.etag, d.issued = resp.Header.Get("ETag"), time.Unix(int64(got.Issued), 0)
+		d.etag, d.served = resp.Header.Get("ETag"), got
 	}
-	if age := now.Sub(d.issued); age > time.Duration(w.cfg.Directory.MaxAge) {
-		return seenDirectoryAge(age)
+	return w.directoryEnds(d.served, now)
+}
+
+// directoryEnds says what is missing for the directory to go on counting:
+// confirmations, or new signatures.
+func (w *Watcher) directoryEnds(d *dearpost.ConfirmedDirectory, now time.Time) string {
+	var out []string
+	if left := time.Unix(int64(d.FreshUntil(now)), 0).Sub(now); left < directoryFreshLeft {
+		confirmed := map[string]time.Duration{} // how long ago
+		for _, c := range dearpost.NewestConfirmations(d.Confirmations, now) {
+			if by, ok := d.Confirmer(c.Key); ok {
+				confirmed[by.Domain] = now.Sub(time.Unix(int64(c.Time), 0))
+			}
+		}
+		var late []string
+		for _, domain := range d.ConfirmedBy {
+			if ago, ok := confirmed[domain]; !ok {
+				late = append(late, seenNeverConfirmed(domain))
+			} else if dearpost.DirectoryFreshFor-ago < directoryFreshLeft {
+				late = append(late, seenNotConfirmed(domain, ago))
+			}
+		}
+		if len(late) > 0 { // else its validity ends: below
+			out = append(out, seenDirectoryStale(left, late))
+		}
 	}
-	return ""
+	end := time.Unix(int64(d.ValidUntil), 0)
+	if left := end.Sub(now); left < directoryValidLeft {
+		out = append(out, seenDirectoryEnds(left, w.desk.w.date(end)))
+	}
+	return strings.Join(out, "; ")
 }

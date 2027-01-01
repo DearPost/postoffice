@@ -58,8 +58,8 @@ Any post office can have the gateway wake the apps of its own people with an emp
 
 - The gateway compares the domain key that verified the request with the `domain_key_fingerprint` of each entry. So a domain hosted for its owner has the notices of the post office that hosts it, and whoever takes over a listed domain name without its key has none.
 - It asks for the directory at the start and then about once an hour, with a conditional GET. A post office taken off the list loses its notices then.
-- It accepts a directory as the apps do: signed by two of the keys in `-directory-keys`, not expired, and newer than the one it has.
-- The newest one it accepted counts until a newer one replaces it, also after it expired, while the server does not answer and after a restart. A failed fetch is logged at most once an hour.
+- It accepts a directory as the apps do: signed by two of the keys in `-directory-keys`, within its validity, and newer than the one it has.
+- The newest one it accepted counts until a newer one replaces it, also when no post office has confirmed it for weeks, after its validity ended, while the server does not answer, and after a restart. A failed fetch is logged at most once an hour.
 - Without the two flags no post office can show a notice, not even your own, and the gateway says so at the start. So it is while it has not fetched its first directory; it then tries again every minute.
 
 ## Starting the gateway
@@ -72,7 +72,7 @@ go build ./cmd/pushgateway
 ./pushgateway -url https://push.example.org -keys ./push-keys -client-ip-header X-Real-IP -trusted-proxies 127.0.0.1 \
   -apns-key AuthKey_ABC123DEFG.p8 -apns-key-id ABC123DEFG -apns-team-id TEAM123456 -apns-topics app.example.ios \
   -fcm-credentials service-account.json -fcm-apps app.example.android \
-  -directory-url https://dearpost.org/directory/v0.1.cbor -directory-keys ../protocol/directory/keys.txt
+  -directory-url https://dearpost.org/v0/directory -directory-keys ../protocol/directory/keys.txt
 ```
 
 A normal start never creates keys and fails if either file is missing: a new master secret would make every handle that post offices hold dead, and a new signing key would not match the key the apps pin. Restore lost files from the backup. The start log shows the fingerprint of the signing key; the full key is also in the descriptor at `/v0/descriptor`.

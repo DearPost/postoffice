@@ -188,6 +188,8 @@ The busiest honest hour that was worked out is an app that comes back after thre
 - All together are 1,048,576 at most, about 40 to 50 MB. That is 870 signed requests a second for 20 minutes.
 - While three quarters are taken, whoever has 500 of them already waits, and the others go on. When all are taken everybody waits, at most 20 minutes; the answer says how long. An office with more than about 600 signed requests a second for 20 minutes and more needs a larger `maxNonces`: at 100 requests a person a day that is half a million people.
 
+**The post office directory.** `GET /v0/directory` needs no signature, so its requests count for the network they come from: 6,000 an hour, 1,000 at once. An app asks once a day. If a fifth of the apps ask in the busiest hour, that is enough for 30,000 devices behind one address of a mobile operator. Past it the answer is `429`, and the app goes on with the copy it has and asks again later. The answer lies ready in memory, and an app that has it already is told so in a few bytes.
+
 ## Other post offices
 
 The limits of another post office count for its registrable domain: the public suffix and one label more. Subdomains of one domain share them, and share its age and standing: `mail.example.com` and `example.com` are one. So do the departments of a university that run post offices of their own; if they are more than one budget holds, they need domains of their own.
@@ -241,6 +243,7 @@ A known gap: reports count against the address they are about, not against the o
 | `domain-misses`, `writer-misses` | Addresses that do not exist, asked for by another post office, or by one of its people |
 | `lookups` | Different addresses one person here looked up in a day |
 | `stream-opens` | Streams one device opened |
+| `directory` | The requests of one network for the [post office directory](#requests-an-hour) |
 | `descriptor-lookups`, `new-domains` | Post offices seen for the first time: at once, and in a day under one registrable domain |
 | `push-tokens` | [Push tokens](#push-tokens) that turned out to be invalid |
 | `record-size` | A record above its maxima, also one another post office served |

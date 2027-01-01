@@ -58,6 +58,7 @@ var backupTables = map[string]string{
 	"addresses":            "1",
 	"blocks":               "1",
 	"devices":              "1",
+	"directory":            "1", // only at an office that holds one (directory.go)
 	"domain_key_waits":     "1",
 	"domain_keys":          "1",
 	"domain_standing":      "1",

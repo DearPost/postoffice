@@ -10,6 +10,7 @@ Every flag and command of `postoffice`, grouped by topic. The push gateway is a 
 - [Registration and names](#registration-and-names)
 - [App checks](#app-checks)
 - [Key transparency](#key-transparency)
+- [Post office directory](#post-office-directory)
 - [Hosted domains and DNS](#hosted-domains-and-dns)
 - [Push signals](#push-signals)
 - [Old email](#old-email)
@@ -107,6 +108,17 @@ See [Key transparency](key-transparency.md).
 | `-kt-witness-for` | Logs (primary domains of other offices) this office audits and cosigns as a witness, comma-separated. |
 | `-kt-new-per-epoch` | Most new addresses one hourly epoch of the key transparency log admits: at most, and by default, 8192, about 196,000 a day, which is the ceiling of one office. Registrations beyond it go to the next epochs with room, up to 6 hours ahead, and are then refused with `Retry-After` until there is room. Lower it to slow down mass registrations. |
 | `-kt-new-generation` | Start this generation of the key transparency log; see [Starting a new generation](key-transparency.md#starting-a-new-generation). For one start only: the office refuses to start while it is still set and the log is already in that generation. |
+
+## Post office directory
+
+Only for a post office that confirms the directory of post offices, or wants to answer with it ([Confirming the post office directory](deploy.md#confirming-the-post-office-directory)).
+
+| Flag | Meaning |
+|---|---|
+| `-directory-keys` | File with the public keys that sign the directory: `directory/keys.txt` of the protocol repository. Without it the office holds no directory, and `/v0/directory` answers 404. |
+| `-directory` | The signed directory. The office looks once a minute whether the file changed. It keeps the newest directory it accepted, so an older file changes nothing. |
+
+A mistake in either is logged as an error and never stops the office.
 
 ## Hosted domains and DNS
 

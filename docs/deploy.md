@@ -13,6 +13,7 @@ This page takes an operator from a first start to a post office that people can 
   - [Other proxies](#other-proxies)
 - [How many open apps](#how-many-open-apps)
 - [What runs out first](#what-runs-out-first)
+- [Confirming the post office directory](#confirming-the-post-office-directory)
 - [Docker](#docker)
 
 ## Steps
@@ -233,6 +234,45 @@ A request that waits for the disk holds a thread, and Go ends the program when i
 
 **The kernel.** With a firewall that tracks connections (ufw, Docker), a full table of them drops everything new, SSH and email too. The [watcher](watch.md) writes at 70 % of it, as it does for nginx's connections and the memory of the containers.
 
+## Confirming the post office directory
+
+The [post office directory](https://github.com/DearPost/protocol/blob/main/directory/README.md) is the signed list of the post offices that apps offer to new people. Some of these post offices confirm every week that it is still the newest, and answer with it at `/v0/directory` ([PROTOCOL.md, section 15.6](https://github.com/DearPost/protocol/blob/main/PROTOCOL.md#156-confirmations)). Your office needs this only if the directory names it among those that confirm it.
+
+Give the office two files: the public keys that sign the directory, `directory/keys.txt` of the protocol repository, and the signed directory itself, `directory/directory.cbor` there:
+
+```bash
+./postoffice -domains example.org -api https://post.example.org ... \
+  -directory-keys /etc/dearpost/directory-keys.txt -directory /etc/dearpost/list/directory.cbor
+```
+
+The office does the rest:
+
+- It takes a directory only if two of the keys signed it, its validity has not ended, and it is newer than the one it has. It keeps the newest one in its database, so it never goes back to an older one, whatever the file says.
+- It signs a confirmation with its domain key once a week, if the directory names it.
+- It asks the other post offices that confirm the directory about once an hour for theirs, over HTTPS. It keeps their newest confirmations, and takes over a newer directory.
+- It answers `GET /v0/directory` on every name it is reached at. That needs no more than the rest of the API: a proxy that passes `/v0/` passes this too. If a name of yours has only a website so far, pass `/v0/directory` on it to the office.
+
+An office that is not named may hold the directory all the same. It then answers with it and confirms nothing.
+
+**Publishing a new directory.** Put the newly signed file in place of the old one at one of the post offices that confirm it. That office reads it within a minute, without a restart, and the others take it over within about an hour.
+
+- The first time, every one of these post offices needs the file: one without any directory does not know whom to ask.
+- Write the new file beside the old one and rename it. A file that is only half there is refused and read again a minute later.
+- In Docker, mount the folder that holds the file, not the file alone: a container goes on seeing the old file after a rename. The office's user, 65532 in the image, must be able to read it.
+- The log says `post office directory` with the time the new one was issued, or `the directory file is refused` and why. A file that is refused stops nothing: the office goes on with the directory it has.
+
+The keys are read at the start only. If they cannot be read, the office logs an error and runs without a directory.
+
+See what your office answers, and who confirmed it when, with the protocol repository:
+
+```bash
+cd protocol/go
+curl -fsS https://post.example.org/v0/directory -o published.cbor
+go run ./cmd/dearpost-directory verify -keys ../directory/keys.txt published.cbor
+```
+
+After you [replace the domain key](federation.md#replacing-the-domain-key), the confirmations of your office count again once a new directory lists the new key. Tell the maintainers before you do it. The [watcher](watch.md) writes in time when a confirmation is missing or the directory has to be signed again.
+
 ## Docker
 
 The image is built from the directory that holds both this repository and `protocol`:
@@ -249,7 +289,7 @@ docker run -v dearpost-push:/var/lib/dearpost-push -v ./secrets:/secrets:ro -v .
   -p 127.0.0.1:8080:8080 ghcr.io/dearpost/pushgateway \
   -url https://push.example.org -client-ip-header X-Real-IP -trusted-proxies 172.17.0.1 \
   -apns-key /secrets/AuthKey.p8 -apns-key-id ABC123DEFG -apns-team-id TEAM123456 -apns-topics app.example.ios \
-  -directory-url https://dearpost.org/directory/v0.1.cbor -directory-keys /directory-keys.txt
+  -directory-url https://dearpost.org/v0/directory -directory-keys /directory-keys.txt
 ```
 
 Both ports are published on the loopback address only, for a reverse proxy on the same host; clients must not reach the office or the gateway around the proxy. A container sees the proxy's requests coming from the gateway address of its Docker network, 172.17.0.1 on the default bridge, which `-trusted-proxy` names; with `--network host` it is 127.0.0.1.

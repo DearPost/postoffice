@@ -81,7 +81,7 @@ var texts = []text{
 	{checkLog, "на %s стоит журнал ключей", "на %s стоял журнал ключей",
 		"работает ли свидетель (отделение на другом сервере) и видят ли серверы друг друга; docker logs отделения, строки kt."},
 	{checkDirectory, "справочник отделений на %s не в порядке", "справочник отделений на %s был не в порядке",
-		"подписать справочник заново и выложить его; после 30 дней приложения перестают ему верить."},
+		"если отделение не подтверждает справочник: docker logs этого отделения, строки directory, запущено ли оно с -directory-keys и видят ли отделения друг друга. Если кончается срок: подписать справочник заново ключами, которые хранятся вне сети, и положить файл на сервер одного из подтверждающих отделений (docs/deploy.md)."},
 	{checkCertificate, "на %s кончается сертификат", "на %s кончался сертификат",
 		"почему он не обновился сам: журнал certbot или acme.sh, задания панели, открыт ли порт 80."},
 	{checkDisk, "на %s кончается место на диске", "на %s кончалось место на диске",
@@ -565,6 +565,7 @@ var limitNames = map[string]string{
 	"office-writer-misses":                 "человек чужого отделения ищет адреса, которых нет",
 	"office-new-domains":                   "слишком много новых чужих отделений за день",
 	"office-descriptor-lookups":            "слишком много новых чужих отделений разом",
+	"office-directory":                     "слишком много запросов справочника отделений из одной сети",
 	"office-history-memory":                "отделению не хватило памяти на историю ключей",
 	"office-decode":                        "запросы, которые дорого разбирать",
 	"office-oldmail-share":                 "место для старой почты занято",
@@ -653,8 +654,30 @@ func seenHeadAge(log string, age time.Duration) string {
 func seenNoWitness(log string) string {
 	return log + ": последнюю запись не подписал свидетель"
 }
-func seenDirectoryAge(age time.Duration) string {
-	return "справочник подписан " + days(int(age/(24*time.Hour))) + " назад"
+func seenDirectoryStale(left time.Duration, late []string) string {
+	s := "справочник устарел, и приложения не показывают его при регистрации"
+	if left > 0 {
+		s = inDays(left) + " справочник устареет, и приложения перестанут показывать его при регистрации"
+	}
+	return s + ": " + strings.Join(late, ", ")
+}
+func seenNotConfirmed(domain string, ago time.Duration) string {
+	return "отделение " + domain + " не подтверждает его уже " + days(int(ago/(24*time.Hour)))
+}
+func seenNeverConfirmed(domain string) string {
+	return "отделение " + domain + " ещё ни разу его не подтвердило"
+}
+func seenDirectoryEnds(left time.Duration, end string) string {
+	if left <= 0 {
+		return "срок действия справочника кончился " + end + ": его нужно подписать заново"
+	}
+	return "срок действия справочника кончается " + end + ", " + inDays(left) + ": его нужно подписать заново"
+}
+func inDays(left time.Duration) string {
+	if n := int(left / (24 * time.Hour)); n > 0 {
+		return "через " + days(n)
+	}
+	return "меньше чем через день"
 }
 func seenDisk(path string, used int, inodes bool) string {
 	if inodes {

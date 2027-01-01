@@ -14,6 +14,8 @@ import (
 	"github.com/DearPost/postoffice/internal/attest"
 	"github.com/DearPost/postoffice/internal/office"
 	"github.com/DearPost/postoffice/internal/resolver"
+	"github.com/DearPost/protocol/go/client"
+	"github.com/DearPost/protocol/go/dearpost"
 )
 
 const openWarning = `
@@ -35,6 +37,7 @@ type options struct {
 	proxyListen                       string
 	registration, reserved            string
 	push                              string
+	directory, directoryKeys          string
 	acme, restored                    bool
 	peers                             peerFlag
 
@@ -204,6 +207,9 @@ func parseFlags(args []string, getenv func(string) string) (*options, error) {
 	fs.Uint64Var(&o.ktNewGeneration, "kt-new-generation", envUint("DEARPOST_KT_NEW_GENERATION"), "start this generation of the key transparency log if it is the next one (docs/key-transparency.md); 0 does nothing")
 	fs.Uint64Var(&o.ktNewPerEpoch, "kt-new-per-epoch", envUint("DEARPOST_KT_NEW_PER_EPOCH"), "most new addresses one hourly epoch of the key transparency log admits, at most and by default 8192 (about 196,000 a day)")
 
+	fs.StringVar(&o.directory, "directory", env("DEARPOST_DIRECTORY", ""), "signed directory of post offices, looked at every minute, with -directory-keys; the office takes a new one from here or from another post office that confirms the directory, and never goes back to an older one")
+	fs.StringVar(&o.directoryKeys, "directory-keys", env("DEARPOST_DIRECTORY_KEYS", ""), "file with the public keys that sign the directory, directory/keys.txt of the protocol repository. With them the office serves the directory at /v0/directory and, if it is one of those the directory names in confirmed_by, confirms it every week")
+
 	o.om.register(fs, env, envInt)
 
 	if envErr != nil {
@@ -262,6 +268,24 @@ func pushGateways(flag, api string) []string {
 	return splitList(flag)
 }
 
+// readDirectoryKeys reads the keys of -directory-keys. A mistake there is
+// logged and the office starts without a directory: people's letters do not
+// wait for it.
+func (o *options) readDirectoryKeys(log *slog.Logger) []dearpost.HybridPublicKey {
+	if o.directoryKeys == "" {
+		if o.directory != "" {
+			log.Error("-directory is not used: it needs -directory-keys")
+		}
+		return nil
+	}
+	keys, err := client.ReadDirectoryKeys(o.directoryKeys)
+	if err != nil {
+		log.Error("the keys of the post office directory cannot be read; the office runs without a directory", "err", err)
+		return nil
+	}
+	return keys
+}
+
 // config turns the options into the office configuration, loading the
 // verifier keys they name.
 func (o *options) config() (office.Config, error) {
@@ -307,6 +331,7 @@ func (o *options) config() (office.Config, error) {
 		KTWitnessFor:           splitList(o.ktWitnessFor),
 		KTNewGeneration:        o.ktNewGeneration,
 		KTNewPerEpoch:          int(o.ktNewPerEpoch),
+		DirectoryFile:          o.directory,
 	}
 	if cfg.OldMail, err = o.om.config(o.domains); err != nil {
 		return cfg, err

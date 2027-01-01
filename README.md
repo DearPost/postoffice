@@ -15,6 +15,7 @@ This repository also has the push gateway, a separate program that wakes devices
 - Puts every version of every address record into a public key transparency log, and can witness the logs of other post offices.
 - Lets people register from the app on a real device, signed in with Apple or Google, or with a one-time grant from the operator.
 - Hosts domains for their owners with a TXT and an SRV record.
+- Can answer with the signed directory of post offices, and confirm every week that it is the newest ([Confirming the post office directory](docs/deploy.md#confirming-the-post-office-directory)).
 - Wakes devices that are not connected with an empty push through a push gateway, and lets a person know when a letter waited a day or a security warning 25 minutes without an app that fetched it (the gateway of the DearPost apps shows this for the post offices of the directory).
 - Accepts ordinary email for compatibility, over LMTP from a front mail server or over its own SMTP receiver, and seals it at once.
 
@@ -52,7 +53,7 @@ Next:
 
 | Page | What it covers |
 |---|---|
-| [Running a post office](docs/deploy.md) | The steps to a running office, DNS records, a reverse proxy, Docker. |
+| [Running a post office](docs/deploy.md) | The steps to a running office, DNS records, a reverse proxy, confirming the directory, Docker. |
 | [Configuration](docs/configuration.md) | Every flag, environment variable and command of `postoffice`. |
 | [Registration](docs/registration.md) | Registration modes, grants of an address, and the checks of attested registration. |
 | [Reserved names](docs/reserved-names.md) | Names nobody can register, and the file for mailbox names and people's names. |

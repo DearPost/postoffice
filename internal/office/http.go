@@ -62,6 +62,7 @@ func (o *Office) Handler() http.Handler {
 	mux.HandleFunc("GET /v0/settings", o.handleGetSettings)
 	mux.HandleFunc("PUT /v0/settings", o.handlePutSettings)
 	mux.HandleFunc("POST /v0/reports", o.handleReport)
+	mux.HandleFunc("GET "+directoryPath, o.handleDirectory)
 
 	mux.HandleFunc("POST /v0/federation/address/{address}", o.handleFedLookup)
 	mux.HandleFunc("POST /v0/federation/address/{address}/prekeys", o.handleFedClaim)

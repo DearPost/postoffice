@@ -89,6 +89,8 @@ The office refuses to start on a database with a migration it does not know, whi
 
 `1000_push_notices` puts the time of a [notice](push-gateway.md#notices) on the letters and rebind alerts that wait at that moment. A letter that has already waited longer than a day is due at once, so the first start after this upgrade may give one notice to each person who has been away.
 
+The table `directory` is there only at an office that holds the [post office directory](deploy.md#confirming-the-post-office-directory). It belongs to no migration, so a release that does not know it still starts on the database and leaves the table alone. Only the `postoffice backup` of such a release refuses it. Make the backup with the newer program then, or delete the table with `DROP TABLE directory` while the office is stopped: a newer release reads the directory from its file again.
+
 Upgrades change the database in place, and the cache migrations cannot be undone. Before an upgrade, stop the office and keep a plain copy of `postoffice.db`, which is complete only while the office is stopped.
 
 ## Going back to an older release

@@ -88,6 +88,7 @@ func run(opts *options, log *slog.Logger) error {
 		return err
 	}
 	cfg.Logger = log
+	cfg.DirectoryKeys = opts.readDirectoryKeys(log)
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid configuration:\n%w", err)
 	}

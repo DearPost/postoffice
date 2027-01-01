@@ -86,9 +86,9 @@ type Server struct {
 // Directory says where the signed directory of post offices is.
 type Directory struct {
 	URL    string   `json:"url"`
-	Server string   `json:"server"` // the server that serves it
-	Keys   string   `json:"keys"`   // file with the directory keys, "name key" on each line
-	MaxAge Duration `json:"max_age"`
+	Server string   `json:"server"`  // the server that serves it
+	Keys   string   `json:"keys"`    // file with the directory keys, "name key" on each line
+	MaxAge Duration `json:"max_age"` // no longer used; older configurations have it
 }
 
 // Inside is what the watcher looks at on its own server.
@@ -212,7 +212,7 @@ func Load(path string) (*Config, error) {
 func Parse(data []byte) (*Config, error) {
 	c := &Config{
 		Every: Duration(time.Minute), LettersEvery: Duration(10 * time.Minute), TimeZone: "UTC",
-		Directory: Directory{MaxAge: Duration(14 * 24 * time.Hour)}, Limits: defaultLimits(),
+		Limits: defaultLimits(),
 	}
 	dec := json.NewDecoder(strings.NewReader(string(data)))
 	dec.DisallowUnknownFields()

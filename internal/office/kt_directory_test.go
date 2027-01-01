@@ -88,6 +88,7 @@ func TestKTDirectoryWitnesses(t *testing.T) {
 			{Domain: "b.test", Operator: "Example Mail", Key: w.offices["b.test"].DomainKey()},
 			{Domain: "c.test", Operator: "Other Witness", Key: w.offices["c.test"].DomainKey()},
 		},
+		ConfirmedBy: []string{"a.test"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -97,8 +98,16 @@ func TestKTDirectoryWitnesses(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	signed, err := dearpost.ParseDirectory(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := signed.WithConfirmations()
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir := &client.DirectoryKeeper{Keys: shipped, Now: w.clk.Now}
-	if err := dir.Load(client.DirectoryState{}, data); err != nil {
+	if err := dir.Load(client.DirectoryState{}, c.Answer()); err != nil {
 		t.Fatal(err)
 	}
 	d := dir.Current()

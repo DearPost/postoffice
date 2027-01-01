@@ -321,9 +321,10 @@ var directoryKeys = sync.OnceValue(func() []*dearpost.SigningKey {
 	return out
 })
 
-// directory signs a directory of post offices.
+// directory signs a directory of post offices, which their witnesses are to
+// confirm, and returns it as a post office answers it, confirmed by nobody.
 func (w *world) directory(offices map[string]dearpost.HybridPublicKey) []byte {
-	d := dearpost.Directory{V: dearpost.Version, Issued: uint64(w.now().Unix()), ValidUntil: uint64(w.now().Add(30 * 24 * time.Hour).Unix())}
+	d := dearpost.Directory{V: dearpost.Version, Issued: uint64(w.now().Unix()), ValidUntil: uint64(w.now().Add(dearpost.MaxDirectoryValidity).Unix())}
 	var names []string
 	for n := range offices {
 		names = append(names, n)
@@ -336,6 +337,7 @@ func (w *world) directory(offices map[string]dearpost.HybridPublicKey) []byte {
 		if wn := witnessOf(n); !seen[wn] {
 			seen[wn] = true
 			d.Witnesses = append(d.Witnesses, dearpost.DirectoryWitness{Domain: wn, Operator: "test", Key: offices[wn]})
+			d.ConfirmedBy = append(d.ConfirmedBy, wn)
 		}
 	}
 	data, err := dearpost.BuildDirectory(d)
@@ -347,7 +349,21 @@ func (w *world) directory(offices map[string]dearpost.HybridPublicKey) []byte {
 	if err != nil {
 		w.t.Fatal(err)
 	}
-	return data
+	return confirmed(w.t, data)
+}
+
+// confirmed is a signed directory with confirmations, as a post office
+// answers it.
+func confirmed(t testing.TB, data []byte, cs ...dearpost.DirectoryConfirmation) []byte {
+	d, err := dearpost.ParseDirectory(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := d.WithConfirmations(cs...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.Answer()
 }
 
 // watched is a watcher of the test world with its files.

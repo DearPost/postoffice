@@ -30,6 +30,10 @@ func TestParse(t *testing.T) {
 	if c.Every != Duration(time.Minute) || c.Mail.Sendmail != "/usr/sbin/sendmail" || c.Mail.Weekly != (Weekly{"monday", "09:00"}) || c.Limits.DiskPercent != 70 || c.Limits.CertificateDays != 14 {
 		t.Fatalf("%+v %+v", c, c.Mail)
 	}
+	// A field of older configurations that nothing reads any more.
+	if _, err := Parse(fmt.Appendf(nil, smallConfig, `, "directory": {"url": "https://one.example/v0/directory", "server": "one", "keys": "/k", "max_age": "336h"}`)); err != nil {
+		t.Fatal(err)
+	}
 	for text, want := range map[string]string{
 		strings.Replace(smallConfig, `"mail"`, `"male"`, 1):                                                     "unknown field",
 		strings.Replace(smallConfig, `"server": "one"`, `"server": "three"`, 1):                                 `"three" is none of servers`,

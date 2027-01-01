@@ -14,6 +14,9 @@ import (
 // section 14 of PROTOCOL.md, which the list refers to.
 func TestEveryTableIsInBackupList(t *testing.T) {
 	s, _, _ := openTest(t)
+	if _, err := s.OpenDirectory(ctx); err != nil { // makes its table
+		t.Fatal(err)
+	}
 	rows, err := s.db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
 		t.Fatal(err)

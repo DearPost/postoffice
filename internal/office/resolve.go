@@ -669,6 +669,10 @@ type outbound struct {
 	// as ours (PROTOCOL.md, section 5.1): the lookup starts both, ours once
 	// the descriptor held is older than CacheFor.
 	lookup bool
+	// public marks a GET that anyone may make, whose answer proves itself:
+	// it goes out without a signature and whatever is known here of the
+	// domain's key.
+	public bool
 }
 
 // answer is the answer of another post office. Its data holds memory of
@@ -726,8 +730,8 @@ func (o *ownReader) failed() error {
 	return o.err
 }
 
-// call sends a signed request to the post office of domain and reads its
-// answer.
+// call sends a request, signed unless it is public, to the post office of
+// domain and reads its answer.
 func (f *fedClient) call(ctx context.Context, domain string, out outbound) (answer, error) {
 	leave, err := f.gate.enter(ctx, domain)
 	if err != nil {
@@ -743,7 +747,7 @@ func (f *fedClient) call(ctx context.Context, domain string, out outbound) (answ
 	if err != nil {
 		return answer{}, err
 	}
-	if f.keyCounts != nil {
+	if f.keyCounts != nil && !out.public {
 		err := f.keyCounts(ctx, domain, d, f.resolver.fetchedAt(domain, d))
 		switch {
 		case errors.Is(err, errKeyWaits) && !out.lookup:
@@ -773,9 +777,11 @@ func (f *fedClient) call(ctx context.Context, domain string, out outbound) (answ
 		req.Body = http.NoBody
 	}
 	req.Header.Set("Content-Type", dearpost.ContentType)
-	if out.body != nil {
+	switch {
+	case out.public:
+	case out.body != nil:
 		err = dearpost.SignRequestSum(req, out.sum, dearpost.HeaderOffice, out.signer, f.key, f.now())
-	} else {
+	default:
 		err = dearpost.SignRequest(req, out.small, dearpost.HeaderOffice, out.signer, f.key, f.now())
 	}
 	if err != nil {

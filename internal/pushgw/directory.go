@@ -31,9 +31,10 @@ const (
 // one is the choice of those who sign the directory, not of the post office.
 //
 // It holds the newest directory whose signatures verified, in memory and in
-// a file, and goes by it until a newer one replaces it, also after it
-// expired or while it cannot be fetched: a signature that comes late must
-// not cost people the warning that somebody takes their address.
+// a file, and goes by it until a newer one replaces it, also if nobody has
+// confirmed it for long, after its validity ended or while it cannot be
+// fetched: a signature that comes late must not cost people the warning
+// that somebody takes their address.
 type Directory struct {
 	keeper client.DirectoryKeeper
 	file   string
@@ -154,12 +155,12 @@ func (d *Directory) refresh(ctx context.Context) {
 	}
 	d.logged = time.Time{}
 	d.log.Info("post office directory", "issued", issuedOf(got), "offices", len(got.Offices))
-	if err := writeFile(d.file, got.Bytes()); err != nil {
+	if err := writeFile(d.file, got.Answer()); err != nil {
 		d.log.Error("the post office directory cannot be kept on disk; check that the -data directory is writable. After a restart the gateway has to fetch it again", "err", err)
 	}
 }
 
-func issuedOf(d *dearpost.Directory) string {
+func issuedOf(d *dearpost.ConfirmedDirectory) string {
 	return time.Unix(int64(d.Issued), 0).UTC().Format(time.RFC3339)
 }
 

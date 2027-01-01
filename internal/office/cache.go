@@ -518,7 +518,7 @@ func (o *Office) housekeeping(ctx context.Context) {
 	for _, l := range []*limiter{o.signerRate, o.sendLimit, o.lookupLimit, o.domainLimit, o.changeLimit, o.partLimit, o.replaceLimit, o.streamOpens, o.ownLookups, o.returnLimit, o.newDomainKeys} {
 		l.cleanup(now)
 	}
-	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit, o.selfAddLimit, o.identityFailures, o.strangers.failures} {
+	for _, l := range []*netLimiter{o.registerLimit, o.challengeLimit, o.rebindLimit, o.selfAddLimit, o.identityFailures, o.strangers.failures, o.directoryLimit} {
 		l.cleanup(now)
 	}
 	o.logStats(now)
@@ -558,9 +558,13 @@ const expireTickBudget = 200 * time.Millisecond
 // queued (and every SweepEvery for retries), housekeeping every
 // SweepEvery, checks of hosted domains, looks at domains whose new keys
 // wait, push signals, reports of abuse to
-// other post offices, and the epochs of the key transparency log.
+// other post offices, the epochs of the key transparency log, and the
+// directory of post offices, if it holds one.
 func (o *Office) Run(ctx context.Context) {
 	var wg sync.WaitGroup
+	if o.directory != nil {
+		wg.Go(func() { o.directory.run(ctx) })
+	}
 	wg.Add(7)
 	go func() {
 		defer wg.Done()

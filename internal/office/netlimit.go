@@ -11,23 +11,24 @@ import (
 
 // Requests that cost the office work before anyone is authenticated
 // (registration, rebind, challenges, witness reports, address records
-// from devices no address knows, and history and cosign requests that
-// fail authentication) are limited per network, in memory only. Nothing
-// about the network is stored or logged. IPv4 clients are counted per
-// address, IPv6 clients per /64, because one person easily holds a whole
-// /64. Registration and rebinds also count each /24 and /48, and a /48
-// from which many /64s are counted at once becomes one network, so one
-// site cannot fill the table with its /64s or spread its requests over
-// them. Nothing is grouped wider than a /24 or a /48: an attacker cannot
-// lock out a whole provider. Rebinds have their own budget, so a flood of
-// registrations cannot keep someone who lost everything from their
-// address. Challenges, witness reports, records from unknown devices and
-// failed history and cosign requests count only the narrow network, so
-// that a host outside the device's address (IPv4) or /64 (IPv6) cannot
-// use up the device's budget; nothing limits witness reports from all
-// networks together, so that no network can make the witness refuse
-// another. The tables are bounded: when one is full, a new network takes
-// the place of an idle one and never waits for room.
+// from devices no address knows, the directory, and history and cosign
+// requests that fail authentication) are limited per network, in memory
+// only. Nothing about the network is stored or logged. IPv4 clients are
+// counted per address, IPv6 clients per /64, because one person easily
+// holds a whole /64. Registration and rebinds also count each /24 and
+// /48, and a /48 from which many /64s are counted at once becomes one
+// network, so one site cannot fill the table with its /64s or spread its
+// requests over them. Nothing is grouped wider than a /24 or a /48: an
+// attacker cannot lock out a whole provider. Rebinds have their own
+// budget, so a flood of registrations cannot keep someone who lost
+// everything from their address. Challenges, witness reports, records
+// from unknown devices, the directory and failed history and cosign
+// requests count only the narrow network, so that a host outside the
+// device's address (IPv4) or /64 (IPv6) cannot use up the device's
+// budget; nothing limits witness reports from all networks together, so
+// that no network can make the witness refuse another. The tables are
+// bounded: when one is full, a new network takes the place of an idle one
+// and never waits for room.
 
 // clientAddr returns the address of the client, which every limit per
 // address or network counts (PROTOCOL.md, section 9.2). On a connection

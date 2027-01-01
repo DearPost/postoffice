@@ -30,7 +30,7 @@ From outside, over the public addresses, for its own server and the other one:
 | `lookup`, `log` | every 5 minutes, every minute once something is wrong | a standing address cannot be looked up with its proof; the newest head of the key transparency log is older than 75 minutes or lacks the cosignatures the directory asks for (section 16) |
 | `letters` | every 10 minutes | a letter from one server does not reach the other |
 | `mail` | every 10 minutes | the MX of a domain does not answer on port 25 or offers no STARTTLS there, or its certificate has ended |
-| `directory` | every hour | the published directory does not verify or was signed more than 14 days ago |
+| `directory` | every hour | the published directory cannot be fetched or does not verify; it counts as the newest for less than 14 days more, since post offices that should confirm it have not (the email names them and says for how long); its validity ends within 45 days, so it has to be signed again (PROTOCOL.md, 15.2 and 15.6) |
 | `network`, `clock` | every 10 minutes, `network` also whenever a server does not answer | most of the hosts outside do not answer; the clock is off by more than 30 seconds |
 | `watcher` | every minute | the other watcher does not answer, or stands still |
 
@@ -195,7 +195,7 @@ A JSON file. An unknown field is an error. The watcher that writes, on a server 
   "state_dir": "/var/lib/dearpost-watch",
   "time_zone": "Europe/Bratislava",
   "outside": ["https://a.example/", "https://b.example/", "https://c.example/"],
-  "directory": {"url": "https://example.org/directory/v0.1.cbor", "server": "one", "keys": "/etc/dearpost-watch/directory-keys.txt"},
+  "directory": {"url": "https://example.org/v0/directory", "server": "one", "keys": "/etc/dearpost-watch/directory-keys.txt"},
   "servers": [
     {"name": "one", "sites": ["https://example.org/"], "domains": ["example.org"], "api": "https://example.org", "log": "example.org", "mail": ["example.org"]},
     {"name": "two", "sites": ["https://example.net/"], "domains": ["example.net"], "api": "https://example.net", "log": "example.net"}
@@ -220,6 +220,7 @@ The other watcher has `"serve": {"listen": "127.0.0.1:8095", "secret": "/etc/dea
 |---|---|
 | `every` | Time between two rounds (default `1m`), give or take a sixth, so that two watchers do not ask in step. |
 | `outside` | At least two `https` addresses of independent hosts. They tell a broken network of this server from a broken server, and the right time. |
+| `directory.url`, `directory.server` | The URL of the directory, and which of `servers` answers it. |
 | `directory.keys` | The directory keys, `name key` on each line. |
 | `servers[].log` | The name of the office's key transparency log: its first domain. |
 | `servers[].mail` | Domains whose MX takes ordinary email. Port 25 has to be open for outgoing connections. |
